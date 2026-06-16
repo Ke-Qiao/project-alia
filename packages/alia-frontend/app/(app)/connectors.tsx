@@ -47,8 +47,8 @@ export default function ConnectorsScreen() {
       }
       empty={
         <EmptyState
-          title="No connection entries yet"
-          description="When you add platform adapters on the server, they will appear here as live connection status."
+          title={tr('channels.empty.title')}
+          description={tr('channels.empty.description')}
           icon={Cable}
         />
       }
@@ -65,15 +65,15 @@ export default function ConnectorsScreen() {
               <CardHeader>
                 <View className="flex-row items-start justify-between gap-3">
                   <View className="min-w-0 flex-1 gap-1">
-                    <CardTitle numberOfLines={1}>{formatChannelName(channel.id)}</CardTitle>
-                    <CardDescription>{formatChannelType(channel.channel_type)}</CardDescription>
+                    <CardTitle numberOfLines={1}>{formatChannelName(channel.id, tr)}</CardTitle>
+                    <CardDescription>{formatChannelType(channel.channel_type, tr)}</CardDescription>
                   </View>
                   <StatusBadge status={channel.health} />
                 </View>
               </CardHeader>
               <CardContent className="gap-3">
                 <Text className="text-muted-foreground text-sm leading-5">
-                  {channelHealthText(channel.health)}
+                  {channelHealthText(channel.health, tr)}
                 </Text>
                 <Button
                   variant="outline"
@@ -94,8 +94,8 @@ export default function ConnectorsScreen() {
             <CardHeader>
               <View className="flex-row items-start justify-between gap-3">
                 <View className="min-w-0 flex-1 gap-1">
-                  <CardTitle numberOfLines={1}>{formatChannelName(channel.id)}</CardTitle>
-                  <CardDescription>{formatChannelType(channel.channel_type)}</CardDescription>
+                  <CardTitle numberOfLines={1}>{formatChannelName(channel.id, tr)}</CardTitle>
+                  <CardDescription>{formatChannelType(channel.channel_type, tr)}</CardDescription>
                 </View>
                 <StatusBadge status="disabled" />
               </View>
@@ -117,6 +117,8 @@ function WorkspaceOverview({
   activeCount: number;
   disabledCount: number;
 }) {
+  const tr = useTranslation();
+
   return (
     <Card>
       <CardHeader>
@@ -125,10 +127,9 @@ function WorkspaceOverview({
             <Icon as={MessageCircle} className="size-5" />
           </View>
           <View className="min-w-0 flex-1 gap-1">
-            <CardTitle>Connection workspace</CardTitle>
+            <CardTitle>{tr('channels.overview.title')}</CardTitle>
             <CardDescription>
-              A live view of the chat platforms, clients, and nearby device bridges connected to
-              the assistant workspace.
+              {tr('channels.overview.description')}
             </CardDescription>
           </View>
         </View>
@@ -136,20 +137,23 @@ function WorkspaceOverview({
       <CardContent className="gap-3">
         <StatBadges
           items={[
-            { label: 'Active', value: activeCount },
-            { label: 'Need setup', value: disabledCount },
+            { label: tr('channels.overview.active'), value: activeCount },
+            { label: tr('channels.overview.needSetup'), value: disabledCount },
           ]}
         />
         <Text className="text-muted-foreground text-sm leading-5">
-          Adapter settings are organized in Settings. This page stays focused on what is currently
-          running and whether it needs attention.
+          {tr('channels.overview.note')}
         </Text>
       </CardContent>
     </Card>
   );
 }
 
-function formatChannelName(id: string) {
+function formatChannelName(id: string, tr: (key: string) => string) {
+  const key = `channels.name.${id.toLowerCase()}`;
+  const translated = tr(key);
+  if (translated !== key) return translated;
+
   return id
     .split(/[-_.]+/)
     .filter(Boolean)
@@ -157,30 +161,45 @@ function formatChannelName(id: string) {
     .join(' ');
 }
 
-function formatChannelType(type: string) {
+function formatChannelType(type: string, tr: (key: string) => string) {
   const normalized = type.replace(/[-_]+/g, ' ');
-  return normalized
-    ? `${normalized.charAt(0).toUpperCase()}${normalized.slice(1)} adapter`
-    : 'Adapter';
+  if (!normalized) return tr('channels.adapter.generic');
+  const specificKey = `channels.adapter.${type.toLowerCase().replace(/[-_]+/g, '-')}`;
+  const translated = tr(specificKey);
+  if (translated !== specificKey) return translated;
+  return formatConnectorText(tr, 'channels.adapter.named', {
+    type: `${normalized.charAt(0).toUpperCase()}${normalized.slice(1)}`,
+  });
 }
 
-function channelHealthText(status: string) {
+function channelHealthText(status: string, tr: (key: string) => string) {
   const normalized = status.toLowerCase();
-  if (normalized.includes('healthy') || normalized === 'ok' || normalized === 'active') {
-    return 'Ready to receive and send assistant messages.';
-  }
-  if (normalized.includes('disabled')) {
-    return 'This connection is configured but not currently active.';
-  }
   if (
     normalized.includes('error') ||
     normalized.includes('failed') ||
     normalized.includes('unhealthy')
   ) {
-    return 'This connection needs attention before the assistant can use it reliably.';
+    return tr('channels.health.attention');
+  }
+  if (normalized.includes('healthy') || normalized === 'ok' || normalized === 'active') {
+    return tr('channels.health.ready');
+  }
+  if (normalized.includes('disabled')) {
+    return tr('channels.health.disabled');
   }
   if (normalized.includes('starting') || normalized.includes('checking')) {
-    return 'The assistant is checking this connection.';
+    return tr('channels.health.checking');
   }
-  return 'Connection status reported by the server.';
+  return tr('channels.health.reported');
+}
+
+function formatConnectorText(
+  tr: (key: string) => string,
+  key: string,
+  values: Record<string, string | number>
+) {
+  return Object.entries(values).reduce(
+    (text, [name, value]) => text.replace(`{${name}}`, String(value)),
+    tr(key)
+  );
 }

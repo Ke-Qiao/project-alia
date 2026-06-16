@@ -479,6 +479,10 @@ impl SkillProvider for BuiltinSkills {
         Ok(skills.values().map(|s| s.info.clone()).collect())
     }
 
+    async fn reload(&self) -> anyhow::Result<()> {
+        self.load_skills().await
+    }
+
     async fn register_plugin_skill(
         &self,
         plugin_name: &str,

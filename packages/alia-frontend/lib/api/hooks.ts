@@ -1,7 +1,19 @@
-import { apiRequest, authedFetcher, normalizeApiPath } from '@/lib/api/client';
+import { useEffect } from 'react';
+
+import {
+  apiRequest,
+  authedFetcher,
+  connectConversationStream,
+  normalizeApiPath,
+} from '@/lib/api/client';
 import type {
+  AgentEvent,
   AuthResponse,
   ChannelsResponse,
+  Conversation,
+  ConversationMessage,
+  ConversationStreamEvent,
+  CreateConversationRequest,
   DeviceInfo,
   HealthResponse,
   MatchSkillResponse,
@@ -11,11 +23,14 @@ import type {
   MemoryPrivacy,
   RelationshipProfile,
   SensorSummary,
+  SendConversationMessageRequest,
+  SendConversationMessageResponse,
   SettingsResponse,
   SettingsUpdateResponse,
   Skill,
   ToolDefinition,
   ToolResult,
+  UpdateConversationRequest,
 } from '@/lib/api/types';
 import { useSession } from '@/lib/session/provider';
 import useSWR from 'swr';
@@ -70,10 +85,12 @@ export function useApiAction<TResponse = unknown>() {
   const session = useSession();
   return useSWRMutation(
     keyFor(session.effectiveBaseUrl, session.accessToken, '__action__'),
-    (
-      [baseUrl, token],
-      { arg }: MutationArg<{ path: string; method?: string; body?: unknown }>
-    ) => apiRequest<TResponse>(baseUrl, arg.path, { method: arg.method ?? 'POST', body: arg.body, token })
+    ([baseUrl, token], { arg }: MutationArg<{ path: string; method?: string; body?: unknown }>) =>
+      apiRequest<TResponse>(baseUrl, arg.path, {
+        method: arg.method ?? 'POST',
+        body: arg.body,
+        token,
+      })
   );
 }
 
@@ -92,28 +109,162 @@ export function useSetupTemplate() {
 }
 
 export function useSaveSetupConfig() {
-  return usePublicMutation<{ config: string; path?: string }, { success: boolean; path: string; error?: string }>(
-    '/api/v1/setup/save-config'
-  );
+  return usePublicMutation<
+    { config: string; path?: string },
+    { success: boolean; path: string; error?: string }
+  >('/api/v1/setup/save-config');
 }
 
 export function useChannels() {
   const session = useSession();
-  return useSWR(keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/channels'), ([, , path]) =>
-    authedFetcher<ChannelsResponse>(session, path)
+  return useSWR(
+    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/channels'),
+    ([, , path]) => authedFetcher<ChannelsResponse>(session, path)
   );
+}
+
+export function useConversations(limit = 100) {
+  const session = useSession();
+  const path = normalizeApiPath('/api/v1/conversations', { limit });
+  return useSWR(keyFor(session.effectiveBaseUrl, session.accessToken, path), ([, , endpoint]) =>
+    authedFetcher<Conversation[]>(session, endpoint)
+  );
+}
+
+export function useConversation(id?: string | null) {
+  const session = useSession();
+  const path = id ? `/api/v1/conversations/${id}` : null;
+  return useSWR(
+    path ? keyFor(session.effectiveBaseUrl, session.accessToken, path) : null,
+    ([, , endpoint]) => authedFetcher<Conversation>(session, endpoint)
+  );
+}
+
+export function useCreateConversation() {
+  return useApiMutation<CreateConversationRequest, Conversation>('/api/v1/conversations');
+}
+
+export function useUpdateConversation(id?: string | null) {
+  const session = useSession();
+  const path = id ? `/api/v1/conversations/${id}` : null;
+  return useSWRMutation(
+    path ? keyFor(session.effectiveBaseUrl, session.accessToken, path) : null,
+    ([baseUrl, token, endpoint], { arg }: MutationArg<UpdateConversationRequest>) =>
+      apiRequest<Conversation>(baseUrl, endpoint, { method: 'PATCH', body: arg, token })
+  );
+}
+
+export function useConversationMessages(id?: string | null, limit = 1000) {
+  const session = useSession();
+  const path = id ? normalizeApiPath(`/api/v1/conversations/${id}/messages`, { limit }) : null;
+  return useSWR(
+    path ? keyFor(session.effectiveBaseUrl, session.accessToken, path) : null,
+    ([, , endpoint]) => authedFetcher<ConversationMessage[]>(session, endpoint)
+  );
+}
+
+export function useSendConversationMessage(id?: string | null) {
+  const session = useSession();
+  const path = id ? `/api/v1/conversations/${id}/messages` : null;
+  return useSWRMutation(
+    path ? keyFor(session.effectiveBaseUrl, session.accessToken, path) : null,
+    ([baseUrl, token, endpoint], { arg }: MutationArg<SendConversationMessageRequest>) =>
+      apiRequest<SendConversationMessageResponse>(baseUrl, endpoint, {
+        method: 'POST',
+        body: arg,
+        token,
+      })
+  );
+}
+
+export function useConversationEvents(id?: string | null, limit = 1000, turnId?: string | null) {
+  const session = useSession();
+  const path = id
+    ? normalizeApiPath(`/api/v1/conversations/${id}/events`, { limit, turn_id: turnId })
+    : null;
+  return useSWR(
+    path ? keyFor(session.effectiveBaseUrl, session.accessToken, path) : null,
+    ([, , endpoint]) => authedFetcher<AgentEvent[]>(session, endpoint)
+  );
+}
+
+export type ConversationStreamOptions = {
+  conversationId?: string | null;
+  turnId?: string | null;
+  enabled?: boolean;
+  onChunk: (chunk: string, event: ConversationStreamEvent) => void;
+  onEnd: (event: ConversationStreamEvent) => void;
+  onRecover?: () => void;
+  onError?: (event: Event) => void;
+};
+
+export function useConversationStream({
+  conversationId,
+  turnId,
+  enabled = true,
+  onChunk,
+  onEnd,
+  onRecover,
+  onError,
+}: ConversationStreamOptions) {
+  const session = useSession();
+
+  useEffect(() => {
+    if (!enabled || !conversationId || !turnId || !session.accessToken) return undefined;
+
+    let ended = false;
+    const socket = connectConversationStream({
+      baseUrl: session.effectiveBaseUrl,
+      token: session.accessToken,
+      conversationId,
+      turnId,
+      onChunk,
+      onEnd: (event) => {
+        ended = true;
+        onEnd(event);
+      },
+      onError,
+      onClose: () => {
+        if (!ended) {
+          onRecover?.();
+        }
+      },
+    });
+
+    return () => {
+      ended = true;
+      socket.close();
+    };
+  }, [
+    conversationId,
+    enabled,
+    onChunk,
+    onEnd,
+    onError,
+    onRecover,
+    session.accessToken,
+    session.effectiveBaseUrl,
+    turnId,
+  ]);
 }
 
 export function useDeviceCandidate() {
   const session = useSession();
-  return useSWR(keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/device'), ([, , path]) =>
-    authedFetcher<DeviceInfo | null>(session, path)
+  return useSWR(
+    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/device'),
+    ([, , path]) => authedFetcher<DeviceInfo | null>(session, path)
   );
 }
 
 export function useBindDevice() {
   return useApiMutation<
-    { channel_id?: string; server_id?: string; server_name?: string; server_endpoint?: string; require_confirmation?: boolean },
+    {
+      channel_id?: string;
+      server_id?: string;
+      server_name?: string;
+      server_endpoint?: string;
+      require_confirmation?: boolean;
+    },
     DeviceInfo
   >('/api/v1/device/bind');
 }
@@ -127,13 +278,17 @@ export function useSettings(prefix?: string) {
 }
 
 export function usePatchSettings() {
-  return useApiMutation<Record<string, unknown>, SettingsUpdateResponse>('/api/v1/settings', 'PATCH');
+  return useApiMutation<Record<string, unknown>, SettingsUpdateResponse>(
+    '/api/v1/settings',
+    'PATCH'
+  );
 }
 
 export function useSkills() {
   const session = useSession();
-  return useSWR(keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/skills'), ([, , path]) =>
-    authedFetcher<Skill[]>(session, path)
+  return useSWR(
+    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/skills'),
+    ([, , path]) => authedFetcher<Skill[]>(session, path)
   );
 }
 
@@ -143,8 +298,9 @@ export function useMatchSkill() {
 
 export function useTools() {
   const session = useSession();
-  return useSWR(keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/tools'), ([, , path]) =>
-    authedFetcher<ToolDefinition[]>(session, path)
+  return useSWR(
+    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/tools'),
+    ([, , path]) => authedFetcher<ToolDefinition[]>(session, path)
   );
 }
 
@@ -180,7 +336,13 @@ export function useMemoryCapabilities() {
 
 export function useCreateMemory() {
   return useApiMutation<
-    { content: string; memory_layer?: string; node_type?: string; kind?: string; importance?: number },
+    {
+      content: string;
+      memory_layer?: string;
+      node_type?: string;
+      kind?: string;
+      importance?: number;
+    },
     MemoryInfo
   >('/api/v1/memories');
 }
@@ -193,7 +355,13 @@ export function useSearchMemories() {
 
 export function useUpdateMemoryPrivacy() {
   return useApiMutation<
-    { enabled?: boolean; automatic_capture_enabled?: boolean; capture_mode?: string; pause_days?: number; clear_pause?: boolean },
+    {
+      enabled?: boolean;
+      automatic_capture_enabled?: boolean;
+      capture_mode?: string;
+      pause_days?: number;
+      clear_pause?: boolean;
+    },
     MemoryPrivacy
   >('/api/v1/memories/privacy', 'PATCH');
 }
@@ -212,7 +380,8 @@ export function useRelationshipProfile() {
 
 export function useSensors() {
   const session = useSession();
-  return useSWR(keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/sensors'), ([, , path]) =>
-    authedFetcher<SensorSummary[]>(session, path)
+  return useSWR(
+    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/sensors'),
+    ([, , path]) => authedFetcher<SensorSummary[]>(session, path)
   );
 }

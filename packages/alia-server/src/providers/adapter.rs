@@ -1610,6 +1610,8 @@ pub trait SkillProvider: ModuleLifecycle {
     async fn resolve(&self, skill: &SkillMatch) -> anyhow::Result<SkillResolution>;
     /// List all available skills.
     async fn list_skills(&self) -> anyhow::Result<Vec<SkillInfo>>;
+    /// Reload the active skill catalog from the provider's persistence layer.
+    async fn reload(&self) -> anyhow::Result<()>;
     /// Register a skill from a plugin. Persisted to DB with plugin name as source.
     async fn register_plugin_skill(
         &self,

@@ -74,6 +74,8 @@ const CACHE_STATUS_PENDING_INSIGHTS_REVIEW: &str = "pending_insights_review";
 /// Result of `process_text` — carries the full response text and whether it
 /// was already delivered to the channel via streaming.
 struct TextResult {
+    session_id: Uuid,
+    turn_id: Uuid,
     text: String,
     /// `true` when tokens were already delivered via `begin_stream / send_stream_chunk
     /// / end_stream`.  Callers must NOT call `send_message` again.
@@ -89,6 +91,16 @@ struct TextResult {
     expression_plan: Option<ExpressionPlan>,
     expression_input: Option<ExpressionInput>,
     tts_trace: Option<TtsTraceContext>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TextChatTurnOutput {
+    pub session_id: Uuid,
+    pub turn_id: Uuid,
+    pub text: String,
+    pub streamed: bool,
+    pub audio_streamed: bool,
+    pub interrupted: bool,
 }
 
 struct PlannedExpression {
@@ -152,10 +164,10 @@ pub(super) struct AgentTrace {
 }
 
 impl AgentTrace {
-    fn new(session_id: Uuid) -> Self {
+    fn new(session_id: Uuid, turn_id: Option<Uuid>) -> Self {
         Self {
             session_id,
-            turn_id: Uuid::new_v4(),
+            turn_id: turn_id.unwrap_or_else(Uuid::new_v4),
             next_sequence: 0,
         }
     }
@@ -529,6 +541,52 @@ pub fn spawn_pipeline(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn run_text_chat_turn(
+    text: &str,
+    user_id: &str,
+    modules: &ModuleRegistry,
+    channel: &dyn ChannelAdapter,
+    target: &ChannelTarget,
+    channel_id: &str,
+    event_bus: &EventBus,
+    debug_output: bool,
+    policies: &PipelinePolicies,
+    turn_id: Option<Uuid>,
+) -> anyhow::Result<TextChatTurnOutput> {
+    let result = process_text(
+        text,
+        user_id,
+        modules,
+        channel,
+        target,
+        channel_id,
+        event_bus,
+        debug_output,
+        false,
+        false,
+        &policies.conversation,
+        &policies.tools,
+        &policies.cache,
+        &policies.cache_policy,
+        &policies.memory,
+        None,
+        false,
+        None,
+        turn_id,
+    )
+    .await?;
+
+    Ok(TextChatTurnOutput {
+        session_id: result.session_id,
+        turn_id: result.turn_id,
+        text: result.text,
+        streamed: result.streamed,
+        audio_streamed: result.audio_streamed,
+        interrupted: result.interrupted,
+    })
+}
+
 /// Process a single ChannelEvent through the AI pipeline.
 async fn process_event(
     event: ChannelEvent,
@@ -581,6 +639,7 @@ async fn process_event(
                 memory_config,
                 None,
                 false,
+                None,
                 None,
             )
             .await
@@ -851,6 +910,7 @@ async fn process_event(
                 Some(&turn),
                 turn.interrupt_config.discard_interrupted_turn_history,
                 correction_trace,
+                None,
             )
             .await
             {
@@ -1109,6 +1169,7 @@ async fn process_text(
     turn: Option<&VoiceTurn>,
     defer_persistence: bool,
     transcript_correction: Option<TranscriptCorrectionResult>,
+    requested_turn_id: Option<Uuid>,
 ) -> anyhow::Result<TextResult> {
     let uid = stable_user_uuid(user_id);
     let (mut base_system_messages, runtime_context) =
@@ -1134,7 +1195,7 @@ async fn process_text(
         )
         .await?;
     let prior_message_count = history.len();
-    let mut trace = AgentTrace::new(session_id);
+    let mut trace = AgentTrace::new(session_id, requested_turn_id);
     trace
         .record(
             modules,
@@ -1259,6 +1320,8 @@ async fn process_text(
                 .await;
                 let tts_trace = TtsTraceContext::from_agent_trace(modules, &trace);
                 return Ok(TextResult {
+                    session_id,
+                    turn_id: trace.turn_id,
                     text: response_text.clone(),
                     streamed: false,
                     audio_streamed: false,
@@ -1403,6 +1466,8 @@ async fn process_text(
             .await;
             let tts_trace = TtsTraceContext::from_agent_trace(modules, &trace);
             return Ok(TextResult {
+                session_id,
+                turn_id: trace.turn_id,
                 text: response_text.clone(),
                 streamed: false,
                 audio_streamed: false,
@@ -1475,6 +1540,8 @@ async fn process_text(
                     )
                     .await;
                 return Ok(TextResult {
+                    session_id,
+                    turn_id: trace.turn_id,
                     text: String::new(),
                     streamed: false,
                     audio_streamed: false,
@@ -1874,6 +1941,8 @@ async fn process_text(
             )
             .await;
         return Ok(TextResult {
+            session_id,
+            turn_id: trace.turn_id,
             text: outcome.text,
             streamed: outcome.streamed,
             audio_streamed: outcome.audio_streamed,
@@ -2016,6 +2085,8 @@ async fn process_text(
     let tts_trace = TtsTraceContext::from_agent_trace(modules, &trace);
 
     Ok(TextResult {
+        session_id,
+        turn_id: trace.turn_id,
         text: response,
         streamed,
         audio_streamed,
@@ -2541,7 +2612,7 @@ async fn handle_transcript_correction_confirmation(
         .await
     {
         Ok(session_id) => {
-            let mut trace = AgentTrace::new(session_id);
+            let mut trace = AgentTrace::new(session_id, None);
             trace
                 .record(
                     modules,
@@ -2962,6 +3033,8 @@ async fn execute_llm_response(
                 llm,
                 channel,
                 target,
+                session_id,
+                trace.turn_id,
                 channel_id,
                 user_id,
                 event_bus,
@@ -2979,6 +3052,8 @@ async fn execute_llm_response(
                     llm,
                     channel,
                     target,
+                    session_id,
+                    trace.turn_id,
                     channel_id,
                     user_id,
                     event_bus,

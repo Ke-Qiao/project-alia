@@ -22,6 +22,7 @@ export type SettingsSectionKind =
   | 'server-connection'
   | 'appearance'
   | 'privacy-memory'
+  | 'ai-runtime'
   | 'config'
   | 'advanced-pages';
 
@@ -82,6 +83,15 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     icon: Shield,
     kind: 'privacy-memory',
     status: 'privacy',
+  },
+  {
+    id: 'ai-runtime',
+    title: 'AI runtime',
+    description: 'Model APIs, voice services, and latency-sensitive assistant behavior.',
+    group: 'Personal',
+    icon: Brain,
+    kind: 'ai-runtime',
+    status: 'tuning',
   },
   {
     id: 'server-foundation',
@@ -272,4 +282,31 @@ export function groupSettingsSections() {
     }
   }
   return groups;
+}
+
+type SettingsTranslator = (key: string) => string;
+
+function translatedOrFallback(tr: SettingsTranslator, key: string, fallback: string) {
+  const value = tr(key);
+  return value === key ? fallback : value;
+}
+
+export function settingsGroupTitle(title: string, tr: SettingsTranslator) {
+  return translatedOrFallback(
+    tr,
+    `settings.groups.${title.toLowerCase().replace(/\s+/g, '-')}`,
+    title
+  );
+}
+
+export function settingsSectionTitle(section: SettingsSection, tr: SettingsTranslator) {
+  return translatedOrFallback(tr, `settings.sections.${section.id}.title`, section.title);
+}
+
+export function settingsSectionDescription(section: SettingsSection, tr: SettingsTranslator) {
+  return translatedOrFallback(
+    tr,
+    `settings.sections.${section.id}.description`,
+    section.description
+  );
 }

@@ -2,7 +2,10 @@ import { Page } from '@/components/app/page';
 import { StatusBadge } from '@/components/data/status-badge';
 import {
   groupSettingsSections,
+  settingsGroupTitle,
+  settingsSectionDescription,
   settingsSectionHref,
+  settingsSectionTitle,
   type SettingsSection,
 } from '@/components/settings/settings-model';
 import { Button } from '@/components/ui/button';
@@ -22,20 +25,21 @@ export default function SettingsScreen() {
     <Page title={tr('settings.title')} description={tr('settings.description')}>
       <Card className="border-primary/20 bg-primary/5">
         <CardHeader>
-          <CardTitle>Settings are organized by task</CardTitle>
+          <CardTitle>{tr('settings.intro.title')}</CardTitle>
           <CardDescription>
-            Choose one area first. Detailed controls and server configuration live one level deeper
-            so this page stays calm on mobile.
+            {tr('settings.intro.description')}
           </CardDescription>
         </CardHeader>
       </Card>
 
       {groups.map((group) => (
         <View key={group.title} className="gap-3">
-          <Text className="text-muted-foreground text-xs font-medium uppercase">{group.title}</Text>
+          <Text className="text-muted-foreground text-xs font-medium uppercase">
+            {settingsGroupTitle(group.title, tr)}
+          </Text>
           <View className="gap-3">
             {group.sections.map((section) => (
-              <SettingsSectionLink key={section.id} section={section} />
+              <SettingsSectionLink key={section.id} section={section} tr={tr} />
             ))}
           </View>
         </View>
@@ -44,7 +48,13 @@ export default function SettingsScreen() {
   );
 }
 
-function SettingsSectionLink({ section }: { section: SettingsSection }) {
+function SettingsSectionLink({
+  section,
+  tr,
+}: {
+  section: SettingsSection;
+  tr: (key: string) => string;
+}) {
   return (
     <Link href={settingsSectionHref(section.id)} asChild>
       <Button variant="outline" className="h-auto min-h-20 justify-between p-4">
@@ -54,11 +64,11 @@ function SettingsSectionLink({ section }: { section: SettingsSection }) {
           </View>
           <View className="min-w-0 flex-1 gap-1">
             <View className="flex-row flex-wrap items-center gap-2">
-              <Text className="font-medium">{section.title}</Text>
+              <Text className="font-medium">{settingsSectionTitle(section, tr)}</Text>
               {section.status ? <StatusBadge status={section.status} /> : null}
             </View>
             <Text className="text-muted-foreground text-sm leading-5" numberOfLines={2}>
-              {section.description}
+              {settingsSectionDescription(section, tr)}
             </Text>
           </View>
         </View>

@@ -12,6 +12,8 @@
     "clean": "rm -rf .expo node_modules"
   },
   "dependencies": {
+    "@expo/log-box": "55.0.11",
+    "@expo/metro-runtime": "^55.0.10",
     "@react-navigation/native": "^7.0.0",
     "@rn-primitives/accordion": "^1.4.0",
     "@rn-primitives/alert-dialog": "^1.4.0",

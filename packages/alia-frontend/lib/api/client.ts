@@ -1,4 +1,4 @@
-import { ApiError, type JsonValue } from '@/lib/api/types';
+import { ApiError, type ConversationStreamEvent, type JsonValue } from '@/lib/api/types';
 import type { SessionContextShape } from '@/lib/api/session-shape';
 
 type RequestOptions = Omit<RequestInit, 'body'> & {
@@ -6,7 +6,10 @@ type RequestOptions = Omit<RequestInit, 'body'> & {
   token?: string | null;
 };
 
-export function normalizeApiPath(path: string, query?: Record<string, string | number | boolean | null | undefined>) {
+export function normalizeApiPath(
+  path: string,
+  query?: Record<string, string | number | boolean | null | undefined>
+) {
   const [pathname, existingQuery] = path.split('?');
   const params = new URLSearchParams(existingQuery ?? '');
   for (const [key, value] of Object.entries(query ?? {})) {
@@ -25,6 +28,17 @@ export function toApiUrl(baseUrl: string | null, path: string) {
   return `${baseUrl.replace(/\/+$/, '')}${normalizedPath}`;
 }
 
+export function toWebSocketUrl(baseUrl: string | null, path: string) {
+  const apiUrl = toApiUrl(baseUrl, path);
+  const fallbackOrigin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'http://127.0.0.1';
+  const url = new URL(apiUrl, fallbackOrigin);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  return url.toString();
+}
+
 function isJsonResponse(response: Response) {
   return response.headers.get('content-type')?.includes('application/json') ?? false;
 }
@@ -34,7 +48,8 @@ export async function apiRequest<T>(
   path: string,
   { body, token, headers, ...init }: RequestOptions = {}
 ): Promise<T> {
-  const response = await fetch(toApiUrl(baseUrl, path), {
+  const url = toApiUrl(baseUrl, path);
+  const response = await fetch(url, {
     ...init,
     headers: {
       Accept: 'application/json',
@@ -45,7 +60,8 @@ export async function apiRequest<T>(
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 
-  const payload = isJsonResponse(response) ? ((await response.json()) as JsonValue) : null;
+  const jsonResponse = isJsonResponse(response);
+  const payload = jsonResponse ? ((await response.json()) as JsonValue) : null;
 
   if (!response.ok) {
     const message =
@@ -55,9 +71,90 @@ export async function apiRequest<T>(
     throw new ApiError(response.status, message, payload);
   }
 
+  if (!jsonResponse) {
+    const contentType = response.headers.get('content-type') ?? 'non-JSON response';
+    throw new ApiError(
+      response.status,
+      `Expected Alia API JSON from ${url}, but received ${contentType}. Check the server URL.`,
+      payload
+    );
+  }
+
   return payload as T;
 }
 
 export function authedFetcher<T>(session: SessionContextShape, path: string) {
   return apiRequest<T>(session.effectiveBaseUrl, path, { token: session.accessToken });
+}
+
+export type ConversationStreamHandlers = {
+  baseUrl: string | null;
+  token: string;
+  conversationId: string;
+  turnId: string;
+  onChunk: (chunk: string, event: ConversationStreamEvent) => void;
+  onEnd: (event: ConversationStreamEvent) => void;
+  onOpen?: () => void;
+  onError?: (event: Event) => void;
+  onClose?: (event: CloseEvent) => void;
+};
+
+function isConversationStreamEvent(value: unknown): value is ConversationStreamEvent {
+  if (!value || typeof value !== 'object') return false;
+  const event = value as { type?: unknown; payload?: unknown };
+  if (event.type !== 'StreamChunk' && event.type !== 'StreamEnd') return false;
+  if (!event.payload || typeof event.payload !== 'object') return false;
+  const payload = event.payload as Record<string, unknown>;
+  return (
+    typeof payload.conversation_id === 'string' &&
+    typeof payload.turn_id === 'string' &&
+    typeof payload.channel_id === 'string' &&
+    typeof payload.user_id === 'string' &&
+    (event.type === 'StreamEnd' || typeof payload.chunk === 'string')
+  );
+}
+
+export function connectConversationStream({
+  baseUrl,
+  token,
+  conversationId,
+  turnId,
+  onChunk,
+  onEnd,
+  onOpen,
+  onError,
+  onClose,
+}: ConversationStreamHandlers) {
+  const path = normalizeApiPath('/api/v1/ws', { token });
+  const socket = new WebSocket(toWebSocketUrl(baseUrl, path));
+
+  socket.onopen = () => {
+    socket.send(JSON.stringify({ action: 'subscribe', events: ['stream'] }));
+    onOpen?.();
+  };
+  socket.onmessage = (message) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(String(message.data));
+    } catch {
+      return;
+    }
+    if (!isConversationStreamEvent(parsed)) return;
+    if (parsed.payload.conversation_id !== conversationId || parsed.payload.turn_id !== turnId) {
+      return;
+    }
+    if (parsed.type === 'StreamChunk') {
+      onChunk(parsed.payload.chunk, parsed);
+    } else {
+      onEnd(parsed);
+    }
+  };
+  socket.onerror = (event) => {
+    onError?.(event);
+  };
+  socket.onclose = (event) => {
+    onClose?.(event);
+  };
+
+  return socket;
 }

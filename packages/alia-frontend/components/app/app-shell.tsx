@@ -17,6 +17,7 @@ import {
   HeartPulse,
   Home,
   LogOut,
+  MessageCircle,
   Radar,
   Settings,
   SlidersHorizontal,
@@ -30,15 +31,17 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
 const mainNavItems = [
   { href: '/runtime', label: 'nav.runtime', icon: Home },
+  { href: '/chat', label: 'nav.chat', icon: MessageCircle },
   { href: '/memories', label: 'nav.memories', icon: Database },
-  { href: '/connectors', label: 'nav.workspace', icon: Sparkles },
+  { href: '/connectors', label: 'nav.connectors', icon: Cable },
   { href: '/settings', label: 'nav.settings', icon: Settings },
 ] as const;
 
 const routeMeta = {
   '/runtime': { label: 'nav.runtime' },
+  '/chat': { label: 'nav.chat' },
   '/memories': { label: 'nav.memories' },
-  '/connectors': { label: 'nav.workspace' },
+  '/connectors': { label: 'nav.connectors' },
   '/settings': { label: 'nav.settings' },
   '/skills': { label: 'nav.skills', parent: '/settings' },
   '/tools': { label: 'nav.tools', parent: '/settings' },
@@ -60,7 +63,10 @@ const sidebarSections = [
   },
   {
     label: 'navGroup.workspace',
-    items: [{ href: '/connectors', label: 'nav.workspace', icon: Sparkles }],
+    items: [
+      { href: '/chat', label: 'nav.chat', icon: MessageCircle },
+      { href: '/connectors', label: 'nav.connectors', icon: Cable },
+    ],
   },
   {
     label: 'navGroup.settings',
@@ -178,7 +184,7 @@ function Sidebar() {
           onPress={() => session.resetConnection()}
           className="justify-start">
           <Icon as={SlidersHorizontal} className="size-4" />
-          <Text>Server</Text>
+          <Text>{tr('nav.server')}</Text>
         </Button>
       </View>
     </View>
@@ -290,6 +296,8 @@ function BackSlot({ fallback, visible }: { fallback: Href; visible: boolean }) {
 }
 
 function BackButton({ fallback }: { fallback: Href }) {
+  const tr = useTranslation();
+
   function goBack() {
     if (router.canGoBack()) {
       router.back();
@@ -300,7 +308,7 @@ function BackButton({ fallback }: { fallback: Href }) {
 
   return (
     <Button
-      accessibilityLabel="Back"
+      accessibilityLabel={tr('common.back')}
       variant="ghost"
       size="icon"
       onPress={goBack}

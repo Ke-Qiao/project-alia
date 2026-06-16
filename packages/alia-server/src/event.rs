@@ -120,11 +120,15 @@ pub enum ServerEvent {
 
     // Streaming LLM events
     StreamChunk {
+        conversation_id: Uuid,
+        turn_id: Uuid,
         channel_id: String,
         user_id: String,
         chunk: String,
     },
     StreamEnd {
+        conversation_id: Uuid,
+        turn_id: Uuid,
         channel_id: String,
         user_id: String,
     },
@@ -133,6 +137,59 @@ pub enum ServerEvent {
     SettingsChanged {
         keys: Vec<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_chunk_serializes_conversation_correlation() {
+        let conversation_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        let event = ServerEvent::StreamChunk {
+            conversation_id,
+            turn_id,
+            channel_id: "web".to_string(),
+            user_id: "user-1".to_string(),
+            chunk: "hello".to_string(),
+        };
+
+        let value = serde_json::to_value(event).expect("stream event should serialize");
+
+        assert_eq!(value["type"], "StreamChunk");
+        assert_eq!(
+            value["payload"]["conversation_id"],
+            serde_json::json!(conversation_id)
+        );
+        assert_eq!(value["payload"]["turn_id"], serde_json::json!(turn_id));
+        assert_eq!(value["payload"]["channel_id"], "web");
+        assert_eq!(value["payload"]["user_id"], "user-1");
+        assert_eq!(value["payload"]["chunk"], "hello");
+    }
+
+    #[test]
+    fn stream_end_serializes_conversation_correlation() {
+        let conversation_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        let event = ServerEvent::StreamEnd {
+            conversation_id,
+            turn_id,
+            channel_id: "web".to_string(),
+            user_id: "user-1".to_string(),
+        };
+
+        let value = serde_json::to_value(event).expect("stream event should serialize");
+
+        assert_eq!(value["type"], "StreamEnd");
+        assert_eq!(
+            value["payload"]["conversation_id"],
+            serde_json::json!(conversation_id)
+        );
+        assert_eq!(value["payload"]["turn_id"], serde_json::json!(turn_id));
+        assert_eq!(value["payload"]["channel_id"], "web");
+        assert_eq!(value["payload"]["user_id"], "user-1");
+    }
 }
 
 /// Event bus wrapping tokio broadcast channel

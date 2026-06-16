@@ -58,6 +58,82 @@ export type ChannelsResponse = {
   disabled: DisabledChannelInfo[];
 };
 
+export type Conversation = {
+  id: string;
+  channel_id: string;
+  creator_id?: string | null;
+  title: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ConversationMessage = {
+  id: string;
+  role: string;
+  content: string;
+  user_id?: string | null;
+  created_at: string;
+};
+
+export type AgentEvent = {
+  id: string;
+  turn_id: string;
+  sequence: number;
+  event_type: string;
+  actor: string;
+  summary?: string | null;
+  payload: JsonValue;
+  created_at: string;
+};
+
+export type CreateConversationRequest = {
+  channel_id?: string;
+  title?: string;
+};
+
+export type UpdateConversationRequest = {
+  title?: string;
+};
+
+export type SendConversationMessageRequest = {
+  content: string;
+  stream?: boolean;
+  turn_id?: string;
+};
+
+export type SendConversationMessageResponse = {
+  conversation: Conversation;
+  turn_id: string;
+  assistant: {
+    role: string;
+    content: string;
+  };
+  interrupted: boolean;
+  streamed: boolean;
+  audio_streamed: boolean;
+};
+
+export type ConversationStreamPayload = {
+  conversation_id: string;
+  turn_id: string;
+  channel_id: string;
+  user_id: string;
+};
+
+export type ConversationStreamChunkEvent = {
+  type: 'StreamChunk';
+  payload: ConversationStreamPayload & {
+    chunk: string;
+  };
+};
+
+export type ConversationStreamEndEvent = {
+  type: 'StreamEnd';
+  payload: ConversationStreamPayload;
+};
+
+export type ConversationStreamEvent = ConversationStreamChunkEvent | ConversationStreamEndEvent;
+
 export type DeviceInfo = {
   device_id?: string | null;
   device_name?: string | null;

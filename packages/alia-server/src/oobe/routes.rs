@@ -9,7 +9,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::bootstrap::SetupResult;
+use super::bootstrap::{SetupResult, release_example_fragments};
 
 // ── State for the OOBE server ──────────────────────────────────────────
 
@@ -142,6 +142,14 @@ async fn save_config(
 
     match std::fs::write(&target, &body.config) {
         Ok(()) => {
+            if let Err(e) = release_example_fragments(&target, false) {
+                return Json(SaveConfigResponse {
+                    success: false,
+                    path: target.to_string_lossy().into_owned(),
+                    error: Some(format!("Failed to write config fragments: {e}")),
+                });
+            }
+
             let path_str = target.to_string_lossy().into_owned();
             // Signal setup complete
             let _ = state.done_tx.send(Some(SetupResult::ConfigReady(target)));

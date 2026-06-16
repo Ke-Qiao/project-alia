@@ -33,7 +33,8 @@ export default function RuntimeScreen() {
   const modules = Object.entries(health.data?.modules ?? {});
   const activeConnectors = channels.data?.active ?? [];
   const disabledConnectors = channels.data?.disabled ?? [];
-  const displayName = session.user?.name?.trim() || session.user?.email?.split('@')[0] || 'there';
+  const displayName =
+    session.user?.name?.trim() || session.user?.email?.split('@')[0] || tr('runtime.user.fallback');
   const serverReady = isReadyStatus(health.data?.status);
   const memoryReady = memory.data?.enabled ?? false;
   const relationshipScore = Math.round((relationship.data?.familiarity ?? 0) * 100);
@@ -48,15 +49,18 @@ export default function RuntimeScreen() {
             <View className="min-w-0 flex-1 gap-2">
               <Badge variant={serverReady ? 'default' : 'secondary'} className="self-start">
                 <Text>
-                  {serverReady ? 'Online' : health.isLoading ? 'Checking' : 'Needs attention'}
+                  {serverReady
+                    ? tr('runtime.hero.badge.online')
+                    : health.isLoading
+                      ? tr('runtime.hero.badge.checking')
+                      : tr('runtime.hero.badge.attention')}
                 </Text>
               </Badge>
               <Text className="text-3xl font-semibold tracking-normal">
-                Good to see you, {displayName}
+                {formatRuntimeText(tr, 'runtime.hero.greeting', { name: displayName })}
               </Text>
               <Text className="text-muted-foreground max-w-3xl text-base leading-6">
-                Your assistant is organized around memory, connected places, and local devices. The
-                technical controls are still here, just tucked behind calmer paths.
+                {tr('runtime.hero.description')}
               </Text>
             </View>
             <View className="bg-background/70 rounded-lg p-3">
@@ -68,20 +72,20 @@ export default function RuntimeScreen() {
             <QuickAction
               href="/memories"
               icon={Database}
-              title="Remember something"
-              description="Add context your assistant should know"
+              title={tr('runtime.quick.remember.title')}
+              description={tr('runtime.quick.remember.description')}
             />
             <QuickAction
-              href="/connectors"
+              href="/chat"
               icon={Sparkles}
-              title="Open workspace"
-              description="Live chat clients and device bridges"
+              title={tr('runtime.quick.workspace.title')}
+              description={tr('runtime.quick.workspace.description')}
             />
             <QuickAction
               href="/settings"
               icon={Settings}
-              title="Tune assistant"
-              description="Theme, server, memory, and advanced tools"
+              title={tr('runtime.quick.tune.title')}
+              description={tr('runtime.quick.tune.description')}
             />
           </View>
         </CardContent>
@@ -89,35 +93,65 @@ export default function RuntimeScreen() {
 
       <View className="gap-3 md:flex-row">
         <AssistantSummaryCard
-          title="Server"
-          value={serverReady ? 'Ready' : health.isLoading ? 'Checking' : 'Attention needed'}
+          title={tr('runtime.summary.server.title')}
+          value={
+            serverReady
+              ? tr('runtime.summary.server.ready')
+              : health.isLoading
+                ? tr('runtime.summary.server.checking')
+                : tr('runtime.summary.server.attention')
+          }
           detail={
-            health.data?.version ? `Version ${health.data.version}` : 'Personal server connection'
+            health.data?.version
+              ? formatRuntimeText(tr, 'runtime.summary.server.version', {
+                  version: health.data.version,
+                })
+              : tr('runtime.summary.server.connection')
           }
           icon={Server}
         />
         <AssistantSummaryCard
-          title="Connections"
-          value={activeConnectors.length ? `${activeConnectors.length} active` : 'Not connected'}
+          title={tr('runtime.summary.connections.title')}
+          value={
+            activeConnectors.length
+              ? formatRuntimeText(tr, 'runtime.summary.connections.active', {
+                  count: activeConnectors.length,
+                })
+              : tr('runtime.summary.connections.notConnected')
+          }
           detail={
             disabledConnectors.length
-              ? `${disabledConnectors.length} need setup`
-              : 'Platforms and clients'
+              ? formatRuntimeText(tr, 'runtime.summary.connections.needSetup', {
+                  count: disabledConnectors.length,
+                })
+              : tr('runtime.summary.connections.platforms')
           }
           icon={Cable}
         />
         <AssistantSummaryCard
-          title="Memory"
-          value={memoryReady ? 'On' : 'Paused'}
+          title={tr('runtime.summary.memory.title')}
+          value={
+            memoryReady ? tr('runtime.summary.memory.on') : tr('runtime.summary.memory.paused')
+          }
           detail={
-            memory.data?.capture_mode ? `Capture: ${memory.data.capture_mode}` : 'Personal context'
+            memory.data?.capture_mode
+              ? formatRuntimeText(tr, 'runtime.summary.memory.capture', {
+                  mode: memory.data.capture_mode,
+                })
+              : tr('runtime.summary.memory.context')
           }
           icon={Database}
         />
         <AssistantSummaryCard
-          title="Assistant style"
-          value={relationshipScore ? `${relationshipScore}% learned` : 'Learning'}
-          detail="Preferences and familiarity"
+          title={tr('runtime.summary.style.title')}
+          value={
+            relationshipScore
+              ? formatRuntimeText(tr, 'runtime.summary.style.learned', {
+                  percent: relationshipScore,
+                })
+              : tr('runtime.summary.style.learning')
+          }
+          detail={tr('runtime.summary.style.detail')}
           icon={HeartPulse}
         />
       </View>
@@ -125,17 +159,17 @@ export default function RuntimeScreen() {
       <View className="gap-4 lg:flex-row">
         <Card className="flex-1">
           <CardHeader>
-            <CardTitle>Things your assistant can remember</CardTitle>
-            <CardDescription>Keep personal context useful and under your control.</CardDescription>
+            <CardTitle>{tr('runtime.memoryCard.title')}</CardTitle>
+            <CardDescription>{tr('runtime.memoryCard.description')}</CardDescription>
           </CardHeader>
           <CardContent className="gap-4">
             <View className="flex-row items-center justify-between gap-3">
               <View className="min-w-0 flex-1 gap-1">
-                <Text className="text-sm font-medium">Memory capture</Text>
+                <Text className="text-sm font-medium">{tr('runtime.memoryCard.capture')}</Text>
                 <Text className="text-muted-foreground text-sm" numberOfLines={2}>
                   {memoryReady
-                    ? 'Your assistant can use saved context when helping you.'
-                    : 'Memory is currently paused or unavailable.'}
+                    ? tr('runtime.memoryCard.captureEnabled')
+                    : tr('runtime.memoryCard.capturePaused')}
                 </Text>
               </View>
               <StatusBadge status={memoryReady ? 'enabled' : 'disabled'} />
@@ -143,7 +177,7 @@ export default function RuntimeScreen() {
             <Link href={'/memories' as Href} asChild>
               <Button variant="outline">
                 <Icon as={Database} className="size-4" />
-                <Text>Manage memories</Text>
+                <Text>{tr('runtime.memoryCard.manage')}</Text>
               </Button>
             </Link>
           </CardContent>
@@ -151,10 +185,8 @@ export default function RuntimeScreen() {
 
         <Card className="flex-1">
           <CardHeader>
-            <CardTitle>Connected places</CardTitle>
-            <CardDescription>
-              Channels are platform adapters for chat clients and future surfaces.
-            </CardDescription>
+            <CardTitle>{tr('runtime.connectionsCard.title')}</CardTitle>
+            <CardDescription>{tr('runtime.connectionsCard.description')}</CardDescription>
           </CardHeader>
           <CardContent className="gap-3">
             {activeConnectors.slice(0, 4).map((channel) => (
@@ -172,14 +204,13 @@ export default function RuntimeScreen() {
             ))}
             {!activeConnectors.length ? (
               <Text className="text-muted-foreground text-sm leading-5">
-                No chat platforms or clients are connected yet. Add adapters on the server when you
-                are ready.
+                {tr('runtime.connectionsCard.empty')}
               </Text>
             ) : null}
             <Link href={'/connectors' as Href} asChild>
               <Button variant="outline">
                 <Icon as={Cable} className="size-4" />
-                <Text>Open connections</Text>
+                <Text>{tr('runtime.connectionsCard.open')}</Text>
               </Button>
             </Link>
           </CardContent>
@@ -189,15 +220,13 @@ export default function RuntimeScreen() {
       <View className="gap-4 lg:flex-row">
         <Card className="flex-1">
           <CardHeader>
-            <CardTitle>Assistant style</CardTitle>
-            <CardDescription>
-              Your assistant gradually learns how to communicate and what matters to you.
-            </CardDescription>
+            <CardTitle>{tr('runtime.styleCard.title')}</CardTitle>
+            <CardDescription>{tr('runtime.styleCard.description')}</CardDescription>
           </CardHeader>
           <CardContent className="gap-4">
             <View className="gap-2">
               <View className="flex-row justify-between">
-                <Text className="text-sm font-medium">Familiarity</Text>
+                <Text className="text-sm font-medium">{tr('runtime.styleCard.familiarity')}</Text>
                 <Text className="text-muted-foreground text-sm">
                   {Math.round((relationship.data?.familiarity ?? 0) * 100)}%
                 </Text>
@@ -206,7 +235,7 @@ export default function RuntimeScreen() {
             </View>
             <View className="gap-2">
               <View className="flex-row justify-between">
-                <Text className="text-sm font-medium">Trust</Text>
+                <Text className="text-sm font-medium">{tr('runtime.styleCard.trust')}</Text>
                 <Text className="text-muted-foreground text-sm">
                   {Math.round((relationship.data?.trust ?? 0) * 100)}%
                 </Text>
@@ -216,17 +245,15 @@ export default function RuntimeScreen() {
             <Text className="text-muted-foreground text-sm leading-5">
               {relationship.data?.summary ||
                 relationship.data?.preference_summary ||
-                'Your assistant is still building a useful understanding of your preferences.'}
+                tr('runtime.styleCard.empty')}
             </Text>
           </CardContent>
         </Card>
 
         <Card className="flex-1">
           <CardHeader>
-            <CardTitle>System check</CardTitle>
-            <CardDescription>
-              Background services stay visible without making the home screen feel like a console.
-            </CardDescription>
+            <CardTitle>{tr('runtime.systemCard.title')}</CardTitle>
+            <CardDescription>{tr('runtime.systemCard.description')}</CardDescription>
           </CardHeader>
           <CardContent className="gap-3">
             {modules.slice(0, 8).map(([name, module]) => (
@@ -246,13 +273,13 @@ export default function RuntimeScreen() {
             ))}
             {!modules.length ? (
               <Text className="text-muted-foreground text-sm">
-                No module health has been reported yet.
+                {tr('runtime.systemCard.empty')}
               </Text>
             ) : null}
             <Link href={'/settings' as Href} asChild>
               <Button variant="ghost" className="justify-start px-0">
                 <Icon as={Settings} className="size-4" />
-                <Text>Advanced assistant settings</Text>
+                <Text>{tr('runtime.systemCard.advanced')}</Text>
               </Button>
             </Link>
           </CardContent>
@@ -332,5 +359,16 @@ function isReadyStatus(status: string | undefined) {
     normalized === 'healthy' ||
     normalized === 'ready' ||
     normalized === 'running'
+  );
+}
+
+function formatRuntimeText(
+  tr: (key: string) => string,
+  key: string,
+  values: Record<string, string | number>
+) {
+  return Object.entries(values).reduce(
+    (text, [name, value]) => text.replace(`{${name}}`, String(value)),
+    tr(key)
   );
 }

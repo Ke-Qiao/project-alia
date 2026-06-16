@@ -11,7 +11,7 @@ import { useTranslation } from '@/lib/session/use-translation';
 import { router, type Href } from 'expo-router';
 import { ChevronLeft } from 'lucide-react-native';
 import * as React from 'react';
-import { Platform, StyleSheet, View } from 'react-native';
+import { Platform, ScrollView, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 export default function SetupScreen() {
@@ -57,38 +57,50 @@ export default function SetupScreen() {
           <Icon as={ChevronLeft} className="size-5" />
         </Button>
       </View>
-      <View className="mx-auto w-full max-w-4xl flex-1 justify-center">
-        <Card>
-          <CardHeader>
-            <CardTitle>{tr('setup.title')}</CardTitle>
-            <CardDescription>{tr('setup.description')}</CardDescription>
-          </CardHeader>
-          <CardContent className="gap-4">
-            <View className="flex-row flex-wrap gap-2">
-              <Button variant="outline" onPress={loadTemplate} disabled={template.isMutating}>
-                <Text>{tr('setup.generate')}</Text>
+      <ScrollView
+        className="flex-1"
+        contentContainerStyle={styles.scrollContent}
+        keyboardShouldPersistTaps="handled">
+        <View className="w-full max-w-4xl">
+          <Card>
+            <CardHeader>
+              <CardTitle>{tr('setup.title')}</CardTitle>
+              <CardDescription>{tr('setup.description')}</CardDescription>
+            </CardHeader>
+            <CardContent className="gap-4">
+              <View className="flex-row flex-wrap gap-2">
+                <Button variant="outline" onPress={loadTemplate} disabled={template.isMutating}>
+                  <Text>{tr('setup.generate')}</Text>
+                </Button>
+              </View>
+              <Field
+                label="Target path"
+                description="Leave blank to let the server choose config/server.toml or user config dir.">
+                <Input value={path} onChangeText={setPath} placeholder="config/server.toml" />
+              </Field>
+              <Field label="server.toml">
+                <Textarea
+                  value={config}
+                  onChangeText={setConfig}
+                  numberOfLines={18}
+                  scrollEnabled
+                  className="h-[420px] overflow-y-auto font-mono text-xs leading-5"
+                  style={styles.configEditor}
+                />
+              </Field>
+              {message ? <Text className="text-muted-foreground text-sm">{message}</Text> : null}
+              {template.error || save.error ? (
+                <Text className="text-destructive text-sm">
+                  {(template.error ?? save.error)?.message}
+                </Text>
+              ) : null}
+              <Button onPress={submit} disabled={!config || save.isMutating}>
+                <Text>{save.isMutating ? 'Saving...' : tr('setup.save')}</Text>
               </Button>
-            </View>
-            <Field
-              label="Target path"
-              description="Leave blank to let the server choose config/server.toml or user config dir.">
-              <Input value={path} onChangeText={setPath} placeholder="config/server.toml" />
-            </Field>
-            <Field label="server.toml">
-              <Textarea value={config} onChangeText={setConfig} className="min-h-96 font-mono" />
-            </Field>
-            {message ? <Text className="text-muted-foreground text-sm">{message}</Text> : null}
-            {template.error || save.error ? (
-              <Text className="text-destructive text-sm">
-                {(template.error ?? save.error)?.message}
-              </Text>
-            ) : null}
-            <Button onPress={submit} disabled={!config || save.isMutating}>
-              <Text>{save.isMutating ? 'Saving...' : tr('setup.save')}</Text>
-            </Button>
-          </CardContent>
-        </Card>
-      </View>
+            </CardContent>
+          </Card>
+        </View>
+      </ScrollView>
     </SafeAreaView>
   );
 }
@@ -97,5 +109,15 @@ const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
     padding: 16,
+  },
+  scrollContent: {
+    alignItems: 'center',
+    flexGrow: 1,
+    justifyContent: 'center',
+    paddingBottom: 32,
+    paddingTop: 48,
+  },
+  configEditor: {
+    height: 420,
   },
 });

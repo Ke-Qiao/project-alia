@@ -164,11 +164,43 @@ CREATE TABLE IF NOT EXISTS memory_nodes (
     UNIQUE (tenant_id, user_id, node_type, node_key)
 );
 
+-- Earlier development schemas created memory_nodes without tenant_id/node_key/
+-- label/properties and with legacy NOT NULL columns. Upgrade those tables in
+-- place so existing developer databases can keep moving.
+ALTER TABLE memory_nodes ADD COLUMN IF NOT EXISTS tenant_id UUID;
+ALTER TABLE memory_nodes ADD COLUMN IF NOT EXISTS node_key TEXT;
+ALTER TABLE memory_nodes ADD COLUMN IF NOT EXISTS label TEXT;
+ALTER TABLE memory_nodes ADD COLUMN IF NOT EXISTS properties JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE memory_nodes ADD COLUMN IF NOT EXISTS memory_layer TEXT;
+ALTER TABLE memory_nodes ADD COLUMN IF NOT EXISTS content TEXT;
+ALTER TABLE memory_nodes ALTER COLUMN memory_layer DROP NOT NULL;
+ALTER TABLE memory_nodes ALTER COLUMN content DROP NOT NULL;
+
+UPDATE memory_nodes
+SET tenant_id = '00000000-0000-0000-0000-000000000000'
+WHERE tenant_id IS NULL;
+
+UPDATE memory_nodes
+SET node_key = id::text
+WHERE node_key IS NULL;
+
+UPDATE memory_nodes
+SET label = id::text
+WHERE label IS NULL;
+
+ALTER TABLE memory_nodes ALTER COLUMN tenant_id SET NOT NULL;
+ALTER TABLE memory_nodes ALTER COLUMN user_id DROP NOT NULL;
+ALTER TABLE memory_nodes ALTER COLUMN node_key SET NOT NULL;
+ALTER TABLE memory_nodes ALTER COLUMN label SET NOT NULL;
+
 CREATE INDEX IF NOT EXISTS memory_nodes_user_type_idx
     ON memory_nodes (tenant_id, user_id, node_type);
 
 CREATE INDEX IF NOT EXISTS memory_nodes_properties_gin_idx
     ON memory_nodes USING GIN (properties);
+
+CREATE UNIQUE INDEX IF NOT EXISTS memory_nodes_tenant_user_type_key_idx
+    ON memory_nodes (tenant_id, user_id, node_type, node_key);
 
 CREATE TABLE IF NOT EXISTS memory_edges (
     id UUID PRIMARY KEY,
@@ -202,6 +234,67 @@ CREATE TABLE IF NOT EXISTS memory_edges (
     UNIQUE (tenant_id, user_id, src_node_id, dst_node_id, relation, evidence_memory_id)
 );
 
+-- Upgrade legacy memory_edges tables that used source_id/target_id/
+-- relation_type naming before the runtime graph schema stabilized.
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS tenant_id UUID;
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS user_id UUID;
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS src_node_id UUID;
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS dst_node_id UUID;
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS relation TEXT;
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS confidence REAL NOT NULL DEFAULT 0.5;
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS evidence_memory_id UUID;
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS properties JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS valid_from TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS valid_to TIMESTAMPTZ;
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS source_id UUID;
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS target_id UUID;
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS relation_type TEXT;
+ALTER TABLE memory_edges ADD COLUMN IF NOT EXISTS metadata JSONB;
+ALTER TABLE memory_edges ALTER COLUMN source_id DROP NOT NULL;
+ALTER TABLE memory_edges ALTER COLUMN target_id DROP NOT NULL;
+ALTER TABLE memory_edges ALTER COLUMN relation_type DROP NOT NULL;
+
+UPDATE memory_edges
+SET src_node_id = source_id
+WHERE src_node_id IS NULL AND source_id IS NOT NULL;
+
+UPDATE memory_edges
+SET dst_node_id = target_id
+WHERE dst_node_id IS NULL AND target_id IS NOT NULL;
+
+UPDATE memory_edges
+SET relation = relation_type
+WHERE relation IS NULL AND relation_type IS NOT NULL;
+
+UPDATE memory_edges
+SET properties = metadata
+WHERE properties = '{}'::jsonb AND metadata IS NOT NULL;
+
+UPDATE memory_edges
+SET tenant_id = '00000000-0000-0000-0000-000000000000'
+WHERE tenant_id IS NULL;
+
+UPDATE memory_edges
+SET relation = 'RELATED_TO'
+WHERE relation IS NULL OR relation = '';
+
+UPDATE memory_edges
+SET weight = 1.0
+WHERE weight IS NULL;
+
+UPDATE memory_edges
+SET created_at = NOW()
+WHERE created_at IS NULL;
+
+ALTER TABLE memory_edges ALTER COLUMN tenant_id SET NOT NULL;
+ALTER TABLE memory_edges ALTER COLUMN src_node_id SET NOT NULL;
+ALTER TABLE memory_edges ALTER COLUMN dst_node_id SET NOT NULL;
+ALTER TABLE memory_edges ALTER COLUMN relation SET NOT NULL;
+ALTER TABLE memory_edges ALTER COLUMN weight SET DEFAULT 1.0;
+ALTER TABLE memory_edges ALTER COLUMN weight SET NOT NULL;
+ALTER TABLE memory_edges ALTER COLUMN created_at SET DEFAULT NOW();
+ALTER TABLE memory_edges ALTER COLUMN created_at SET NOT NULL;
+
 CREATE INDEX IF NOT EXISTS memory_edges_src_idx
     ON memory_edges (tenant_id, user_id, src_node_id, relation);
 
@@ -210,3 +303,6 @@ CREATE INDEX IF NOT EXISTS memory_edges_dst_idx
 
 CREATE INDEX IF NOT EXISTS memory_edges_relation_idx
     ON memory_edges (tenant_id, user_id, relation);
+
+CREATE UNIQUE INDEX IF NOT EXISTS memory_edges_runtime_unique_idx
+    ON memory_edges (tenant_id, user_id, src_node_id, dst_node_id, relation, evidence_memory_id);

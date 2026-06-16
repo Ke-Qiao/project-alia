@@ -394,6 +394,8 @@ pub(super) async fn stream_llm_response_with_sentence_tts(
     llm: &dyn LlmAdapter,
     channel: &dyn ChannelAdapter,
     target: &ChannelTarget,
+    conversation_id: Uuid,
+    turn_id: Uuid,
     channel_id: &str,
     user_id: &str,
     event_bus: &EventBus,
@@ -491,6 +493,8 @@ pub(super) async fn stream_llm_response_with_sentence_tts(
                     }
 
                     event_bus.publish(ServerEvent::StreamChunk {
+                        conversation_id,
+                        turn_id,
                         channel_id: channel_id.to_string(),
                         user_id: user_id.to_string(),
                         chunk,
@@ -527,6 +531,13 @@ pub(super) async fn stream_llm_response_with_sentence_tts(
                 tracing::warn!(error = %e, "stream error notice delivery failed");
                 tracing::debug!(error = ?e, "stream error notice delivery failure details");
             }
+            event_bus.publish(ServerEvent::StreamChunk {
+                conversation_id,
+                turn_id,
+                channel_id: channel_id.to_string(),
+                user_id: user_id.to_string(),
+                chunk: notice.to_string(),
+            });
             if let Some(tx) = sentence_tx.as_ref() {
                 let _ = tx.send(notice.to_string()).await;
             }
@@ -556,6 +567,8 @@ pub(super) async fn stream_llm_response_with_sentence_tts(
         );
 
         event_bus.publish(ServerEvent::StreamEnd {
+            conversation_id,
+            turn_id,
             channel_id: channel_id.to_string(),
             user_id: user_id.to_string(),
         });
@@ -1426,6 +1439,8 @@ pub(super) async fn stream_llm_response(
     llm: &dyn LlmAdapter,
     channel: &dyn ChannelAdapter,
     target: &ChannelTarget,
+    conversation_id: Uuid,
+    turn_id: Uuid,
     channel_id: &str,
     user_id: &str,
     event_bus: &EventBus,
@@ -1480,6 +1495,8 @@ pub(super) async fn stream_llm_response(
                 }
 
                 event_bus.publish(ServerEvent::StreamChunk {
+                    conversation_id,
+                    turn_id,
                     channel_id: channel_id.to_string(),
                     user_id: user_id.to_string(),
                     chunk,
@@ -1505,6 +1522,13 @@ pub(super) async fn stream_llm_response(
             tracing::warn!(error = %e, "stream error notice delivery failed");
             tracing::debug!(error = ?e, "stream error notice delivery failure details");
         }
+        event_bus.publish(ServerEvent::StreamChunk {
+            conversation_id,
+            turn_id,
+            channel_id: channel_id.to_string(),
+            user_id: user_id.to_string(),
+            chunk: notice.to_string(),
+        });
     }
 
     if let Err(error) = channel.end_stream(target, &full_text).await {
@@ -1520,6 +1544,8 @@ pub(super) async fn stream_llm_response(
     );
 
     event_bus.publish(ServerEvent::StreamEnd {
+        conversation_id,
+        turn_id,
         channel_id: channel_id.to_string(),
         user_id: user_id.to_string(),
     });

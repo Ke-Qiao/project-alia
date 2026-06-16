@@ -163,12 +163,8 @@ fn default_config_target() -> PathBuf {
     local
 }
 
-/// Write the example config to disk.
-pub fn release_example_config(target: &Path) -> anyhow::Result<PathBuf> {
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(target, EXAMPLE_CONFIG)?;
+/// Write the example config fragments beside a config file.
+pub fn release_example_fragments(target: &Path, overwrite: bool) -> anyhow::Result<PathBuf> {
     let fragment_dir = target.with_extension("d");
     std::fs::create_dir_all(&fragment_dir)?;
     for (name, content) in EXAMPLE_CONFIG_FRAGMENTS {
@@ -176,8 +172,20 @@ pub fn release_example_config(target: &Path) -> anyhow::Result<PathBuf> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, content)?;
+        if overwrite || !path.exists() {
+            std::fs::write(path, content)?;
+        }
     }
+    Ok(fragment_dir)
+}
+
+/// Write the example config to disk.
+pub fn release_example_config(target: &Path) -> anyhow::Result<PathBuf> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(target, EXAMPLE_CONFIG)?;
+    release_example_fragments(target, true)?;
     Ok(target.to_path_buf())
 }
 

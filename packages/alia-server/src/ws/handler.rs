@@ -153,3 +153,31 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
 
     send_task.abort();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn stream_events_keep_stream_subscription_tag() {
+        let conversation_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        let chunk = ServerEvent::StreamChunk {
+            conversation_id,
+            turn_id,
+            channel_id: "web".to_string(),
+            user_id: "user-1".to_string(),
+            chunk: "hello".to_string(),
+        };
+        let end = ServerEvent::StreamEnd {
+            conversation_id,
+            turn_id,
+            channel_id: "web".to_string(),
+            user_id: "user-1".to_string(),
+        };
+
+        assert_eq!(event_type_tag(&chunk), "stream");
+        assert_eq!(event_type_tag(&end), "stream");
+    }
+}

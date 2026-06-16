@@ -3,8 +3,11 @@ import { ThemeToggle } from '@/components/app/theme-toggle';
 import { FriendlyRecord, StatBadges } from '@/components/data/friendly-data';
 import { StatusBadge } from '@/components/data/status-badge';
 import { Field } from '@/components/forms/field';
+import { AiRuntimeSettings } from '@/components/settings/ai-runtime-settings';
 import {
   findSettingsSection,
+  settingsSectionDescription,
+  settingsSectionTitle,
   type SettingsLink,
   type SettingsSection,
 } from '@/components/settings/settings-model';
@@ -24,15 +27,24 @@ import {
   useUpdateMemoryPrivacy,
 } from '@/lib/api/hooks';
 import type { SettingEntry, SettingsResponse, SettingsUpdateResponse } from '@/lib/api/types';
+import type { Locale } from '@/lib/i18n';
 import { useSession } from '@/lib/session/provider';
 import { useTranslation } from '@/lib/session/use-translation';
 import { Link, Redirect, useLocalSearchParams } from 'expo-router';
-import { BellRing, Cable, ChevronRight, LogOut, SlidersHorizontal } from 'lucide-react-native';
+import {
+  BellRing,
+  Cable,
+  ChevronRight,
+  Languages,
+  LogOut,
+  SlidersHorizontal,
+} from 'lucide-react-native';
 import * as React from 'react';
 import { View } from 'react-native';
 
 type SettingRow = SettingEntry & { key: string };
 type ServerSettingSchema = NonNullable<SettingEntry['schema']> & { value_type?: string };
+const LOCALE_OPTIONS: Locale[] = ['zh', 'en', 'ja'];
 
 export default function SettingsSectionScreen() {
   const { section: sectionId } = useLocalSearchParams<{ section?: string }>();
@@ -46,6 +58,10 @@ export default function SettingsSectionScreen() {
     return <ConfigSettingsSection section={section} />;
   }
 
+  if (section.kind === 'ai-runtime') {
+    return <AiRuntimeSettings section={section} />;
+  }
+
   return <LocalSettingsSection section={section} />;
 }
 
@@ -55,14 +71,24 @@ function LocalSettingsSection({ section }: { section: SettingsSection }) {
   const privacy = useMemoryPrivacy();
   const updatePrivacy = useUpdateMemoryPrivacy();
   const relationship = useRelationshipProfile();
+  const [pendingLocale, setPendingLocale] = React.useState<Locale | null>(null);
 
   async function toggleMemory(enabled: boolean) {
     await updatePrivacy.trigger({ enabled });
     await privacy.mutate();
   }
 
+  async function chooseLocale(locale: Locale) {
+    setPendingLocale(locale);
+    try {
+      await session.setLocale(locale);
+    } finally {
+      setPendingLocale(null);
+    }
+  }
+
   return (
-    <Page title={section.title} description={section.description}>
+    <Page title={settingsSectionTitle(section, tr)} description={settingsSectionDescription(section, tr)}>
       {section.kind === 'account' ? (
         <Card>
           <CardHeader>
@@ -71,10 +97,10 @@ function LocalSettingsSection({ section }: { section: SettingsSection }) {
           <CardContent className="gap-4">
             <View className="gap-1">
               <Text className="font-medium">
-                {session.user?.name || session.user?.email || 'Alia user'}
+                {session.user?.name || session.user?.email || tr('settings.account.fallbackUser')}
               </Text>
               <Text className="text-muted-foreground text-sm">
-                {session.user?.email || 'No email in session'}
+                {session.user?.email || tr('settings.account.noEmail')}
               </Text>
             </View>
             <Button variant="outline" onPress={() => session.clearAuth()}>
@@ -93,16 +119,15 @@ function LocalSettingsSection({ section }: { section: SettingsSection }) {
           <CardContent className="gap-4">
             <View className="gap-1">
               <Text className="font-medium">
-                {session.effectiveBaseUrl || 'Same-origin backend'}
+                {session.effectiveBaseUrl || tr('settings.connection.sameOrigin')}
               </Text>
               <Text className="text-muted-foreground text-sm leading-5">
-                Mobile apps can switch servers from the connection screen. Server-hosted web keeps
-                using the same origin.
+                {tr('settings.connection.description')}
               </Text>
             </View>
             <Button variant="outline" onPress={() => session.resetConnection()}>
               <Icon as={Cable} className="size-4" />
-              <Text>Change server</Text>
+              <Text>{tr('settings.connection.changeServer')}</Text>
             </Button>
           </CardContent>
         </Card>
@@ -113,15 +138,41 @@ function LocalSettingsSection({ section }: { section: SettingsSection }) {
           <CardHeader>
             <SectionTitle section={section} />
           </CardHeader>
-          <CardContent>
+          <CardContent className="gap-5">
             <View className="flex-row items-center justify-between gap-4">
               <View className="min-w-0 flex-1 gap-1">
-                <Text className="text-sm font-medium">Theme</Text>
+                <Text className="text-sm font-medium">{tr('settings.appearance.theme')}</Text>
                 <Text className="text-muted-foreground text-sm">
-                  Switch between light and dark mode.
+                  {tr('settings.appearance.themeDescription')}
                 </Text>
               </View>
               <ThemeToggle />
+            </View>
+            <Separator />
+            <View className="gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <View className="min-w-0 flex-1 gap-1">
+                <View className="flex-row items-center gap-2">
+                  <Icon as={Languages} className="text-muted-foreground size-4" />
+                  <Text className="text-sm font-medium">
+                    {tr('settings.appearance.language')}
+                  </Text>
+                </View>
+                <Text className="text-muted-foreground text-sm">
+                  {tr('settings.appearance.languageDescription')}
+                </Text>
+              </View>
+              <View className="flex-row flex-wrap gap-2">
+                {LOCALE_OPTIONS.map((locale) => (
+                  <Button
+                    key={locale}
+                    size="sm"
+                    disabled={pendingLocale !== null}
+                    variant={session.locale === locale ? 'default' : 'outline'}
+                    onPress={() => chooseLocale(locale)}>
+                    <Text>{tr(`settings.language.${locale}`)}</Text>
+                  </Button>
+                ))}
+              </View>
             </View>
           </CardContent>
         </Card>
@@ -135,11 +186,13 @@ function LocalSettingsSection({ section }: { section: SettingsSection }) {
           <CardContent className="gap-5">
             <View className="flex-row items-center justify-between gap-4">
               <View className="min-w-0 flex-1 gap-1">
-                <Text className="text-sm font-medium">Memory capture</Text>
+                <Text className="text-sm font-medium">{tr('settings.privacy.memoryCapture')}</Text>
                 <Text className="text-muted-foreground text-sm">
                   {privacy.data?.capture_mode
-                    ? `Capture mode: ${privacy.data.capture_mode}`
-                    : 'Personal context controls'}
+                    ? formatSettingsText(tr, 'settings.privacy.captureMode', {
+                        mode: privacy.data.capture_mode,
+                      })
+                    : tr('settings.privacy.contextControls')}
                 </Text>
               </View>
               <Switch
@@ -151,9 +204,9 @@ function LocalSettingsSection({ section }: { section: SettingsSection }) {
             <Separator />
             <View className="flex-row items-center justify-between gap-4">
               <View className="min-w-0 flex-1 gap-1">
-                <Text className="text-sm font-medium">Assistant style</Text>
+                <Text className="text-sm font-medium">{tr('settings.privacy.assistantStyle')}</Text>
                 <Text className="text-muted-foreground text-sm leading-5" numberOfLines={3}>
-                  {relationship.data?.summary || 'Your assistant is still learning your preferences.'}
+                  {relationship.data?.summary || tr('settings.privacy.styleLearning')}
                 </Text>
               </View>
               <StatusBadge status={relationship.data ? 'active' : 'learning'} />
@@ -177,6 +230,7 @@ function LocalSettingsSection({ section }: { section: SettingsSection }) {
 }
 
 function ConfigSettingsSection({ section }: { section: SettingsSection }) {
+  const tr = useTranslation();
   const editablePrefixes = section.editablePrefixes ?? [];
   const [prefix, setPrefix] = React.useState(editablePrefixes[0] ?? section.namespaces?.[0] ?? '');
   const [drafts, setDrafts] = React.useState<Record<string, string>>({});
@@ -210,8 +264,8 @@ function ConfigSettingsSection({ section }: { section: SettingsSection }) {
 
   return (
     <ListPage
-      title={section.title}
-      description={section.description}
+      title={settingsSectionTitle(section, tr)}
+      description={settingsSectionDescription(section, tr)}
       data={rows}
       keyExtractor={(row) => row.key}
       extraData={{ drafts, prefix }}
@@ -347,14 +401,15 @@ function ConfigOverviewCard({
 }
 
 function SectionTitle({ section }: { section: SettingsSection }) {
+  const tr = useTranslation();
   return (
     <View className="min-w-0 flex-1 flex-row items-start gap-3">
       <View className="bg-secondary rounded-lg p-2">
         <Icon as={section.icon} className="size-5" />
       </View>
       <View className="min-w-0 flex-1 gap-1">
-        <CardTitle>{section.title}</CardTitle>
-        <CardDescription>{section.description}</CardDescription>
+        <CardTitle>{settingsSectionTitle(section, tr)}</CardTitle>
+        <CardDescription>{settingsSectionDescription(section, tr)}</CardDescription>
       </View>
     </View>
   );
@@ -557,4 +612,15 @@ function friendlySettingName(key: string) {
 
 function friendlySettingPart(part: string) {
   return part.replace(/_/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function formatSettingsText(
+  tr: (key: string) => string,
+  key: string,
+  values: Record<string, string | number>
+) {
+  return Object.entries(values).reduce(
+    (text, [name, value]) => text.replace(`{${name}}`, String(value)),
+    tr(key)
+  );
 }

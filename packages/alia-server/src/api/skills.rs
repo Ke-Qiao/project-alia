@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthUser;
 use crate::entity::{skill, skill_preferred_tool, tool};
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::registry::{ArtifactRef, ArtifactRegistry};
 use crate::state::AppState;
 
@@ -171,6 +171,15 @@ async fn replace_skill_preferred_tools(
     Ok(())
 }
 
+async fn reload_active_skills(state: &AppState) -> Result<()> {
+    state
+        .modules
+        .skills
+        .reload()
+        .await
+        .map_err(AppError::Internal)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateSkillRequest {
@@ -302,7 +311,7 @@ async fn create_skill(
         .await
         .map_err(crate::error::AppError::Database)?;
 
-    // TODO: trigger skills reload in SkillProvider module
+    reload_active_skills(&state).await?;
 
     Ok(Json(skill_response(&state.db, result).await?))
 }
@@ -378,7 +387,7 @@ async fn update_skill(
         .await
         .map_err(crate::error::AppError::Database)?;
 
-    // TODO: trigger skills reload in SkillProvider module
+    reload_active_skills(&state).await?;
 
     Ok(Json(skill_response(&state.db, result).await?))
 }
@@ -420,7 +429,7 @@ async fn delete_skill(
         .await
         .map_err(crate::error::AppError::Database)?;
 
-    // TODO: trigger skills reload in SkillProvider module
+    reload_active_skills(&state).await?;
 
     Ok(Json(serde_json::json!({"success": true})))
 }
