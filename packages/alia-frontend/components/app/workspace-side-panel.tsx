@@ -5,7 +5,9 @@ import { Field } from '@/components/forms/field';
 import { Button } from '@/components/ui/button';
 import { Icon } from '@/components/ui/icon';
 import { Input } from '@/components/ui/input';
+import { Switch } from '@/components/ui/switch';
 import { Text } from '@/components/ui/text';
+import { Textarea } from '@/components/ui/textarea';
 import {
   useApproveToolConfirmation,
   useConversationEvents,
@@ -17,7 +19,7 @@ import {
 import type { AgentEvent, JsonValue, ToolConfirmation, ToolResult } from '@/lib/api/types';
 import { useTranslation } from '@/lib/session/use-translation';
 import { cn } from '@/lib/utils';
-import { Activity, ChevronLeft, ChevronRight, Eye, FileText, Play, RefreshCw, Terminal, Wrench } from 'lucide-react-native';
+import { Activity, ChevronLeft, ChevronRight, Eye, FileText, Play, RefreshCw, Save, Terminal, Wrench } from 'lucide-react-native';
 import * as React from 'react';
 import { ScrollView, View } from 'react-native';
 
@@ -48,6 +50,12 @@ type SandboxCommandDraft = {
   cwd: string;
 };
 
+type SandboxWriteDraft = {
+  path: string;
+  content: string;
+  append: boolean;
+};
+
 const tabs: Array<{ id: WorkspaceTab; icon: typeof FileText; labelKey: string }> = [
   { id: 'files', icon: FileText, labelKey: 'workspacePanel.files' },
   { id: 'commands', icon: Terminal, labelKey: 'workspacePanel.commands' },
@@ -63,6 +71,8 @@ export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) 
   const [commandResult, setCommandResult] = React.useState<ToolResult | null>(null);
   const [filePreviewError, setFilePreviewError] = React.useState<string | null>(null);
   const [filePreviewResult, setFilePreviewResult] = React.useState<ToolResult | null>(null);
+  const [fileWriteError, setFileWriteError] = React.useState<string | null>(null);
+  const [fileWriteResult, setFileWriteResult] = React.useState<ToolResult | null>(null);
   const events = useConversationEvents(conversationId, 500);
   const confirmations = useToolConfirmations(conversationId, undefined, 'all');
   const sandboxFiles = useSandboxFiles(open && activeTab === 'files');
@@ -84,6 +94,14 @@ export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) 
       ),
     [confirmations.data]
   );
+  const pendingWriteConfirmations = React.useMemo(
+    () =>
+      (confirmations.data ?? []).filter(
+        (confirmation) =>
+          confirmation.tool_name === 'sandbox_write_file' && confirmation.status === 'pending'
+      ),
+    [confirmations.data]
+  );
   const toolEvents = React.useMemo(
     () => (events.data ?? []).filter((event) => event.event_type.includes('tool')),
     [events.data]
@@ -91,7 +109,9 @@ export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) 
   const traceEvents = events.data ?? [];
   const commandBusy =
     executeTool.isMutating || approveConfirmation.isMutating || rejectConfirmation.isMutating;
-  const filePreviewBusy = executeTool.isMutating && activeTab === 'files';
+  const fileActionBusy =
+    activeTab === 'files' &&
+    (executeTool.isMutating || approveConfirmation.isMutating || rejectConfirmation.isMutating);
 
   async function refreshWorkspaceData() {
     await Promise.all([confirmations.mutate(), events.mutate(), sandboxFiles.mutate()]);
@@ -113,6 +133,59 @@ export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) 
       setFilePreviewResult(result);
     } catch (error) {
       setFilePreviewError(errorMessage(error, tr('workspacePanel.filePreviewError')));
+    }
+  }
+
+  async function writeSandboxFile(draft: SandboxWriteDraft) {
+    setFileWriteError(null);
+    setFileWriteResult(null);
+    const path = draft.path.trim();
+    if (!path) {
+      setFileWriteError(tr('workspacePanel.writePathRequired'));
+      return;
+    }
+    if (!draft.content.length) {
+      setFileWriteError(tr('workspacePanel.writeContentRequired'));
+      return;
+    }
+
+    try {
+      const result = await executeTool.trigger({
+        tool_name: 'sandbox_write_file',
+        conversation_id: conversationId ?? undefined,
+        arguments: {
+          path,
+          content: draft.content,
+          append: draft.append,
+        },
+      });
+      if (!isConfirmationResult(result)) {
+        setFileWriteResult(result);
+      }
+      await refreshWorkspaceData();
+    } catch (error) {
+      setFileWriteError(errorMessage(error, tr('workspacePanel.fileWriteError')));
+    }
+  }
+
+  async function approveWriteConfirmation(confirmation: ToolConfirmation) {
+    setFileWriteError(null);
+    try {
+      const response = await approveConfirmation.trigger(confirmation.id);
+      setFileWriteResult(response.result ?? null);
+      await refreshWorkspaceData();
+    } catch (error) {
+      setFileWriteError(errorMessage(error, tr('confirmations.error.approve')));
+    }
+  }
+
+  async function rejectWriteConfirmation(confirmation: ToolConfirmation) {
+    setFileWriteError(null);
+    try {
+      await rejectConfirmation.trigger(confirmation.id);
+      await refreshWorkspaceData();
+    } catch (error) {
+      setFileWriteError(errorMessage(error, tr('confirmations.error.reject')));
     }
   }
 
@@ -231,9 +304,15 @@ export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) 
             error={sandboxFiles.error?.message}
             preview={filePreviewResult}
             previewError={filePreviewError}
-            previewLoading={filePreviewBusy}
+            writeConfirmations={pendingWriteConfirmations}
+            writeError={fileWriteError}
+            writeResult={fileWriteResult}
+            busy={fileActionBusy}
+            onApproveWrite={approveWriteConfirmation}
             onOpenFile={readSandboxFile}
+            onRejectWrite={rejectWriteConfirmation}
             onRefresh={() => sandboxFiles.mutate()}
+            onWriteFile={writeSandboxFile}
           />
         ) : null}
         {activeTab === 'commands' ? (
@@ -264,9 +343,15 @@ function FilesPanel({
   loading,
   preview,
   previewError,
-  previewLoading,
+  writeConfirmations,
+  writeError,
+  writeResult,
+  busy,
+  onApproveWrite,
   onOpenFile,
+  onRejectWrite,
   onRefresh,
+  onWriteFile,
 }: {
   currentPath: string;
   entries: SandboxEntry[];
@@ -274,9 +359,15 @@ function FilesPanel({
   loading: boolean;
   preview?: ToolResult | null;
   previewError?: string | null;
-  previewLoading: boolean;
+  writeConfirmations: ToolConfirmation[];
+  writeError?: string | null;
+  writeResult?: ToolResult | null;
+  busy: boolean;
+  onApproveWrite: (confirmation: ToolConfirmation) => void;
   onOpenFile: (entry: SandboxEntry) => void;
+  onRejectWrite: (confirmation: ToolConfirmation) => void;
   onRefresh: () => void;
+  onWriteFile: (draft: SandboxWriteDraft) => void;
 }) {
   const tr = useTranslation();
   return (
@@ -290,6 +381,15 @@ function FilesPanel({
           {tr('workspacePanel.currentPath')}: {currentPath}
         </Text>
       </View>
+      <FileWriteForm
+        busy={busy}
+        confirmations={writeConfirmations}
+        error={writeError}
+        result={writeResult}
+        onApprove={onApproveWrite}
+        onReject={onRejectWrite}
+        onWrite={onWriteFile}
+      />
       {preview ? <FilePreviewCard result={preview} /> : null}
       {previewError ? <Text className="text-destructive text-sm">{previewError}</Text> : null}
       <View className="flex-row items-center justify-between gap-2">
@@ -317,11 +417,11 @@ function FilesPanel({
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={previewLoading}
+                    disabled={busy}
                     onPress={() => onOpenFile(entry)}>
                     <Icon as={Eye} className="size-4" />
                     <Text>
-                      {previewLoading ? tr('workspacePanel.openingFile') : tr('workspacePanel.openFile')}
+                      {busy ? tr('workspacePanel.openingFile') : tr('workspacePanel.openFile')}
                     </Text>
                   </Button>
                 ) : null}
@@ -331,6 +431,94 @@ function FilesPanel({
           </View>
         ))
       )}
+    </View>
+  );
+}
+
+function FileWriteForm({
+  busy,
+  confirmations,
+  error,
+  result,
+  onApprove,
+  onReject,
+  onWrite,
+}: {
+  busy: boolean;
+  confirmations: ToolConfirmation[];
+  error?: string | null;
+  result?: ToolResult | null;
+  onApprove: (confirmation: ToolConfirmation) => void;
+  onReject: (confirmation: ToolConfirmation) => void;
+  onWrite: (draft: SandboxWriteDraft) => void;
+}) {
+  const tr = useTranslation();
+  const [draft, setDraft] = React.useState<SandboxWriteDraft>({
+    path: '',
+    content: '',
+    append: false,
+  });
+
+  return (
+    <View className="border-border gap-3 rounded-md border p-3">
+      <View className="gap-1">
+        <Text className="text-sm font-medium">{tr('workspacePanel.writeFile')}</Text>
+        <Text className="text-muted-foreground text-xs leading-4">
+          {tr('workspacePanel.writeFileDescription')}
+        </Text>
+      </View>
+      <Field label={tr('workspacePanel.filePath')}>
+        <Input
+          autoCapitalize="none"
+          autoCorrect={false}
+          value={draft.path}
+          onChangeText={(path) => setDraft((current) => ({ ...current, path }))}
+          placeholder="notes/today.txt"
+        />
+      </Field>
+      <Field label={tr('workspacePanel.fileContent')}>
+        <Textarea
+          autoCapitalize="none"
+          autoCorrect={false}
+          className="min-h-28 font-mono"
+          value={draft.content}
+          onChangeText={(content) => setDraft((current) => ({ ...current, content }))}
+        />
+      </Field>
+      <View className="flex-row items-center justify-between gap-3">
+        <View className="min-w-0 flex-1">
+          <Text className="text-sm font-medium">{tr('workspacePanel.appendFile')}</Text>
+          <Text className="text-muted-foreground text-xs leading-4">
+            {tr('workspacePanel.appendFileDescription')}
+          </Text>
+        </View>
+        <Switch
+          checked={draft.append}
+          disabled={busy}
+          onCheckedChange={(append) => setDraft((current) => ({ ...current, append }))}
+        />
+      </View>
+      <Button disabled={busy || !draft.path.trim() || !draft.content.length} onPress={() => onWrite(draft)}>
+        <Icon as={Save} className="size-4" />
+        <Text>{busy ? tr('workspacePanel.writeRequesting') : tr('workspacePanel.writeRequest')}</Text>
+      </Button>
+      {error ? <Text className="text-destructive text-sm">{error}</Text> : null}
+      {confirmations.length ? (
+        <View className="gap-3">
+          <Text className="text-sm font-medium">{tr('confirmations.pendingTitle')}</Text>
+          {confirmations.map((confirmation) => (
+            <ToolConfirmationCard
+              key={confirmation.id}
+              confirmation={confirmation}
+              result={confirmation.result ? result : null}
+              busy={busy}
+              onApprove={() => onApprove(confirmation)}
+              onReject={() => onReject(confirmation)}
+            />
+          ))}
+        </View>
+      ) : null}
+      {result ? <FileWriteResultCard result={result} /> : null}
     </View>
   );
 }
@@ -360,6 +548,35 @@ function FilePreviewCard({ result }: { result: ToolResult }) {
         </Text>
       ) : null}
       <CodeBlock title={tr('workspacePanel.fileContent')} text={text} />
+    </View>
+  );
+}
+
+function FileWriteResultCard({ result }: { result: ToolResult }) {
+  const tr = useTranslation();
+  const output = jsonObject(result.output);
+  const path = stringValue(output?.path);
+  const bytesWritten = numberValue(output?.bytes_written);
+
+  return (
+    <View className="border-border gap-2 rounded-md border p-3">
+      <View className="flex-row items-start justify-between gap-2">
+        <View className="min-w-0 flex-1">
+          <Text className="text-sm font-medium">{tr('workspacePanel.fileWriteResult')}</Text>
+          {path ? (
+            <Text className="text-muted-foreground text-xs" numberOfLines={1}>
+              {path}
+            </Text>
+          ) : null}
+        </View>
+        <StatusBadge status={result.success ? 'success' : 'failed'} />
+      </View>
+      {bytesWritten !== undefined ? (
+        <Text className="text-muted-foreground text-xs">
+          {tr('workspacePanel.bytesWritten')}: {bytesWritten} B
+        </Text>
+      ) : null}
+      {result.display ? <Text className="text-sm leading-5">{result.display}</Text> : null}
     </View>
   );
 }

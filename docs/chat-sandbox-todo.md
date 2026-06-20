@@ -106,6 +106,11 @@ sync with voice and device channels.
   - Directories and non-files remain non-readable from the preview action.
   - Preview states are localized across Chinese, Japanese, and English.
 
+- [x] Add sandbox file write requests.
+  - Files tab can queue `sandbox_write_file` with path, content, and append mode.
+  - File writes still require server-side approval before execution.
+  - Approval refreshes workspace files and displays the write result.
+
 ## Deferred
 
 - [ ] Full terminal/PTY experience.
