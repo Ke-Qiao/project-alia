@@ -10,6 +10,7 @@
 //! - Sensor tools: `sensor_read`, `sensor_list`
 
 pub mod builtin;
+pub mod confirmation;
 pub mod sensor;
 
 pub use builtin::BuiltinToolRegistry;

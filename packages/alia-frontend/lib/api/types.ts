@@ -9,9 +9,9 @@ export type JsonValue =
   | { [key: string]: JsonValue };
 
 export type ApiErrorPayload = {
-  error?: string;
-  message?: string;
-  code?: string;
+  error?: JsonValue;
+  message?: JsonValue;
+  code?: JsonValue;
 };
 
 export class ApiError extends Error {
@@ -212,6 +212,42 @@ export type ToolResult = {
   success: boolean;
   output: JsonValue;
   display?: string | null;
+};
+
+export type ToolConfirmationStatus = 'pending' | 'rejected' | 'executed' | 'failed' | 'expired';
+
+export type ToolConfirmationSource = 'chat' | 'manual';
+
+export type ToolConfirmation = {
+  id: string;
+  user_id: string;
+  conversation_id?: string | null;
+  turn_id?: string | null;
+  call_id: string;
+  source: ToolConfirmationSource;
+  tool_name: string;
+  arguments: JsonValue;
+  message: string;
+  status: ToolConfirmationStatus;
+  result?: JsonValue | null;
+  error?: string | null;
+  created_at: string;
+  expires_at: string;
+  resolved_at?: string | null;
+};
+
+export type ApproveToolConfirmationResponse = {
+  confirmation: ToolConfirmation;
+  result?: ToolResult | null;
+  assistant?: {
+    role: string;
+    content: string;
+  } | null;
+  turn_id?: string | null;
+};
+
+export type RejectToolConfirmationResponse = {
+  confirmation: ToolConfirmation;
 };
 
 export type MemoryInfo = {

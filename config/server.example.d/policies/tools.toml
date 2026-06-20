@@ -10,3 +10,6 @@ indexed_search_enabled = true
 indexed_search_min_similarity = 0.3
 indexed_search_refresh_missing_embeddings = true
 require_confirmation = []
+sandbox_workspace_root = "../.alia-sandbox"
+sandbox_command_timeout_sec = 10
+sandbox_max_output_bytes = 65536

@@ -1996,6 +1996,12 @@ pub struct ToolsSection {
     pub indexed_search_refresh_missing_embeddings: bool,
     #[serde(default)]
     pub require_confirmation: Vec<String>,
+    #[serde(default = "default_sandbox_workspace_root")]
+    pub sandbox_workspace_root: String,
+    #[serde(default = "default_sandbox_command_timeout")]
+    pub sandbox_command_timeout_sec: u64,
+    #[serde(default = "default_sandbox_max_output_bytes")]
+    pub sandbox_max_output_bytes: usize,
 }
 
 impl Default for ToolsSection {
@@ -2012,6 +2018,9 @@ impl Default for ToolsSection {
             indexed_search_min_similarity: default_tool_indexed_search_min_similarity(),
             indexed_search_refresh_missing_embeddings: true,
             require_confirmation: Vec::new(),
+            sandbox_workspace_root: default_sandbox_workspace_root(),
+            sandbox_command_timeout_sec: default_sandbox_command_timeout(),
+            sandbox_max_output_bytes: default_sandbox_max_output_bytes(),
         }
     }
 }
@@ -2036,6 +2045,15 @@ fn default_allow_plugin_tools() -> bool {
 }
 fn default_tool_indexed_search_min_similarity() -> f32 {
     0.30
+}
+fn default_sandbox_workspace_root() -> String {
+    ".alia-sandbox".to_string()
+}
+fn default_sandbox_command_timeout() -> u64 {
+    10
+}
+fn default_sandbox_max_output_bytes() -> usize {
+    64 * 1024
 }
 
 impl ServerConfig {

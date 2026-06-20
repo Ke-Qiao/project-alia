@@ -12,9 +12,12 @@
 //! Plugins can register custom tools at runtime.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 #[cfg(feature = "tools-http")]
-use std::{net::IpAddr, time::Duration};
+use std::net::IpAddr;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -25,6 +28,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
     TransactionTrait,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(feature = "tools-http")]
 use tokio::net::lookup_host;
 use uuid::Uuid;
@@ -49,7 +53,49 @@ const FETCH_DEFAULT_MAX_BYTES: usize = 64 * 1024;
 const FETCH_HARD_MAX_BYTES: usize = 1024 * 1024;
 const FETCH_DEFAULT_TIMEOUT_SEC: u64 = 10;
 const FETCH_HARD_TIMEOUT_SEC: u64 = 30;
+const SANDBOX_DEFAULT_MAX_READ_BYTES: usize = 64 * 1024;
+const SANDBOX_HARD_MAX_READ_BYTES: usize = 1024 * 1024;
+const SANDBOX_HARD_MAX_OUTPUT_BYTES: usize = 512 * 1024;
+const SANDBOX_HARD_TIMEOUT_SEC: u64 = 30;
+const SANDBOX_DEFAULT_MAX_DEPTH: usize = 3;
+const SANDBOX_HARD_MAX_DEPTH: usize = 8;
+const SANDBOX_ALLOWED_PROGRAMS: &[&str] = &[
+    "cat", "date", "echo", "find", "grep", "head", "ls", "printf", "pwd", "rg", "sort", "tail",
+    "uniq", "wc",
+];
 const OBSOLETE_BUILTIN_TOOLS: &[&str] = &["device_control", "send_notification"];
+
+#[derive(Debug, Clone)]
+struct SandboxToolConfig {
+    workspace_root: PathBuf,
+    command_timeout_sec: u64,
+    max_output_bytes: usize,
+}
+
+impl Default for SandboxToolConfig {
+    fn default() -> Self {
+        Self {
+            workspace_root: PathBuf::from(".alia-sandbox"),
+            command_timeout_sec: 10,
+            max_output_bytes: 64 * 1024,
+        }
+    }
+}
+
+impl SandboxToolConfig {
+    fn from_server_config(config: &crate::config::ServerConfig) -> Self {
+        let tools = &config.policies.tools;
+        Self {
+            workspace_root: config.resolve_path(&tools.sandbox_workspace_root),
+            command_timeout_sec: tools
+                .sandbox_command_timeout_sec
+                .clamp(1, SANDBOX_HARD_TIMEOUT_SEC),
+            max_output_bytes: tools
+                .sandbox_max_output_bytes
+                .clamp(1024, SANDBOX_HARD_MAX_OUTPUT_BYTES),
+        }
+    }
+}
 
 struct ToolCatalogFields {
     routing_keywords: serde_json::Value,
@@ -197,6 +243,11 @@ fn tool_routing_hints(tool_name: &str) -> &'static [&'static str] {
             "删除记忆",
             "移除记忆",
         ],
+        "sandbox_create" => &["sandbox", "workspace", "file", "directory", "创建", "沙箱"],
+        "sandbox_list_files" => &["sandbox", "files", "list", "workspace", "文件", "列表"],
+        "sandbox_read_file" => &["sandbox", "read", "file", "workspace", "读取", "文件"],
+        "sandbox_write_file" => &["sandbox", "write", "file", "workspace", "写入", "文件"],
+        "sandbox_run_command" => &["sandbox", "command", "run", "workspace", "命令", "运行"],
         _ => &[],
     }
 }
@@ -216,6 +267,8 @@ pub struct BuiltinToolRegistry {
     memory: Option<Arc<dyn MemoryBackend>>,
     /// Scheduler backend used by schedule_task.
     scheduler: Option<Arc<dyn SchedulerBackend>>,
+    /// Controlled local workspace exposed through sandbox_* tools.
+    sandbox: SandboxToolConfig,
 }
 
 impl BuiltinToolRegistry {
@@ -227,6 +280,7 @@ impl BuiltinToolRegistry {
             artifacts: None,
             memory: None,
             scheduler: None,
+            sandbox: SandboxToolConfig::default(),
         }
     }
 
@@ -257,6 +311,29 @@ impl BuiltinToolRegistry {
             .write()
             .unwrap()
             .insert("calculate".to_string(), Arc::new(Calculate));
+
+        // controlled local sandbox
+        let sandbox = self.sandbox.clone();
+        self.executors.write().unwrap().insert(
+            "sandbox_create".to_string(),
+            Arc::new(SandboxCreate::new(sandbox.clone())),
+        );
+        self.executors.write().unwrap().insert(
+            "sandbox_list_files".to_string(),
+            Arc::new(SandboxListFiles::new(sandbox.clone())),
+        );
+        self.executors.write().unwrap().insert(
+            "sandbox_read_file".to_string(),
+            Arc::new(SandboxReadFile::new(sandbox.clone())),
+        );
+        self.executors.write().unwrap().insert(
+            "sandbox_write_file".to_string(),
+            Arc::new(SandboxWriteFile::new(sandbox.clone())),
+        );
+        self.executors.write().unwrap().insert(
+            "sandbox_run_command".to_string(),
+            Arc::new(SandboxRunCommand::new(sandbox)),
+        );
 
         if let Some(memory) = &self.memory {
             // memory_search
@@ -442,6 +519,7 @@ impl ModuleLifecycle for BuiltinToolRegistry {
         self.artifacts = Some(ctx.artifacts.clone());
         self.memory = ctx.memory.clone();
         self.scheduler = ctx.scheduler.clone();
+        self.sandbox = SandboxToolConfig::from_server_config(ctx.config.as_ref());
         if let Err(e) = self.remove_obsolete_builtin_tools().await {
             tracing::warn!(error = %e, "failed to remove obsolete built-in noop tools");
         }
@@ -1026,6 +1104,531 @@ impl ToolExecutor for Calculate {
     }
 }
 
+struct SandboxCreate {
+    config: SandboxToolConfig,
+}
+
+impl SandboxCreate {
+    fn new(config: SandboxToolConfig) -> Self {
+        Self { config }
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for SandboxCreate {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "sandbox_create".to_string(),
+            description: "Create a directory or file inside the controlled sandbox workspace."
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative path inside the sandbox workspace. Absolute paths and '..' are rejected."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["directory", "file"],
+                        "description": "What to create. Defaults to directory."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Optional initial file content when kind is file."
+                    },
+                    "confirmed": {
+                        "type": "boolean",
+                        "description": "Must be true after explicit user confirmation."
+                    }
+                }
+            }),
+            routing_hints: Vec::new(),
+            source: "builtin".to_string(),
+            require_confirmation: true,
+            required_role: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        arguments: serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> anyhow::Result<ToolResult> {
+        if !arguments_confirmed(&arguments) {
+            return Ok(confirmation_required_result(
+                "sandbox_create",
+                &arguments,
+                "Creating sandbox files or directories requires user confirmation.",
+            ));
+        }
+
+        let kind = optional_str(&arguments, "kind").unwrap_or("directory");
+        let path_value = arguments
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(".");
+        let target = resolve_sandbox_path(&self.config, Some(path_value), false)?;
+        match kind {
+            "directory" => {
+                ensure_sandbox_directory(&target.path, &target.root)?;
+                Ok(ToolResult {
+                    call_id: String::new(),
+                    success: true,
+                    output: serde_json::json!({
+                        "created": true,
+                        "kind": "directory",
+                        "path": target.relative_path,
+                    }),
+                    display: Some(format!(
+                        "Created sandbox directory '{}'",
+                        target.relative_path
+                    )),
+                })
+            }
+            "file" => {
+                ensure_sandbox_parent(&target)?;
+                let content = arguments
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                tokio::fs::write(&target.path, content.as_bytes()).await?;
+                Ok(ToolResult {
+                    call_id: String::new(),
+                    success: true,
+                    output: serde_json::json!({
+                        "created": true,
+                        "kind": "file",
+                        "path": target.relative_path,
+                        "bytes_written": content.len(),
+                    }),
+                    display: Some(format!("Created sandbox file '{}'", target.relative_path)),
+                })
+            }
+            _ => anyhow::bail!("kind must be 'directory' or 'file'"),
+        }
+    }
+}
+
+struct SandboxListFiles {
+    config: SandboxToolConfig,
+}
+
+impl SandboxListFiles {
+    fn new(config: SandboxToolConfig) -> Self {
+        Self { config }
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for SandboxListFiles {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "sandbox_list_files".to_string(),
+            description: "List files and directories inside the controlled sandbox workspace."
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative directory path inside the sandbox. Defaults to the workspace root."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": SANDBOX_HARD_MAX_DEPTH,
+                        "description": "Maximum recursive directory depth. Defaults to 3."
+                    },
+                    "include_hidden": {
+                        "type": "boolean",
+                        "description": "Whether to include dotfiles. Defaults to false."
+                    }
+                }
+            }),
+            routing_hints: Vec::new(),
+            source: "builtin".to_string(),
+            require_confirmation: false,
+            required_role: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        arguments: serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> anyhow::Result<ToolResult> {
+        let target = resolve_sandbox_path(
+            &self.config,
+            arguments.get("path").and_then(serde_json::Value::as_str),
+            true,
+        )?;
+        let metadata = std::fs::metadata(&target.path)?;
+        if !metadata.is_dir() {
+            anyhow::bail!("path '{}' is not a directory", target.relative_path);
+        }
+
+        let max_depth = arguments
+            .get("max_depth")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(SANDBOX_DEFAULT_MAX_DEPTH as u64)
+            .clamp(0, SANDBOX_HARD_MAX_DEPTH as u64) as usize;
+        let include_hidden = arguments
+            .get("include_hidden")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let mut entries = Vec::new();
+        collect_sandbox_entries(
+            &target.root,
+            &target.path,
+            0,
+            max_depth,
+            include_hidden,
+            &mut entries,
+        )?;
+
+        Ok(ToolResult {
+            call_id: String::new(),
+            success: true,
+            output: serde_json::json!({
+                "path": target.relative_path,
+                "entries": entries,
+            }),
+            display: Some(format!("Listed {} sandbox entries", entries.len())),
+        })
+    }
+}
+
+struct SandboxReadFile {
+    config: SandboxToolConfig,
+}
+
+impl SandboxReadFile {
+    fn new(config: SandboxToolConfig) -> Self {
+        Self { config }
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for SandboxReadFile {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "sandbox_read_file".to_string(),
+            description: "Read a bounded text file from the controlled sandbox workspace."
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative file path inside the sandbox. Absolute paths and '..' are rejected."
+                    },
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": SANDBOX_HARD_MAX_READ_BYTES,
+                        "description": "Maximum bytes to read. Defaults to 65536 and is capped at 1048576."
+                    }
+                },
+                "required": ["path"]
+            }),
+            routing_hints: Vec::new(),
+            source: "builtin".to_string(),
+            require_confirmation: false,
+            required_role: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        arguments: serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> anyhow::Result<ToolResult> {
+        let raw_path = required_str(&arguments, "path")?;
+        let target = resolve_sandbox_path(&self.config, Some(raw_path), true)?;
+        let metadata = tokio::fs::metadata(&target.path).await?;
+        if !metadata.is_file() {
+            anyhow::bail!("path '{}' is not a file", target.relative_path);
+        }
+        let max_bytes = arguments
+            .get("max_bytes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(SANDBOX_DEFAULT_MAX_READ_BYTES as u64)
+            .clamp(1, SANDBOX_HARD_MAX_READ_BYTES as u64) as usize;
+        let file = tokio::fs::File::open(&target.path).await?;
+        let mut bytes = Vec::with_capacity(max_bytes.min(8192));
+        let mut limited = file.take(max_bytes.saturating_add(1) as u64);
+        limited.read_to_end(&mut bytes).await?;
+        let truncated = bytes.len() > max_bytes;
+        if truncated {
+            bytes.truncate(max_bytes);
+        }
+        let text = String::from_utf8_lossy(&bytes).to_string();
+
+        Ok(ToolResult {
+            call_id: String::new(),
+            success: true,
+            output: serde_json::json!({
+                "path": target.relative_path,
+                "text": text,
+                "bytes_read": bytes.len(),
+                "truncated": truncated,
+                "encoding": "utf8_lossy",
+            }),
+            display: Some(format!(
+                "Read sandbox file '{}' ({} bytes)",
+                target.relative_path,
+                bytes.len()
+            )),
+        })
+    }
+}
+
+struct SandboxWriteFile {
+    config: SandboxToolConfig,
+}
+
+impl SandboxWriteFile {
+    fn new(config: SandboxToolConfig) -> Self {
+        Self { config }
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for SandboxWriteFile {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "sandbox_write_file".to_string(),
+            description: "Write or append text to a file inside the controlled sandbox workspace."
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative file path inside the sandbox. Absolute paths and '..' are rejected."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Text content to write."
+                    },
+                    "append": {
+                        "type": "boolean",
+                        "description": "Append instead of replacing the file. Defaults to false."
+                    },
+                    "confirmed": {
+                        "type": "boolean",
+                        "description": "Must be true after explicit user confirmation."
+                    }
+                },
+                "required": ["path", "content"]
+            }),
+            routing_hints: Vec::new(),
+            source: "builtin".to_string(),
+            require_confirmation: true,
+            required_role: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        arguments: serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> anyhow::Result<ToolResult> {
+        if !arguments_confirmed(&arguments) {
+            return Ok(confirmation_required_result(
+                "sandbox_write_file",
+                &arguments,
+                "Writing sandbox files requires user confirmation.",
+            ));
+        }
+
+        let raw_path = required_str(&arguments, "path")?;
+        let content = required_str(&arguments, "content")?;
+        let target = resolve_sandbox_path(&self.config, Some(raw_path), false)?;
+        ensure_sandbox_parent(&target)?;
+        let append = arguments
+            .get("append")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create(true).write(true);
+        if append {
+            options.append(true);
+        } else {
+            options.truncate(true);
+        }
+        let mut file = options.open(&target.path).await?;
+        file.write_all(content.as_bytes()).await?;
+        file.flush().await?;
+
+        Ok(ToolResult {
+            call_id: String::new(),
+            success: true,
+            output: serde_json::json!({
+                "path": target.relative_path,
+                "bytes_written": content.len(),
+                "append": append,
+            }),
+            display: Some(format!(
+                "Wrote {} bytes to sandbox file '{}'",
+                content.len(),
+                target.relative_path
+            )),
+        })
+    }
+}
+
+struct SandboxRunCommand {
+    config: SandboxToolConfig,
+}
+
+impl SandboxRunCommand {
+    fn new(config: SandboxToolConfig) -> Self {
+        Self { config }
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for SandboxRunCommand {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "sandbox_run_command".to_string(),
+            description: "Run a conservative allowlisted command inside the sandbox workspace without a shell.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "program": {
+                        "type": "string",
+                        "description": "Allowlisted bare executable name, such as ls, cat, grep, rg, wc, or pwd."
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Command arguments. Absolute paths, '..', NUL bytes, and shell execution are rejected."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Relative working directory inside the sandbox. Defaults to the workspace root."
+                    },
+                    "timeout_sec": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": SANDBOX_HARD_TIMEOUT_SEC,
+                        "description": "Command timeout in seconds, capped by server policy."
+                    },
+                    "confirmed": {
+                        "type": "boolean",
+                        "description": "Must be true after explicit user confirmation."
+                    }
+                },
+                "required": ["program"]
+            }),
+            routing_hints: Vec::new(),
+            source: "builtin".to_string(),
+            require_confirmation: true,
+            required_role: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        arguments: serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> anyhow::Result<ToolResult> {
+        if !arguments_confirmed(&arguments) {
+            return Ok(confirmation_required_result(
+                "sandbox_run_command",
+                &arguments,
+                "Running sandbox commands requires user confirmation.",
+            ));
+        }
+
+        let program = required_str(&arguments, "program")?;
+        validate_sandbox_program(program)?;
+        let args = optional_string_array(&arguments, "args")?;
+        for arg in &args {
+            validate_sandbox_command_arg(arg)?;
+        }
+        let cwd = resolve_sandbox_path(
+            &self.config,
+            arguments.get("cwd").and_then(serde_json::Value::as_str),
+            true,
+        )?;
+        let metadata = std::fs::metadata(&cwd.path)?;
+        if !metadata.is_dir() {
+            anyhow::bail!("cwd '{}' is not a directory", cwd.relative_path);
+        }
+        let timeout_sec = arguments
+            .get("timeout_sec")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(self.config.command_timeout_sec)
+            .clamp(1, self.config.command_timeout_sec);
+
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(&args)
+            .current_dir(&cwd.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .env_clear()
+            .env("HOME", &cwd.root)
+            .env("ALIA_SANDBOX_ROOT", &cwd.root);
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
+
+        let output = match tokio::time::timeout(
+            Duration::from_secs(timeout_sec),
+            command.spawn()?.wait_with_output(),
+        )
+        .await
+        {
+            Ok(output) => output?,
+            Err(_) => {
+                return Ok(ToolResult {
+                    call_id: String::new(),
+                    success: false,
+                    output: serde_json::json!({
+                        "error": "sandbox_command_timeout",
+                        "timeout_sec": timeout_sec,
+                    }),
+                    display: Some(format!("Sandbox command '{program}' timed out")),
+                });
+            }
+        };
+
+        let stdout = truncate_utf8_lossy(&output.stdout, self.config.max_output_bytes);
+        let stderr = truncate_utf8_lossy(&output.stderr, self.config.max_output_bytes);
+        let status_code = output.status.code();
+
+        Ok(ToolResult {
+            call_id: String::new(),
+            success: output.status.success(),
+            output: serde_json::json!({
+                "program": program,
+                "args": args,
+                "cwd": cwd.relative_path,
+                "status": status_code,
+                "stdout": stdout.text,
+                "stderr": stderr.text,
+                "stdout_truncated": stdout.truncated,
+                "stderr_truncated": stderr.truncated,
+                "stdout_bytes": stdout.original_bytes,
+                "stderr_bytes": stderr.original_bytes,
+            }),
+            display: Some(format!(
+                "Sandbox command '{program}' exited with {}",
+                status_code
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "signal".to_string())
+            )),
+        })
+    }
+}
+
 /// Search user's memory
 pub struct MemorySearch {
     memory: Option<Arc<dyn MemoryBackend>>,
@@ -1571,6 +2174,339 @@ fn required_str<'a>(arguments: &'a serde_json::Value, name: &str) -> anyhow::Res
         .ok_or_else(|| anyhow::anyhow!("{name} is required"))
 }
 
+fn optional_str<'a>(arguments: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+    arguments
+        .get(name)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn optional_string_array(arguments: &serde_json::Value, name: &str) -> anyhow::Result<Vec<String>> {
+    let Some(value) = arguments.get(name) else {
+        return Ok(Vec::new());
+    };
+    let array = value
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("{name} must be an array of strings"))?;
+    if array.len() > 64 {
+        anyhow::bail!("{name} may contain at most 64 items");
+    }
+    array
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("{name} must contain only strings"))
+        })
+        .collect()
+}
+
+fn arguments_confirmed(arguments: &serde_json::Value) -> bool {
+    arguments
+        .get("confirmed")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn confirmation_required_result(
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    message: &str,
+) -> ToolResult {
+    ToolResult {
+        call_id: String::new(),
+        success: false,
+        output: serde_json::json!({
+            "requires_confirmation": true,
+            "tool": tool_name,
+            "arguments": arguments,
+            "message": message,
+            "confirmation_hint": "Repeat the same tool call with confirmed=true after explicit user approval.",
+        }),
+        display: Some(message.to_string()),
+    }
+}
+
+#[derive(Debug)]
+struct SandboxResolvedPath {
+    root: PathBuf,
+    path: PathBuf,
+    relative_path: String,
+}
+
+fn ensure_sandbox_root(config: &SandboxToolConfig) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(&config.workspace_root)?;
+    let root = config.workspace_root.canonicalize()?;
+    if !root.is_dir() {
+        anyhow::bail!("sandbox workspace root is not a directory");
+    }
+    Ok(root)
+}
+
+fn normalize_sandbox_relative_path(raw: Option<&str>) -> anyhow::Result<PathBuf> {
+    let raw = raw
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(".");
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        anyhow::bail!("sandbox paths must be relative");
+    }
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let part_text = part.to_string_lossy();
+                if part_text.contains('\0') {
+                    anyhow::bail!("sandbox paths may not contain NUL bytes");
+                }
+                normalized.push(part);
+            }
+            Component::ParentDir => anyhow::bail!("sandbox paths may not contain '..'"),
+            Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!("sandbox paths must stay inside the workspace")
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+fn resolve_sandbox_path(
+    config: &SandboxToolConfig,
+    raw: Option<&str>,
+    must_exist: bool,
+) -> anyhow::Result<SandboxResolvedPath> {
+    let root = ensure_sandbox_root(config)?;
+    let relative = normalize_sandbox_relative_path(raw)?;
+    let path = if relative.as_os_str().is_empty() {
+        root.clone()
+    } else {
+        root.join(&relative)
+    };
+
+    if must_exist {
+        let canonical = path.canonicalize()?;
+        if !canonical.starts_with(&root) {
+            anyhow::bail!("sandbox path escapes workspace");
+        }
+        return Ok(SandboxResolvedPath {
+            root,
+            path: canonical,
+            relative_path: relative_path_string(&relative),
+        });
+    }
+
+    if !path.starts_with(&root) {
+        anyhow::bail!("sandbox path escapes workspace");
+    }
+    Ok(SandboxResolvedPath {
+        root,
+        path,
+        relative_path: relative_path_string(&relative),
+    })
+}
+
+fn ensure_sandbox_parent(target: &SandboxResolvedPath) -> anyhow::Result<()> {
+    let Some(parent) = target.path.parent() else {
+        anyhow::bail!("sandbox target has no parent directory");
+    };
+    ensure_sandbox_directory(parent, &target.root)?;
+    let canonical_parent = parent.canonicalize()?;
+    if !canonical_parent.starts_with(&target.root) {
+        anyhow::bail!("sandbox target parent escapes workspace");
+    }
+    if let Ok(metadata) = std::fs::symlink_metadata(&target.path) {
+        if metadata.file_type().is_symlink() {
+            anyhow::bail!("sandbox writes refuse symbolic link targets");
+        }
+        if metadata.is_dir() {
+            anyhow::bail!("sandbox write target is a directory");
+        }
+        let canonical_target = target.path.canonicalize()?;
+        if !canonical_target.starts_with(&target.root) {
+            anyhow::bail!("sandbox write target escapes workspace");
+        }
+    }
+    Ok(())
+}
+
+fn ensure_sandbox_directory(path: &Path, root: &Path) -> anyhow::Result<()> {
+    if !path.starts_with(root) {
+        anyhow::bail!("sandbox directory escapes workspace");
+    }
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| anyhow::anyhow!("sandbox directory escapes workspace"))?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    anyhow::bail!("sandbox directory creation refuses symbolic links");
+                }
+                if !metadata.is_dir() {
+                    anyhow::bail!("sandbox directory path contains a non-directory entry");
+                }
+                let canonical = current.canonicalize()?;
+                if !canonical.starts_with(root) {
+                    anyhow::bail!("sandbox directory escapes workspace");
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current)?;
+                let canonical = current.canonicalize()?;
+                if !canonical.starts_with(root) {
+                    anyhow::bail!("sandbox directory escapes workspace");
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn relative_path_string(relative: &Path) -> String {
+    if relative.as_os_str().is_empty() {
+        return ".".to_string();
+    }
+    relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn collect_sandbox_entries(
+    root: &Path,
+    directory: &Path,
+    depth: usize,
+    max_depth: usize,
+    include_hidden: bool,
+    entries: &mut Vec<serde_json::Value>,
+) -> anyhow::Result<()> {
+    if depth > max_depth {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !include_hidden && name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)?;
+        let kind = sandbox_entry_kind(&metadata);
+        let relative = path
+            .strip_prefix(root)
+            .map(relative_path_string)
+            .unwrap_or_else(|_| name.clone());
+        entries.push(serde_json::json!({
+            "path": relative,
+            "kind": kind,
+            "size": metadata.len(),
+        }));
+
+        if metadata.is_dir() && depth < max_depth {
+            let canonical = path.canonicalize()?;
+            if canonical.starts_with(root) {
+                collect_sandbox_entries(
+                    root,
+                    &canonical,
+                    depth + 1,
+                    max_depth,
+                    include_hidden,
+                    entries,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sandbox_entry_kind(metadata: &std::fs::Metadata) -> &'static str {
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        "symlink"
+    } else if metadata.is_dir() {
+        "directory"
+    } else if metadata.is_file() {
+        "file"
+    } else {
+        "other"
+    }
+}
+
+fn validate_sandbox_program(program: &str) -> anyhow::Result<()> {
+    let program = program.trim();
+    if program.is_empty() {
+        anyhow::bail!("program is required");
+    }
+    if program.contains('/') || program.contains('\\') || program.contains('\0') {
+        anyhow::bail!("program must be a bare allowlisted executable name");
+    }
+    if !SANDBOX_ALLOWED_PROGRAMS.contains(&program) {
+        anyhow::bail!(
+            "program '{program}' is not allowlisted for sandbox execution; allowed: {}",
+            SANDBOX_ALLOWED_PROGRAMS.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn validate_sandbox_command_arg(arg: &str) -> anyhow::Result<()> {
+    if arg.len() > 4096 {
+        anyhow::bail!("sandbox command arguments may not exceed 4096 bytes");
+    }
+    if arg.contains('\0') {
+        anyhow::bail!("sandbox command arguments may not contain NUL bytes");
+    }
+    if arg.starts_with('/') || arg.starts_with('~') {
+        anyhow::bail!("sandbox command arguments may not use absolute or home paths");
+    }
+    if arg == ".."
+        || arg.starts_with("../")
+        || arg.ends_with("/..")
+        || arg.contains("/../")
+        || arg.contains("\\..")
+        || arg.contains("..\\")
+    {
+        anyhow::bail!("sandbox command arguments may not contain parent-directory traversal");
+    }
+    Ok(())
+}
+
+struct TruncatedText {
+    text: String,
+    truncated: bool,
+    original_bytes: usize,
+}
+
+fn truncate_utf8_lossy(bytes: &[u8], max_bytes: usize) -> TruncatedText {
+    let original_bytes = bytes.len();
+    let truncated = bytes.len() > max_bytes;
+    let slice = if truncated {
+        &bytes[..max_bytes]
+    } else {
+        bytes
+    };
+    TruncatedText {
+        text: String::from_utf8_lossy(slice).to_string(),
+        truncated,
+        original_bytes,
+    }
+}
+
 fn parse_memory_layers(value: Option<&serde_json::Value>) -> anyhow::Result<Option<Vec<String>>> {
     let Some(value) = value else {
         return Ok(None);
@@ -1858,6 +2794,178 @@ mod catalog_tests {
 
         assert_eq!(active.routing_embedding, Set(None));
         assert_ne!(active.routing_text, Set(existing.routing_text));
+    }
+}
+
+#[cfg(test)]
+mod sandbox_tests {
+    use super::*;
+
+    fn test_config() -> SandboxToolConfig {
+        SandboxToolConfig {
+            workspace_root: std::env::temp_dir().join(format!("alia-sandbox-{}", Uuid::new_v4())),
+            command_timeout_sec: 5,
+            max_output_bytes: 4096,
+        }
+    }
+
+    fn tool_context() -> ToolContext {
+        ToolContext {
+            user_id: Uuid::new_v4(),
+            conversation_id: None,
+            source: "test".to_string(),
+            channel_id: None,
+        }
+    }
+
+    fn cleanup(config: &SandboxToolConfig) {
+        let _ = std::fs::remove_dir_all(&config.workspace_root);
+    }
+
+    #[test]
+    fn sandbox_path_rejects_parent_escape() {
+        let config = test_config();
+        let error = resolve_sandbox_path(&config, Some("../outside.txt"), false).unwrap_err();
+
+        assert!(error.to_string().contains(".."));
+        cleanup(&config);
+    }
+
+    #[tokio::test]
+    async fn sandbox_write_requires_confirmation() {
+        let config = test_config();
+        let tool = SandboxWriteFile::new(config.clone());
+
+        let result = tool
+            .execute(
+                serde_json::json!({
+                    "path": "notes.txt",
+                    "content": "hello",
+                }),
+                &tool_context(),
+            )
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert_eq!(result.output["requires_confirmation"], true);
+        cleanup(&config);
+    }
+
+    #[tokio::test]
+    async fn sandbox_write_and_read_file_under_root() {
+        let config = test_config();
+        let writer = SandboxWriteFile::new(config.clone());
+        let reader = SandboxReadFile::new(config.clone());
+
+        writer
+            .execute(
+                serde_json::json!({
+                    "path": "notes/today.txt",
+                    "content": "hello sandbox",
+                    "confirmed": true,
+                }),
+                &tool_context(),
+            )
+            .await
+            .unwrap();
+        let result = reader
+            .execute(
+                serde_json::json!({
+                    "path": "notes/today.txt",
+                }),
+                &tool_context(),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        assert_eq!(result.output["text"], "hello sandbox");
+        assert!(config.workspace_root.join("notes/today.txt").exists());
+        cleanup(&config);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sandbox_write_refuses_symlink_parent_without_side_effect() {
+        let config = test_config();
+        let outside = std::env::temp_dir().join(format!("alia-outside-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&config.workspace_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, config.workspace_root.join("link")).unwrap();
+        let writer = SandboxWriteFile::new(config.clone());
+
+        let error = writer
+            .execute(
+                serde_json::json!({
+                    "path": "link/new/file.txt",
+                    "content": "nope",
+                    "confirmed": true,
+                }),
+                &tool_context(),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("symbolic links"));
+        assert!(!outside.join("new").exists());
+        cleanup(&config);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[tokio::test]
+    async fn sandbox_command_requires_confirmation_and_allowlist() {
+        let config = test_config();
+        std::fs::create_dir_all(&config.workspace_root).unwrap();
+        let tool = SandboxRunCommand::new(config.clone());
+
+        let needs_confirmation = tool
+            .execute(
+                serde_json::json!({
+                    "program": "pwd",
+                }),
+                &tool_context(),
+            )
+            .await
+            .unwrap();
+        assert!(!needs_confirmation.success);
+        assert_eq!(needs_confirmation.output["requires_confirmation"], true);
+
+        let blocked = tool
+            .execute(
+                serde_json::json!({
+                    "program": "sh",
+                    "confirmed": true,
+                }),
+                &tool_context(),
+            )
+            .await
+            .unwrap_err();
+        assert!(blocked.to_string().contains("not allowlisted"));
+        cleanup(&config);
+    }
+
+    #[tokio::test]
+    async fn sandbox_command_runs_without_shell() {
+        let config = test_config();
+        std::fs::create_dir_all(&config.workspace_root).unwrap();
+        let tool = SandboxRunCommand::new(config.clone());
+
+        let result = tool
+            .execute(
+                serde_json::json!({
+                    "program": "echo",
+                    "args": ["hello"],
+                    "confirmed": true,
+                }),
+                &tool_context(),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        assert_eq!(result.output["stdout"], "hello\n");
+        cleanup(&config);
     }
 }
 

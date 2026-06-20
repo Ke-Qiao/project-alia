@@ -65,36 +65,41 @@ sync with voice and device channels.
 
 ## Phase 4: Controlled Sandbox MVP
 
-- [ ] Add a sandbox service with a strict workspace boundary.
+- [x] Add a sandbox service with a strict workspace boundary.
   - Create/list/read/write files under a configured workspace root.
   - Reject path traversal and absolute-path escape.
   - Enforce command timeout and output limits.
 
-- [ ] Add sandbox tools.
+- [x] Add sandbox tools.
   - `sandbox_create`
   - `sandbox_list_files`
   - `sandbox_read_file`
   - `sandbox_write_file`
   - `sandbox_run_command`
 
-- [ ] Add confirmation gates.
-  - Require confirmation for file writes, command execution, and destructive
+- [x] Add confirmation gates.
+  - [x] Require confirmation for file writes, command execution, and destructive
     operations.
-  - Store pending confirmation state so the user can approve and continue.
+  - [x] Store pending confirmation state so the user can approve and continue.
 
 ## Phase 5: Product Workspace
 
-- [ ] Add a collapsible side panel beside chat.
+- [x] Add a collapsible side panel beside chat.
   - Files.
   - Command output.
   - Tool calls.
   - Agent trace.
 
-- [ ] Add sandbox status and audit history.
-  - Active workspace.
-  - Last command.
-  - Tool safety result.
-  - User approvals.
+- [x] Add sandbox status and audit history.
+  - [x] Active workspace.
+  - [x] Last command.
+  - [x] Tool safety result.
+  - [x] User approvals.
+
+- [x] Add a sandbox command runner MVP.
+  - Program, arguments, and working-directory inputs.
+  - Manual command execution still goes through the server confirmation queue.
+  - Approval refreshes workspace command history and sandbox state.
 
 ## Deferred
 

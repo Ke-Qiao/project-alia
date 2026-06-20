@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::AgentTrace;
@@ -15,6 +16,10 @@ use crate::providers::adapter::{
     ToolDefinition, ToolResult, ToolRoutingEmbedding, ToolRoutingIndexEntry, ToolSelectionInput,
 };
 use crate::registry::is_plugin_source;
+use crate::tools::confirmation::{
+    NewToolConfirmation, SOURCE_CHAT, confirmation_tool_result, create_tool_confirmation,
+    with_confirmed_argument,
+};
 
 const TEXT_TOOL_CALL_SCHEMA: &str = "alia.tool_calls.v1";
 const MAX_TEXT_TOOL_CALLS: usize = 8;
@@ -25,7 +30,8 @@ If a tool is needed, reply with exactly one JSON object using the `alia.tool_cal
 If no tool is needed, answer the user concisely in natural language.
 Do not return an empty message."#;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolCallProtocol {
     Native,
     TextFallback,
@@ -35,6 +41,21 @@ pub enum ToolCallProtocol {
 pub(super) struct ToolLoopOutcome {
     pub text: String,
     pub used_tools: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ToolConfirmationContinuation {
+    pub protocol: ToolCallProtocol,
+    pub route: String,
+    pub messages_before_result: Vec<ChatMessage>,
+    pub tool_call: LlmToolCall,
+    pub selected_tools: Vec<ToolDefinition>,
+    pub depth: u32,
+    pub called_tool_names: Vec<String>,
+    pub last_tool_display: Option<String>,
+    pub channel_id: String,
+    pub user_id_text: String,
+    pub trace_next_sequence: i32,
 }
 
 const TOOL_USE_SYSTEM_PROMPT: &str = r#"Tool use rules:
@@ -68,7 +89,118 @@ pub(super) async fn run_llm_tool_loop(
     trace: &mut AgentTrace,
     turn: Option<&VoiceTurn>,
 ) -> anyhow::Result<ToolLoopOutcome> {
-    let mut messages = inject_tool_prompt(base_messages, &tools)?;
+    let messages = inject_tool_prompt(base_messages, &tools)?;
+    run_llm_tool_loop_from_state(
+        modules,
+        llm,
+        messages,
+        tools,
+        user_id,
+        session_id,
+        channel_id,
+        user_id_text,
+        route,
+        tools_config,
+        debug_output,
+        trace,
+        turn,
+        0,
+        Vec::new(),
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn resume_confirmed_tool_loop(
+    modules: &ModuleRegistry,
+    llm: &dyn LlmAdapter,
+    continuation: ToolConfirmationContinuation,
+    user_id: Uuid,
+    session_id: Uuid,
+    tools_config: &ToolsSection,
+    debug_output: bool,
+    trace: &mut AgentTrace,
+) -> anyhow::Result<(ToolResult, ToolLoopOutcome)> {
+    let ctx = ToolContext {
+        user_id,
+        conversation_id: Some(session_id),
+        source: "ai".to_string(),
+        channel_id: Some(continuation.channel_id.clone()),
+    };
+    let result =
+        execute_confirmed_tool_call(modules, &continuation.tool_call, tools_config, &ctx).await;
+    trace
+        .record(
+            modules,
+            "tool_result",
+            "tool",
+            Some(continuation.tool_call.tool_name.clone()),
+            serde_json::json!({
+                "tool": continuation.tool_call.tool_name,
+                "call_id": result.call_id,
+                "success": result.success,
+                "display": result.display,
+                "output": result.output,
+                "confirmed": true,
+            }),
+        )
+        .await;
+
+    let mut messages = continuation.messages_before_result.clone();
+    messages.push(tool_result_message(
+        continuation.protocol,
+        &continuation.tool_call.tool_name,
+        result.clone(),
+    )?);
+    let display = result
+        .display
+        .as_ref()
+        .map(|display| display.trim())
+        .filter(|display| !display.is_empty())
+        .map(ToOwned::to_owned)
+        .or(continuation.last_tool_display.clone());
+    let outcome = run_llm_tool_loop_from_state(
+        modules,
+        llm,
+        messages,
+        continuation.selected_tools.clone(),
+        user_id,
+        Some(session_id),
+        &continuation.channel_id,
+        &continuation.user_id_text,
+        &continuation.route,
+        tools_config,
+        debug_output,
+        trace,
+        None,
+        continuation.depth.saturating_add(1),
+        continuation.called_tool_names.clone(),
+        display,
+    )
+    .await?;
+    Ok((result, outcome))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_llm_tool_loop_from_state(
+    modules: &ModuleRegistry,
+    llm: &dyn LlmAdapter,
+    mut messages: Vec<ChatMessage>,
+    tools: Vec<ToolDefinition>,
+    user_id: Uuid,
+    session_id: Option<Uuid>,
+    channel_id: &str,
+    user_id_text: &str,
+    route: &str,
+    tools_config: &ToolsSection,
+    debug_output: bool,
+    trace: &mut AgentTrace,
+    turn: Option<&VoiceTurn>,
+    start_depth: u32,
+    mut called_tool_names: Vec<String>,
+    mut last_tool_display: Option<String>,
+) -> anyhow::Result<ToolLoopOutcome> {
     let tool_map = tools
         .iter()
         .map(|tool| (tool.name.clone(), tool.clone()))
@@ -80,15 +212,13 @@ pub(super) async fn run_llm_tool_loop(
         channel_id: Some(channel_id.to_string()),
     };
     let max_depth = tools_config.max_tool_call_depth.max(1);
-    let mut last_tool_display: Option<String> = None;
-    let mut called_tool_names = Vec::new();
 
-    for depth in 0..max_depth {
+    for depth in start_depth..max_depth {
         debug_component_llm_call(
             debug_output,
             "llm",
             "tool_call",
-            route,
+            debug_route_label(route),
             &messages,
             Some((channel_id, user_id_text)),
         );
@@ -132,7 +262,7 @@ pub(super) async fn run_llm_tool_loop(
                 debug_output,
                 "llm",
                 "tool_call_retry",
-                route,
+                debug_route_label(route),
                 &retry_messages,
                 Some((channel_id, user_id_text)),
             );
@@ -217,6 +347,68 @@ pub(super) async fn run_llm_tool_loop(
             if !called_tool_names.contains(&call.tool_name) {
                 called_tool_names.push(call.tool_name.clone());
             }
+            if let Some(definition) = tool_map.get(&call.tool_name)
+                && tool_requires_confirmation(definition, tools_config)
+            {
+                let message = format!(
+                    "Tool '{}' requires your approval before Alia can continue.",
+                    call.tool_name
+                );
+                let continuation = ToolConfirmationContinuation {
+                    protocol,
+                    route: route.to_string(),
+                    messages_before_result: messages.clone(),
+                    tool_call: call.clone(),
+                    selected_tools: tools.clone(),
+                    depth,
+                    called_tool_names: called_tool_names.clone(),
+                    last_tool_display: last_tool_display.clone(),
+                    channel_id: channel_id.to_string(),
+                    user_id_text: user_id_text.to_string(),
+                    trace_next_sequence: trace.next_sequence,
+                };
+                let confirmation = create_tool_confirmation(
+                    &modules.db,
+                    NewToolConfirmation {
+                        user_id,
+                        session_id,
+                        turn_id: Some(trace.turn_id),
+                        call_id: call.id.clone(),
+                        source: SOURCE_CHAT.to_string(),
+                        tool_name: call.tool_name.clone(),
+                        arguments: call.arguments.clone(),
+                        message: message.clone(),
+                        continuation: Some(serde_json::to_value(&continuation)?),
+                    },
+                )
+                .await?;
+                let confirmation_result = confirmation_tool_result(&confirmation);
+                trace
+                    .record(
+                        modules,
+                        "tool_confirmation_requested",
+                        "tool",
+                        Some(call.tool_name.clone()),
+                        serde_json::json!({
+                            "confirmation_id": confirmation.id,
+                            "tool": call.tool_name,
+                            "call_id": call.id,
+                            "source": SOURCE_CHAT,
+                            "expires_at": confirmation.expires_at,
+                        }),
+                    )
+                    .await;
+                debug_component_tool_result(
+                    debug_output,
+                    &call.tool_name,
+                    &confirmation_result,
+                    Some((channel_id, user_id_text)),
+                );
+                return Ok(ToolLoopOutcome {
+                    text: "这个操作需要你的确认。批准后我会继续完成回复。".to_string(),
+                    used_tools: true,
+                });
+            }
             let result =
                 execute_pipeline_tool_call(modules, &call, &tool_map, tools_config, &ctx).await;
             trace
@@ -281,6 +473,16 @@ pub(super) async fn run_llm_tool_loop(
         text: final_response,
         used_tools: !called_tool_names.is_empty(),
     })
+}
+
+fn debug_route_label(route: &str) -> &'static str {
+    match route {
+        "skill" => "skill",
+        "minor_llm" => "minor_llm",
+        "major_llm" => "major_llm",
+        "major_llm_escalated" => "major_llm_escalated",
+        _ => "tool_loop",
+    }
 }
 
 fn normalize_tool_response(response: &mut LlmResponse) -> anyhow::Result<ToolCallProtocol> {
@@ -1122,6 +1324,41 @@ async fn execute_pipeline_tool_call(
     let tool_call = ToolCall {
         tool_name: call.tool_name.clone(),
         arguments: call.arguments.clone(),
+        call_id: call.id.clone(),
+    };
+    let timeout = Duration::from_secs(tools_config.tool_call_timeout_sec.max(1));
+
+    match tokio::time::timeout(timeout, modules.tools.execute(tool_call, ctx)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => ToolResult {
+            call_id: call.id.clone(),
+            success: false,
+            output: serde_json::json!({
+                "error": error.to_string(),
+            }),
+            display: Some(format!("Tool '{}' failed: {}", call.tool_name, error)),
+        },
+        Err(_) => ToolResult {
+            call_id: call.id.clone(),
+            success: false,
+            output: serde_json::json!({
+                "error": "tool_timeout",
+                "timeout_sec": tools_config.tool_call_timeout_sec,
+            }),
+            display: Some(format!("Tool '{}' timed out", call.tool_name)),
+        },
+    }
+}
+
+async fn execute_confirmed_tool_call(
+    modules: &ModuleRegistry,
+    call: &LlmToolCall,
+    tools_config: &ToolsSection,
+    ctx: &ToolContext,
+) -> ToolResult {
+    let tool_call = ToolCall {
+        tool_name: call.tool_name.clone(),
+        arguments: with_confirmed_argument(call.arguments.clone()),
         call_id: call.id.clone(),
     };
     let timeout = Duration::from_secs(tools_config.tool_call_timeout_sec.max(1));

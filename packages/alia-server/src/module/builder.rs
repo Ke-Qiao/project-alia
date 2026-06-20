@@ -480,6 +480,7 @@ impl ServerBuilder {
 
         // Build registry
         let registry = ModuleRegistry {
+            db: self.db.clone(),
             llm: default_llm,
             minor_llm,
             major_llm,

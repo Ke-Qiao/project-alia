@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use sea_orm::DatabaseConnection;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -14,6 +15,7 @@ use crate::providers::adapter::{
 
 /// Runtime module registry — read-only after construction, shared via Arc
 pub struct ModuleRegistry {
+    pub db: DatabaseConnection,
     // AI adapters
     pub llm: Arc<dyn LlmAdapter>,
     pub minor_llm: Arc<dyn LlmAdapter>,

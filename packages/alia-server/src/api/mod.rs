@@ -13,6 +13,7 @@ pub mod scheduler;
 pub mod sensors;
 pub mod settings;
 pub mod skills;
+pub mod tool_confirmations;
 pub mod tools;
 pub mod users;
 pub mod voice;
@@ -45,5 +46,6 @@ fn api_routes() -> Router<AppState> {
         .merge(personas::routes())
         .merge(insights::routes())
         .merge(skills::routes())
+        .merge(tool_confirmations::routes())
         .merge(tools::routes())
 }

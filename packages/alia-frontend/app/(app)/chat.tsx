@@ -1,15 +1,25 @@
 import { EmptyState } from '@/components/data/empty-state';
+import { ToolConfirmationCard } from '@/components/app/tool-confirmation-card';
+import { WorkspaceSidePanel } from '@/components/app/workspace-side-panel';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Icon } from '@/components/ui/icon';
 import { Text } from '@/components/ui/text';
 import { Textarea } from '@/components/ui/textarea';
 import { apiRequest, connectConversationStream } from '@/lib/api/client';
-import { useConversationMessages, useConversations, useCreateConversation } from '@/lib/api/hooks';
+import {
+  useApproveToolConfirmation,
+  useConversationMessages,
+  useConversations,
+  useCreateConversation,
+  useRejectToolConfirmation,
+  useToolConfirmations,
+} from '@/lib/api/hooks';
 import type {
   Conversation,
   ConversationMessage,
   SendConversationMessageResponse,
+  ToolConfirmation,
 } from '@/lib/api/types';
 import { useSession } from '@/lib/session/provider';
 import { useTranslation } from '@/lib/session/use-translation';
@@ -67,12 +77,28 @@ export default function ChatScreen() {
   const [pending, setPending] = React.useState<PendingTurn | null>(null);
   const [pageError, setPageError] = React.useState<string | null>(null);
   const messages = useConversationMessages(selectedId);
+  const confirmations = useToolConfirmations(selectedId);
+  const approveConfirmation = useApproveToolConfirmation();
+  const rejectConfirmation = useRejectToolConfirmation();
   const scrollRef = React.useRef<ScrollView | null>(null);
   const activeTurnRef = React.useRef<string | null>(null);
   const activeSocketRef = React.useRef<WebSocket | null>(null);
   const abortRef = React.useRef<AbortController | null>(null);
-  const isBusy = Boolean(pending && pending.status !== 'error' && pending.status !== 'stopped');
+  const confirmationBusy = approveConfirmation.isMutating || rejectConfirmation.isMutating;
+  const isBusy =
+    Boolean(pending && pending.status !== 'error' && pending.status !== 'stopped') ||
+    confirmationBusy;
   const selectedConversation = conversations.data?.find((item) => item.id === selectedId) ?? null;
+  const chatConfirmations = React.useMemo(
+    () =>
+      (confirmations.data ?? []).filter(
+        (confirmation) =>
+          confirmation.source === 'chat' &&
+          confirmation.conversation_id === selectedId &&
+          (!pending?.turnId || !confirmation.turn_id || confirmation.turn_id === pending.turnId)
+      ),
+    [confirmations.data, pending?.turnId, selectedId]
+  );
 
   React.useEffect(() => {
     if (!selectedId && !draftMode && conversations.data?.length) {
@@ -277,6 +303,28 @@ export default function ChatScreen() {
     setPending((current) => (current ? { ...current, status: 'stopped' } : current));
   }
 
+  async function approveToolConfirmation(confirmation: ToolConfirmation) {
+    setPageError(null);
+    try {
+      await approveConfirmation.trigger(confirmation.id);
+      await Promise.all([messages.mutate(), conversations.mutate(), confirmations.mutate()]);
+      setPending(null);
+    } catch (error) {
+      setPageError(errorMessage(error, tr('confirmations.error.approve')));
+    }
+  }
+
+  async function rejectToolConfirmation(confirmation: ToolConfirmation) {
+    setPageError(null);
+    try {
+      await rejectConfirmation.trigger(confirmation.id);
+      await confirmations.mutate();
+      setPending(null);
+    } catch (error) {
+      setPageError(errorMessage(error, tr('confirmations.error.reject')));
+    }
+  }
+
   const contentBottomPadding = (desktop ? 16 : 86) + insets.bottom;
 
   return (
@@ -352,6 +400,15 @@ export default function ChatScreen() {
             {pending?.status === 'error' && pending.error ? (
               <InlineNotice destructive text={pending.error} />
             ) : null}
+            {chatConfirmations.map((confirmation) => (
+              <ToolConfirmationCard
+                key={confirmation.id}
+                confirmation={confirmation}
+                busy={confirmationBusy}
+                onApprove={() => approveToolConfirmation(confirmation)}
+                onReject={() => rejectToolConfirmation(confirmation)}
+              />
+            ))}
           </ScrollView>
 
           <View
@@ -395,6 +452,7 @@ export default function ChatScreen() {
             </View>
           </View>
         </View>
+        {desktop ? <WorkspaceSidePanel conversationId={selectedId} /> : null}
       </View>
     </View>
   );

@@ -33,7 +33,7 @@ use crate::providers::adapter::{
     AudioEncoding, CACHE_METADATA_SCHEMA, CacheEntry, CachedResponse, ChatMessage,
     ConversationEventEntry, DEFAULT_ASSISTANT_NAME, DEFAULT_CACHE_SCOPE, LlmAdapter,
     MemoryContextPack, RetrievalOpts, RouteDecision, RouterInput, SemanticCacheCandidate,
-    ToolDefinition, TtsRequest, sanitize_assistant_name,
+    ToolDefinition, ToolResult, TtsRequest, sanitize_assistant_name,
 };
 use crate::providers::sensor::SensorRegistry;
 use crate::settings::values::{
@@ -101,6 +101,13 @@ pub struct TextChatTurnOutput {
     pub streamed: bool,
     pub audio_streamed: bool,
     pub interrupted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfirmedToolResumeOutput {
+    pub turn_id: Uuid,
+    pub tool_result: ToolResult,
+    pub assistant_text: String,
 }
 
 struct PlannedExpression {
@@ -585,6 +592,98 @@ pub async fn run_text_chat_turn(
         audio_streamed: result.audio_streamed,
         interrupted: result.interrupted,
     })
+}
+
+pub async fn resume_confirmed_tool_confirmation(
+    confirmation: &crate::entity::tool_confirmation::Model,
+    modules: &ModuleRegistry,
+    event_bus: &EventBus,
+    policies: &PipelinePolicies,
+    debug_output: bool,
+) -> anyhow::Result<ConfirmedToolResumeOutput> {
+    let session_id = confirmation
+        .session_id
+        .ok_or_else(|| anyhow::anyhow!("chat confirmation missing session_id"))?;
+    let turn_id = confirmation
+        .turn_id
+        .ok_or_else(|| anyhow::anyhow!("chat confirmation missing turn_id"))?;
+    let continuation_value = confirmation
+        .continuation
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("chat confirmation missing continuation"))?;
+    let continuation: ToolConfirmationContinuation = serde_json::from_value(continuation_value)?;
+    let mut trace = AgentTrace {
+        session_id,
+        turn_id,
+        next_sequence: continuation.trace_next_sequence,
+    };
+    let llm = llm_for_confirmation_route(modules, &continuation.route);
+    let (tool_result, outcome) = resume_confirmed_tool_loop(
+        modules,
+        llm,
+        continuation.clone(),
+        confirmation.user_id,
+        session_id,
+        &policies.tools,
+        debug_output,
+        &mut trace,
+    )
+    .await?;
+    let assistant_text = if outcome.text.trim().is_empty() {
+        EMPTY_RESPONSE_FALLBACK.to_string()
+    } else {
+        outcome.text
+    };
+
+    modules
+        .conversation
+        .append_message(
+            session_id,
+            ChatMessage {
+                role: "assistant".into(),
+                content: assistant_text.clone(),
+                name: None,
+                ..ChatMessage::default()
+            },
+        )
+        .await?;
+    trace
+        .record(
+            modules,
+            "turn_completed_after_confirmation",
+            "pipeline",
+            Some("Turn resumed after tool confirmation".to_string()),
+            serde_json::json!({
+                "confirmation_id": confirmation.id,
+                "tool": confirmation.tool_name,
+                "route": continuation.route,
+                "used_tools": true,
+                "response_chars": assistant_text.chars().count(),
+            }),
+        )
+        .await;
+    event_bus.publish(ServerEvent::ConversationTurnCompleted {
+        channel_id: continuation.channel_id,
+        user_id: continuation.user_id_text,
+        user_uuid: confirmation.user_id,
+        session_id,
+    });
+
+    Ok(ConfirmedToolResumeOutput {
+        turn_id,
+        tool_result,
+        assistant_text,
+    })
+}
+
+fn llm_for_confirmation_route<'a>(modules: &'a ModuleRegistry, route: &str) -> &'a dyn LlmAdapter {
+    if route.starts_with("major_llm") {
+        modules.major_llm.as_ref()
+    } else if route == "minor_llm" {
+        modules.minor_llm.as_ref()
+    } else {
+        modules.llm.as_ref()
+    }
 }
 
 /// Process a single ChannelEvent through the AI pipeline.

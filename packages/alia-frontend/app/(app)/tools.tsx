@@ -1,4 +1,5 @@
 import { ListPage } from '@/components/app/page';
+import { ToolConfirmationCard } from '@/components/app/tool-confirmation-card';
 import { EmptyState } from '@/components/data/empty-state';
 import {
   FriendlyRecord,
@@ -14,8 +15,14 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input';
 import { Text } from '@/components/ui/text';
 import { Textarea } from '@/components/ui/textarea';
-import { useExecuteTool, useTools } from '@/lib/api/hooks';
-import type { JsonValue, ToolResult } from '@/lib/api/types';
+import {
+  useApproveToolConfirmation,
+  useExecuteTool,
+  useRejectToolConfirmation,
+  useToolConfirmations,
+  useTools,
+} from '@/lib/api/hooks';
+import type { JsonValue, ToolConfirmation, ToolResult } from '@/lib/api/types';
 import { useTranslation } from '@/lib/session/use-translation';
 import { Wrench } from 'lucide-react-native';
 import * as React from 'react';
@@ -25,30 +32,76 @@ export default function ToolsScreen() {
   const tr = useTranslation();
   const tools = useTools();
   const execute = useExecuteTool();
+  const confirmations = useToolConfirmations();
+  const approveConfirmation = useApproveToolConfirmation();
+  const rejectConfirmation = useRejectToolConfirmation();
   const [selected, setSelected] = React.useState('');
   const [argumentsJson, setArgumentsJson] = React.useState('{}');
+  const [formError, setFormError] = React.useState<string | null>(null);
+  const [manualResult, setManualResult] = React.useState<ToolResult | null>(null);
+  const manualConfirmations = React.useMemo(
+    () => (confirmations.data ?? []).filter((confirmation) => confirmation.source === 'manual'),
+    [confirmations.data]
+  );
+  const confirmationBusy = approveConfirmation.isMutating || rejectConfirmation.isMutating;
 
   React.useEffect(() => {
     if (!selected && tools.data?.[0]) setSelected(tools.data[0].name);
   }, [selected, tools.data]);
 
   async function runTool() {
-    await execute.trigger({
-      tool_name: selected,
-      arguments: JSON.parse(argumentsJson || '{}'),
-    });
+    setFormError(null);
+    let parsedArguments: unknown;
+    try {
+      parsedArguments = JSON.parse(argumentsJson || '{}');
+    } catch (error) {
+      setFormError(errorMessage(error, tr('tools.error.invalidJson')));
+      return;
+    }
+
+    try {
+      const result = await execute.trigger({
+        tool_name: selected,
+        arguments: parsedArguments,
+      });
+      setManualResult(isConfirmationResult(result) ? null : result);
+      await confirmations.mutate();
+    } catch (error) {
+      setFormError(errorMessage(error, tr('tools.error.execute')));
+    }
+  }
+
+  async function approveToolConfirmation(confirmation: ToolConfirmation) {
+    setFormError(null);
+    try {
+      const response = await approveConfirmation.trigger(confirmation.id);
+      setManualResult(response.result ?? null);
+      await confirmations.mutate();
+    } catch (error) {
+      setFormError(errorMessage(error, tr('confirmations.error.approve')));
+    }
+  }
+
+  async function rejectToolConfirmation(confirmation: ToolConfirmation) {
+    setFormError(null);
+    try {
+      await rejectConfirmation.trigger(confirmation.id);
+      await confirmations.mutate();
+    } catch (error) {
+      setFormError(errorMessage(error, tr('confirmations.error.reject')));
+    }
   }
 
   return (
     <ListPage
       title={tr('tools.title')}
-      description="Tool definitions are exposed by the server registry. Manual execution uses the same HTTP contract as other clients."
+      description={tr('tools.description')}
       data={tools.data ?? []}
       keyExtractor={(tool) => tool.name}
       empty={
         <EmptyState
-          title="No tools found"
-          description="Tool providers register executable functions during server startup."
+          title={tr('tools.empty.title')}
+          description={tr('tools.empty.description')}
           icon={Wrench}
         />
       }
@@ -56,12 +109,10 @@ export default function ToolsScreen() {
         <Card>
           <CardHeader>
             <CardTitle>{tr('tools.execute')}</CardTitle>
-            <CardDescription>
-              Use with care. Tools may touch external systems depending on server configuration.
-            </CardDescription>
+            <CardDescription>{tr('tools.execute.description')}</CardDescription>
           </CardHeader>
           <CardContent className="gap-4">
-            <Field label="Tool name">
+            <Field label={tr('tools.name')}>
               <Input value={selected} onChangeText={setSelected} placeholder="tool.name" />
             </Field>
             <Field label={tr('tools.arguments')}>
@@ -71,12 +122,29 @@ export default function ToolsScreen() {
                 className="min-h-32 font-mono"
               />
             </Field>
-            <Button onPress={runTool} disabled={!selected || execute.isMutating}>
-              <Text>{execute.isMutating ? 'Executing...' : tr('tools.execute')}</Text>
+            <Button onPress={runTool} disabled={!selected || execute.isMutating || confirmationBusy}>
+              <Text>{execute.isMutating ? tr('tools.executing') : tr('tools.execute')}</Text>
             </Button>
-            {execute.data ? <ToolResultCard result={execute.data} /> : null}
-            {execute.error ? (
-              <Text className="text-destructive text-sm">{execute.error.message}</Text>
+            {manualConfirmations.length ? (
+              <View className="gap-3">
+                <Text className="text-sm font-medium">{tr('confirmations.pendingTitle')}</Text>
+                {manualConfirmations.map((confirmation) => (
+                  <ToolConfirmationCard
+                    key={confirmation.id}
+                    confirmation={confirmation}
+                    result={confirmation.result ? manualResult : null}
+                    busy={confirmationBusy}
+                    onApprove={() => approveToolConfirmation(confirmation)}
+                    onReject={() => rejectToolConfirmation(confirmation)}
+                  />
+                ))}
+              </View>
+            ) : null}
+            {manualResult ? <ToolResultCard result={manualResult} /> : null}
+            {formError || execute.error ? (
+              <Text className="text-destructive text-sm">
+                {formError ?? execute.error?.message}
+              </Text>
             ) : null}
           </CardContent>
         </Card>
@@ -112,24 +180,27 @@ export default function ToolsScreen() {
 }
 
 function ToolResultCard({ result }: { result: ToolResult }) {
+  const tr = useTranslation();
+
   return (
     <View className="border-border bg-muted/40 gap-3 rounded-md border p-3">
       <View className="flex-row items-start justify-between gap-3">
         <View className="min-w-0 flex-1 gap-1">
-          <Text className="font-medium">Execution result</Text>
+          <Text className="font-medium">{tr('tools.result.title')}</Text>
           <Text className="text-muted-foreground text-xs" numberOfLines={1}>
-            Call {result.call_id}
+            {tr('tools.result.call')} {result.call_id}
           </Text>
         </View>
         <StatusBadge status={result.success ? 'success' : 'failed'} />
       </View>
       {result.display ? <Text className="text-sm leading-5">{result.display}</Text> : null}
-      <FriendlyRecord value={result.output} empty="The tool did not return displayable output." />
+      <FriendlyRecord value={result.output} empty={tr('tools.result.empty')} />
     </View>
   );
 }
 
 function ToolParameters({ value }: { value: JsonValue }) {
+  const tr = useTranslation();
   const fields = schemaFields(value);
   const required = schemaRequired(value);
 
@@ -137,8 +208,11 @@ function ToolParameters({ value }: { value: JsonValue }) {
     return (
       <InfoRows
         rows={[
-          { label: 'Input shape', value: formatFriendlyValue(value) },
-          { label: 'Required fields', value: required.length ? required.join(', ') : 'None' },
+          { label: tr('tools.parameters.inputShape'), value: formatFriendlyValue(value) },
+          {
+            label: tr('tools.parameters.requiredFields'),
+            value: required.length ? required.join(', ') : tr('tools.parameters.none'),
+          },
         ]}
       />
     );
@@ -148,8 +222,8 @@ function ToolParameters({ value }: { value: JsonValue }) {
     <View className="gap-3">
       <StatBadges
         items={[
-          { label: 'Fields', value: fields.length },
-          { label: 'Required', value: required.length },
+          { label: tr('tools.parameters.fields'), value: fields.length },
+          { label: tr('tools.parameters.required'), value: required.length },
         ]}
       />
       <View className="gap-2">
@@ -159,7 +233,7 @@ function ToolParameters({ value }: { value: JsonValue }) {
               <View className="min-w-0 flex-1">
                 <Text className="text-sm font-medium">{humanizeKey(name)}</Text>
                 <Text className="text-muted-foreground text-xs" numberOfLines={2}>
-                  {schemaDescription(field) || 'No description provided.'}
+                  {schemaDescription(field) || tr('tools.parameters.noDescription')}
                 </Text>
               </View>
               <StatusBadge status={required.includes(name) ? 'required' : schemaType(field)} />
@@ -168,7 +242,9 @@ function ToolParameters({ value }: { value: JsonValue }) {
         ))}
       </View>
       {fields.length > 6 ? (
-        <Text className="text-muted-foreground text-xs">+{fields.length - 6} more fields</Text>
+        <Text className="text-muted-foreground text-xs">
+          +{fields.length - 6} {tr('tools.parameters.moreFields')}
+        </Text>
       ) : null}
     </View>
   );
@@ -201,4 +277,20 @@ function schemaType(value: JsonValue): string {
 function schemaDescription(value: JsonValue): string | undefined {
   const description = schemaObject(value).description;
   return typeof description === 'string' ? description : undefined;
+}
+
+function isConfirmationResult(result: ToolResult) {
+  const output = result.output;
+  return Boolean(
+    output &&
+      typeof output === 'object' &&
+      !Array.isArray(output) &&
+      'requires_confirmation' in output &&
+      output.requires_confirmation === true
+  );
+}
+
+function errorMessage(error: unknown, fallback: string) {
+  if (error instanceof Error && error.message) return error.message;
+  return fallback;
 }

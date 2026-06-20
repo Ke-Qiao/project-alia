@@ -16,6 +16,7 @@ pub mod registry_dependency;
 pub mod skill;
 pub mod skill_preferred_tool;
 pub mod tool;
+pub mod tool_confirmation;
 pub mod user;
 pub mod user_active_persona;
 pub mod user_identity_link;

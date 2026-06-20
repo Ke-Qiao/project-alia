@@ -8,6 +8,7 @@ import {
 } from '@/lib/api/client';
 import type {
   AgentEvent,
+  ApproveToolConfirmationResponse,
   AuthResponse,
   ChannelsResponse,
   Conversation,
@@ -28,8 +29,11 @@ import type {
   SettingsResponse,
   SettingsUpdateResponse,
   Skill,
+  ToolConfirmation,
+  ToolConfirmationStatus,
   ToolDefinition,
   ToolResult,
+  RejectToolConfirmationResponse,
   UpdateConversationRequest,
 } from '@/lib/api/types';
 import { useSession } from '@/lib/session/provider';
@@ -305,14 +309,78 @@ export function useTools() {
 }
 
 export function useExecuteTool() {
-  return useApiMutation<{ tool_name: string; arguments: unknown; call_id?: string }, ToolResult>(
-    '/api/v1/tools/execute'
+  return useApiMutation<
+    { tool_name: string; arguments: unknown; call_id?: string; conversation_id?: string },
+    ToolResult
+  >('/api/v1/tools/execute');
+}
+
+export function useSandboxFiles(enabled = true, path = '') {
+  const session = useSession();
+  const key = enabled
+    ? keyFor(
+        session.effectiveBaseUrl,
+        session.accessToken,
+        normalizeApiPath('/api/v1/tools/execute', { tool: 'sandbox_list_files', path })
+      )
+    : null;
+  return useSWR(key, ([baseUrl, token]) =>
+    apiRequest<ToolResult>(baseUrl, '/api/v1/tools/execute', {
+      method: 'POST',
+      token,
+      body: {
+        tool_name: 'sandbox_list_files',
+        arguments: { path, max_depth: 3 },
+      },
+    })
+  );
+}
+
+export function useToolConfirmations(
+  conversationId?: string | null,
+  turnId?: string | null,
+  status: ToolConfirmationStatus | 'all' = 'pending'
+) {
+  const session = useSession();
+  const path = normalizeApiPath('/api/v1/tool-confirmations', {
+    conversation_id: conversationId ?? undefined,
+    turn_id: turnId ?? undefined,
+    status,
+  });
+  return useSWR(keyFor(session.effectiveBaseUrl, session.accessToken, path), ([, , endpoint]) =>
+    authedFetcher<ToolConfirmation[]>(session, endpoint)
+  );
+}
+
+export function useApproveToolConfirmation() {
+  const session = useSession();
+  return useSWRMutation(
+    keyFor(session.effectiveBaseUrl, session.accessToken, '__tool_confirmation_approve__'),
+    ([baseUrl, token], { arg }: MutationArg<string>) =>
+      apiRequest<ApproveToolConfirmationResponse>(
+        baseUrl,
+        `/api/v1/tool-confirmations/${arg}/approve`,
+        { method: 'POST', token }
+      )
+  );
+}
+
+export function useRejectToolConfirmation() {
+  const session = useSession();
+  return useSWRMutation(
+    keyFor(session.effectiveBaseUrl, session.accessToken, '__tool_confirmation_reject__'),
+    ([baseUrl, token], { arg }: MutationArg<string>) =>
+      apiRequest<RejectToolConfirmationResponse>(
+        baseUrl,
+        `/api/v1/tool-confirmations/${arg}/reject`,
+        { method: 'POST', token }
+      )
   );
 }
 
 export function useMemories(layer?: string) {
   const session = useSession();
-  const path = normalizeApiPath('/api/v1/memories', { layer, limit: 100 });
+  const path = normalizeApiPath('/api/v1/memories', { layer, limit: 500 });
   return useSWR(keyFor(session.effectiveBaseUrl, session.accessToken, path), ([, , endpoint]) =>
     authedFetcher<MemoryInfo[]>(session, endpoint)
   );

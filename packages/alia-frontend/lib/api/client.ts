@@ -43,6 +43,32 @@ function isJsonResponse(response: Response) {
   return response.headers.get('content-type')?.includes('application/json') ?? false;
 }
 
+function readableErrorMessage(value: JsonValue | undefined, fallback: string): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (Array.isArray(value)) {
+    const message = value
+      .map((item) => readableErrorMessage(item, ''))
+      .find((item) => item.trim().length > 0);
+    return message ?? fallback;
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, JsonValue>;
+    for (const key of ['message', 'detail', 'error', 'reason', 'description']) {
+      const message = readableErrorMessage(record[key], '');
+      if (message.trim().length > 0) return message;
+    }
+    const code = readableErrorMessage(record.code, '');
+    if (code.trim().length > 0) return code;
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
 export async function apiRequest<T>(
   baseUrl: string | null,
   path: string,
@@ -64,10 +90,10 @@ export async function apiRequest<T>(
   const payload = jsonResponse ? ((await response.json()) as JsonValue) : null;
 
   if (!response.ok) {
-    const message =
-      payload && typeof payload === 'object' && !Array.isArray(payload)
-        ? String(payload.error ?? payload.message ?? `Request failed with ${response.status}`)
-        : `Request failed with ${response.status}`;
+    const message = readableErrorMessage(
+      payload ?? undefined,
+      `Request failed with ${response.status}`
+    );
     throw new ApiError(response.status, message, payload);
   }
 
