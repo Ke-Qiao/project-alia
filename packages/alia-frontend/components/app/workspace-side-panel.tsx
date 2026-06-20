@@ -17,7 +17,7 @@ import {
 import type { AgentEvent, JsonValue, ToolConfirmation, ToolResult } from '@/lib/api/types';
 import { useTranslation } from '@/lib/session/use-translation';
 import { cn } from '@/lib/utils';
-import { Activity, ChevronLeft, ChevronRight, FileText, Play, RefreshCw, Terminal, Wrench } from 'lucide-react-native';
+import { Activity, ChevronLeft, ChevronRight, Eye, FileText, Play, RefreshCw, Terminal, Wrench } from 'lucide-react-native';
 import * as React from 'react';
 import { ScrollView, View } from 'react-native';
 
@@ -61,6 +61,8 @@ export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) 
   const [activeTab, setActiveTab] = React.useState<WorkspaceTab>('files');
   const [commandError, setCommandError] = React.useState<string | null>(null);
   const [commandResult, setCommandResult] = React.useState<ToolResult | null>(null);
+  const [filePreviewError, setFilePreviewError] = React.useState<string | null>(null);
+  const [filePreviewResult, setFilePreviewResult] = React.useState<ToolResult | null>(null);
   const events = useConversationEvents(conversationId, 500);
   const confirmations = useToolConfirmations(conversationId, undefined, 'all');
   const sandboxFiles = useSandboxFiles(open && activeTab === 'files');
@@ -89,9 +91,29 @@ export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) 
   const traceEvents = events.data ?? [];
   const commandBusy =
     executeTool.isMutating || approveConfirmation.isMutating || rejectConfirmation.isMutating;
+  const filePreviewBusy = executeTool.isMutating && activeTab === 'files';
 
   async function refreshWorkspaceData() {
     await Promise.all([confirmations.mutate(), events.mutate(), sandboxFiles.mutate()]);
+  }
+
+  async function readSandboxFile(entry: SandboxEntry) {
+    if (entry.kind !== 'file') return;
+    setFilePreviewError(null);
+    setFilePreviewResult(null);
+    try {
+      const result = await executeTool.trigger({
+        tool_name: 'sandbox_read_file',
+        conversation_id: conversationId ?? undefined,
+        arguments: {
+          path: entry.path,
+          max_bytes: 65536,
+        },
+      });
+      setFilePreviewResult(result);
+    } catch (error) {
+      setFilePreviewError(errorMessage(error, tr('workspacePanel.filePreviewError')));
+    }
   }
 
   async function runSandboxCommand(draft: SandboxCommandDraft) {
@@ -207,6 +229,10 @@ export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) 
             currentPath={sandboxPath}
             loading={sandboxFiles.isLoading}
             error={sandboxFiles.error?.message}
+            preview={filePreviewResult}
+            previewError={filePreviewError}
+            previewLoading={filePreviewBusy}
+            onOpenFile={readSandboxFile}
             onRefresh={() => sandboxFiles.mutate()}
           />
         ) : null}
@@ -236,12 +262,20 @@ function FilesPanel({
   entries,
   error,
   loading,
+  preview,
+  previewError,
+  previewLoading,
+  onOpenFile,
   onRefresh,
 }: {
   currentPath: string;
   entries: SandboxEntry[];
   error?: string;
   loading: boolean;
+  preview?: ToolResult | null;
+  previewError?: string | null;
+  previewLoading: boolean;
+  onOpenFile: (entry: SandboxEntry) => void;
   onRefresh: () => void;
 }) {
   const tr = useTranslation();
@@ -256,6 +290,8 @@ function FilesPanel({
           {tr('workspacePanel.currentPath')}: {currentPath}
         </Text>
       </View>
+      {preview ? <FilePreviewCard result={preview} /> : null}
+      {previewError ? <Text className="text-destructive text-sm">{previewError}</Text> : null}
       <View className="flex-row items-center justify-between gap-2">
         <Text className="text-sm font-medium">{tr('workspacePanel.files')}</Text>
         <Button size="sm" variant="outline" onPress={onRefresh}>
@@ -275,12 +311,55 @@ function FilesPanel({
               <Text className="min-w-0 flex-1 text-sm" numberOfLines={1}>
                 {entry.path}
               </Text>
-              <StatusBadge status={entry.kind} />
+              <View className="flex-row items-center gap-2">
+                <StatusBadge status={entry.kind} />
+                {entry.kind === 'file' ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={previewLoading}
+                    onPress={() => onOpenFile(entry)}>
+                    <Icon as={Eye} className="size-4" />
+                    <Text>
+                      {previewLoading ? tr('workspacePanel.openingFile') : tr('workspacePanel.openFile')}
+                    </Text>
+                  </Button>
+                ) : null}
+              </View>
             </View>
             <Text className="text-muted-foreground text-xs">{entry.size} B</Text>
           </View>
         ))
       )}
+    </View>
+  );
+}
+
+function FilePreviewCard({ result }: { result: ToolResult }) {
+  const tr = useTranslation();
+  const output = jsonObject(result.output);
+  const path = stringValue(output?.path) ?? tr('workspacePanel.filePreview');
+  const text = stringValue(output?.text) ?? '';
+  const bytesRead = numberValue(output?.bytes_read);
+  const truncated = output?.truncated === true;
+
+  return (
+    <View className="border-border gap-2 rounded-md border p-3">
+      <View className="flex-row items-start justify-between gap-2">
+        <View className="min-w-0 flex-1">
+          <Text className="text-sm font-medium">{tr('workspacePanel.filePreview')}</Text>
+          <Text className="text-muted-foreground text-xs" numberOfLines={1}>
+            {path}
+          </Text>
+        </View>
+        <StatusBadge status={truncated ? 'truncated' : 'read'} />
+      </View>
+      {bytesRead !== undefined ? (
+        <Text className="text-muted-foreground text-xs">
+          {tr('workspacePanel.bytesRead')}: {bytesRead} B
+        </Text>
+      ) : null}
+      <CodeBlock title={tr('workspacePanel.fileContent')} text={text} />
     </View>
   );
 }
@@ -626,4 +705,8 @@ function jsonObject(value: JsonValue | undefined): Record<string, JsonValue> | n
 
 function stringValue(value: JsonValue | undefined) {
   return typeof value === 'string' ? value : undefined;
+}
+
+function numberValue(value: JsonValue | undefined) {
+  return typeof value === 'number' ? value : undefined;
 }

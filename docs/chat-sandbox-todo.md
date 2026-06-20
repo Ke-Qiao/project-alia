@@ -101,6 +101,11 @@ sync with voice and device channels.
   - Manual command execution still goes through the server confirmation queue.
   - Approval refreshes workspace command history and sandbox state.
 
+- [x] Add sandbox file preview.
+  - File rows can open bounded text previews through `sandbox_read_file`.
+  - Directories and non-files remain non-readable from the preview action.
+  - Preview states are localized across Chinese, Japanese, and English.
+
 ## Deferred
 
 - [ ] Full terminal/PTY experience.
