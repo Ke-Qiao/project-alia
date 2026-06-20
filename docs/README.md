@@ -6,6 +6,8 @@ below when trying to understand the active architecture.
 
 ## Start Here
 
+- [Product direction](product-direction.md) defines the current product north
+  star: an emotionally present companion entity with agent capabilities.
 - [Architecture overview](architecture/overview.md) explains the system shape,
   packages, shared crates, and the main runtime boundaries.
 - [Voice pipeline](architecture/voice-pipeline.md) follows a wake word turn from
@@ -43,6 +45,8 @@ below when trying to understand the active architecture.
 
 ## Tracking
 
+- [Chat and sandbox TODO](chat-sandbox-todo.md) tracks the supporting text chat,
+  workspace, sandbox, and approval infrastructure.
 - [Server TODO](todo.md) tracks known server-side implementation gaps and
   follow-up work.
 

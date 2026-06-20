@@ -1,12 +1,23 @@
 # Text Chat And Sandbox TODO
 
-Last reviewed: 2026-06-16.
+Last reviewed: 2026-06-20.
 
-This checklist tracks the product work for adding a Cursor/OpenClaw-style text
-chat surface to Alia, followed by a controlled local sandbox. The guiding rule
-is to reuse the existing Alia pipeline instead of creating a separate direct LLM
-path, so text chat keeps memory, routing, tools, cache, and expression traces in
-sync with voice and device channels.
+This checklist tracks Alia's supporting text chat, workspace, sandbox, and
+approval infrastructure. These features are the background agent capability
+layer. They are not the product north star.
+
+The current product direction is defined in
+[Product Direction](product-direction.md): Alia is an emotionally present
+companion entity with agent capabilities. Text chat and sandbox work should
+reuse the existing Alia pipeline so memory, routing, tools, cache, expression
+traces, voice, and device channels stay aligned.
+
+Implementation priority should remain:
+
+1. Preserve the low-latency presence loop.
+2. Add safe, transparent background agency where useful.
+3. Keep advanced workspace and sandbox features secondary to emotional
+   companionship, proactive behavior, and embodied expression.
 
 ## Phase 1: Backend Text Chat API
 
@@ -114,6 +125,12 @@ sync with voice and device channels.
 ## Deferred
 
 - [ ] Full terminal/PTY experience.
+  - Defer until presence, proactive conversation, and expression loops are
+    stable.
 - [ ] Multi-file diff application UI.
+  - Useful for background tasks, but should stay in the advanced workspace.
 - [ ] Long-running background tasks.
+  - Should be added only after proactive behavior has clear interruption and
+    notification rules.
 - [ ] Remote container or VM-backed isolation.
+  - Treat as an advanced safety/runtime option, not a core companion feature.
