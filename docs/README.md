@@ -8,6 +8,8 @@ below when trying to understand the active architecture.
 
 - [Product direction](product-direction.md) defines the current product north
   star: an emotionally present companion entity with agent capabilities.
+- [Proactive companion MVP](proactive-mvp.md) specifies the first proactive
+  emotional interaction slice and its safety boundaries.
 - [Architecture overview](architecture/overview.md) explains the system shape,
   packages, shared crates, and the main runtime boundaries.
 - [Voice pipeline](architecture/voice-pipeline.md) follows a wake word turn from

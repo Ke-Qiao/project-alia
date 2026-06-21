@@ -204,6 +204,8 @@ should be designed around expressive intent rather than raw servo choreography.
 
 ### Phase B: Proactive MVP
 
+- Use [Proactive Companion MVP](proactive-mvp.md) as the implementation
+  boundary.
 - Add proactive settings: enabled, quiet hours, frequency budget.
 - Add initial proactive triggers.
 - Generate proactive turns through the normal conversation pipeline.

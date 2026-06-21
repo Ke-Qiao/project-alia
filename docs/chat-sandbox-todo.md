@@ -19,6 +19,10 @@ Implementation priority should remain:
 3. Keep advanced workspace and sandbox features secondary to emotional
    companionship, proactive behavior, and embodied expression.
 
+Proactive companion behavior is tracked separately in
+[Proactive Companion MVP](proactive-mvp.md). That work should happen before
+expanding the workspace into a fuller IDE-like agent environment.
+
 ## Phase 1: Backend Text Chat API
 
 - [x] Add first-class conversation creation and update endpoints.
