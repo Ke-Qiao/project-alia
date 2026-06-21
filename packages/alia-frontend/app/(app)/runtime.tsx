@@ -7,18 +7,31 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Icon } from '@/components/ui/icon';
 import { Progress } from '@/components/ui/progress';
 import { Text } from '@/components/ui/text';
-import { useChannels, useHealth, useMemoryPrivacy, useRelationshipProfile } from '@/lib/api/hooks';
+import {
+  useChannels,
+  useHealth,
+  useMemoryPrivacy,
+  useProactiveStatus,
+  useRelationshipProfile,
+  useRunProactiveCheck,
+  useSubmitProactiveFeedback,
+} from '@/lib/api/hooks';
+import type { ProactiveAttempt } from '@/lib/api/types';
 import { useSession } from '@/lib/session/provider';
 import { useTranslation } from '@/lib/session/use-translation';
 import { Link, type Href } from 'expo-router';
 import {
+  Bell,
   Cable,
   ChevronRight,
+  Clock3,
   Database,
   HeartPulse,
+  MessageCircle,
   Server,
   Settings,
   Sparkles,
+  ThumbsUp,
   type LucideIcon,
 } from 'lucide-react-native';
 import { View } from 'react-native';
@@ -30,6 +43,10 @@ export default function RuntimeScreen() {
   const channels = useChannels();
   const memory = useMemoryPrivacy();
   const relationship = useRelationshipProfile();
+  const proactive = useProactiveStatus();
+  const runProactiveCheck = useRunProactiveCheck();
+  const latestProactiveAttempt = proactive.data?.recent_attempts[0] ?? null;
+  const submitProactiveFeedback = useSubmitProactiveFeedback(latestProactiveAttempt?.id);
   const modules = Object.entries(health.data?.modules ?? {});
   const activeConnectors = channels.data?.active ?? [];
   const disabledConnectors = channels.data?.disabled ?? [];
@@ -90,6 +107,28 @@ export default function RuntimeScreen() {
           </View>
         </CardContent>
       </Card>
+
+      <ProactiveCard
+        loading={proactive.isLoading}
+        data={proactive.data}
+        latestAttempt={latestProactiveAttempt}
+        checking={runProactiveCheck.isMutating}
+        feedbackBusy={submitProactiveFeedback.isMutating}
+        onCheck={async () => {
+          await runProactiveCheck.trigger({
+            trigger_type: 'time_check_in',
+            reason: tr('runtime.proactive.manualReason'),
+            manual_override: true,
+          });
+          await proactive.mutate();
+        }}
+        onFeedback={async (feedback) => {
+          if (!latestProactiveAttempt) return;
+          await submitProactiveFeedback.trigger({ feedback });
+          await proactive.mutate();
+        }}
+        tr={tr}
+      />
 
       <View className="gap-3 md:flex-row">
         <AssistantSummaryCard
@@ -287,6 +326,142 @@ export default function RuntimeScreen() {
       </View>
     </Page>
   );
+}
+
+function ProactiveCard({
+  checking,
+  data,
+  feedbackBusy,
+  latestAttempt,
+  loading,
+  onCheck,
+  onFeedback,
+  tr,
+}: {
+  checking: boolean;
+  data: ReturnType<typeof useProactiveStatus>['data'];
+  feedbackBusy: boolean;
+  latestAttempt: ProactiveAttempt | null;
+  loading: boolean;
+  onCheck: () => Promise<void>;
+  onFeedback: (feedback: 'later' | 'less_often' | 'helpful') => Promise<void>;
+  tr: (key: string) => string;
+}) {
+  const conversationId = data?.conversation_id ?? data?.state.conversation_id ?? null;
+  const unread = data?.unread_count ?? data?.state.unread_count ?? 0;
+  const canFeedback = Boolean(latestAttempt && latestAttempt.status !== 'failed');
+  const busy = checking || feedbackBusy;
+  const title = latestAttempt
+    ? proactiveAttemptTitle(tr, latestAttempt)
+    : tr('runtime.proactive.empty.title');
+  const description = latestAttempt
+    ? proactiveAttemptDescription(tr, latestAttempt)
+    : tr('runtime.proactive.empty.description');
+
+  return (
+    <Card>
+      <CardContent className="gap-4 p-5">
+        <View className="gap-3 md:flex-row md:items-start md:justify-between">
+          <View className="min-w-0 flex-1 gap-2">
+            <View className="flex-row flex-wrap items-center gap-2">
+              <Badge variant={unread > 0 ? 'default' : data?.policy.enabled ? 'secondary' : 'outline'}>
+                <Text>
+                  {loading
+                    ? tr('runtime.proactive.status.loading')
+                    : unread > 0
+                      ? formatRuntimeText(tr, 'runtime.proactive.status.unread', { count: unread })
+                      : data?.policy.enabled
+                        ? tr('runtime.proactive.status.enabled')
+                        : tr('runtime.proactive.status.disabled')}
+                </Text>
+              </Badge>
+              {latestAttempt?.manual_override ? (
+                <Badge variant="outline">
+                  <Text>{tr('runtime.proactive.manual')}</Text>
+                </Badge>
+              ) : null}
+            </View>
+            <Text className="text-lg font-semibold">{title}</Text>
+            <Text className="text-muted-foreground text-sm leading-5">{description}</Text>
+          </View>
+          <View className="bg-secondary size-11 items-center justify-center rounded-lg">
+            <Icon as={Bell} className="size-5" />
+          </View>
+        </View>
+
+        <View className="gap-2 md:flex-row">
+          <Button variant="outline" className="flex-1" onPress={onCheck} disabled={busy}>
+            <Icon as={Clock3} className="size-4" />
+            <Text>
+              {checking ? tr('runtime.proactive.checking') : tr('runtime.proactive.checkNow')}
+            </Text>
+          </Button>
+          {conversationId ? (
+            <Link href={`/chat?conversation=${conversationId}` as Href} asChild>
+              <Button variant="outline" className="flex-1">
+                <Icon as={MessageCircle} className="size-4" />
+                <Text>{tr('runtime.proactive.open')}</Text>
+              </Button>
+            </Link>
+          ) : null}
+        </View>
+
+        <View className="gap-2 md:flex-row">
+          <Button
+            variant="ghost"
+            size="sm"
+            className="flex-1"
+            onPress={() => onFeedback('later')}
+            disabled={!canFeedback || busy}>
+            <Icon as={Clock3} className="size-4" />
+            <Text>{tr('runtime.proactive.feedback.later')}</Text>
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="flex-1"
+            onPress={() => onFeedback('less_often')}
+            disabled={!canFeedback || busy}>
+            <Icon as={Bell} className="size-4" />
+            <Text>{tr('runtime.proactive.feedback.lessOften')}</Text>
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="flex-1"
+            onPress={() => onFeedback('helpful')}
+            disabled={!canFeedback || busy}>
+            <Icon as={ThumbsUp} className="size-4" />
+            <Text>{tr('runtime.proactive.feedback.helpful')}</Text>
+          </Button>
+        </View>
+      </CardContent>
+    </Card>
+  );
+}
+
+function proactiveAttemptTitle(tr: (key: string) => string, attempt: ProactiveAttempt) {
+  if (attempt.status === 'spoken' || attempt.status === 'feedback') {
+    return attempt.message_preview || tr('runtime.proactive.spoken.title');
+  }
+  if (attempt.status === 'suppressed') return tr('runtime.proactive.suppressed.title');
+  if (attempt.status === 'failed') return tr('runtime.proactive.failed.title');
+  return tr('runtime.proactive.candidate.title');
+}
+
+function proactiveAttemptDescription(tr: (key: string) => string, attempt: ProactiveAttempt) {
+  if (attempt.status === 'spoken' || attempt.status === 'feedback') {
+    return attempt.reason || tr('runtime.proactive.spoken.description');
+  }
+  if (attempt.status === 'suppressed') {
+    return formatRuntimeText(tr, 'runtime.proactive.suppressed.description', {
+      reason: attempt.suppression_reason || 'policy',
+    });
+  }
+  if (attempt.status === 'failed') {
+    return attempt.error || tr('runtime.proactive.failed.description');
+  }
+  return attempt.reason || tr('runtime.proactive.candidate.description');
 }
 
 function AssistantSummaryCard({

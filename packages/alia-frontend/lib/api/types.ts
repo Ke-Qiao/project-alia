@@ -250,6 +250,96 @@ export type RejectToolConfirmationResponse = {
   confirmation: ToolConfirmation;
 };
 
+export type ProactiveAttemptStatus =
+  | 'candidate'
+  | 'suppressed'
+  | 'spoken'
+  | 'failed'
+  | 'feedback';
+
+export type ProactiveFeedbackKind = 'later' | 'less_often' | 'helpful';
+
+export type ProactivePolicySummary = {
+  enabled: boolean;
+  quiet_hours: string[];
+  daily_budget: number;
+  min_gap_minutes: number;
+  cooldown_after_reject_minutes: number;
+  allowed_trigger_types: string[];
+  sensitive_topics: string[];
+};
+
+export type ProactiveState = {
+  user_id: string;
+  conversation_id?: string | null;
+  daily_budget_date?: string | null;
+  attempts_today: number;
+  unread_count: number;
+  cooldown_until?: string | null;
+  last_attempt_id?: string | null;
+  last_attempt_at?: string | null;
+  last_spoken_at?: string | null;
+  less_often_level: number;
+};
+
+export type ProactiveAttempt = {
+  id: string;
+  user_id: string;
+  conversation_id?: string | null;
+  turn_id?: string | null;
+  trigger_type: string;
+  trigger_source: string;
+  reason: string;
+  status: ProactiveAttemptStatus;
+  manual_override: boolean;
+  policy_snapshot: JsonValue;
+  suppression_reason?: string | null;
+  message_preview?: string | null;
+  feedback?: ProactiveFeedbackKind | null;
+  error?: string | null;
+  created_at: string;
+  resolved_at?: string | null;
+};
+
+export type ProactiveStatusResponse = {
+  policy: ProactivePolicySummary;
+  state: ProactiveState;
+  conversation_id?: string | null;
+  unread_count: number;
+  recent_attempts: ProactiveAttempt[];
+};
+
+export type ProactiveCheckRequest = {
+  trigger_type?: string;
+  reason?: string;
+  manual_override?: boolean;
+};
+
+export type ProactiveCheckResponse = {
+  policy: ProactivePolicySummary;
+  state: ProactiveState;
+  attempt: ProactiveAttempt;
+  conversation_id: string;
+  generated: boolean;
+  suppressed: boolean;
+  suppression_reason?: string | null;
+  assistant?: {
+    role: string;
+    content: string;
+    turn_id: string;
+  } | null;
+};
+
+export type ProactiveFeedbackRequest = {
+  feedback: ProactiveFeedbackKind;
+};
+
+export type ProactiveFeedbackResponse = {
+  policy: ProactivePolicySummary;
+  state: ProactiveState;
+  attempt: ProactiveAttempt;
+};
+
 export type MemoryInfo = {
   id: string;
   memory_layer: string;

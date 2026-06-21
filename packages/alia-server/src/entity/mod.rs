@@ -10,6 +10,8 @@ pub mod insight_log;
 pub mod llm_cache;
 pub mod persona;
 pub mod plugin_storage_record;
+pub mod proactive_attempt;
+pub mod proactive_user_state;
 pub mod refresh_token;
 pub mod registry_artifact;
 pub mod registry_dependency;

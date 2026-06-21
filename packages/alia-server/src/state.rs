@@ -9,6 +9,7 @@ use crate::config::ServerConfig;
 use crate::event::EventBus;
 use crate::module::ModuleRegistry;
 use crate::plugins::PluginStorageService;
+use crate::proactive::ProactiveService;
 use crate::providers::sensor::SensorRegistry;
 use crate::registry::ArtifactRegistry;
 use crate::scheduler::{ActionRegistry, ConditionRegistry};
@@ -22,6 +23,7 @@ pub struct AppState {
     pub event_bus: EventBus,
     pub artifacts: Arc<ArtifactRegistry>,
     pub plugin_storage: Arc<PluginStorageService>,
+    pub proactive: Arc<ProactiveService>,
     pub modules: Arc<ModuleRegistry>,
     pub sensors: Arc<SensorRegistry>,
     pub conditions: Arc<ConditionRegistry>,

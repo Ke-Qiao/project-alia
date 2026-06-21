@@ -660,6 +660,40 @@ pub struct PoliciesSection {
     pub scheduler: SchedulerSection,
     #[serde(default)]
     pub tools: ToolsSection,
+    #[serde(default)]
+    pub proactive: ProactivePolicySection,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProactivePolicySection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_proactive_quiet_hours")]
+    pub quiet_hours: Vec<String>,
+    #[serde(default = "default_proactive_daily_budget")]
+    pub daily_budget: u32,
+    #[serde(default = "default_proactive_min_gap_minutes")]
+    pub min_gap_minutes: u32,
+    #[serde(default = "default_proactive_cooldown_after_reject_minutes")]
+    pub cooldown_after_reject_minutes: u32,
+    #[serde(default = "default_proactive_allowed_trigger_types")]
+    pub allowed_trigger_types: Vec<String>,
+    #[serde(default)]
+    pub sensitive_topics: Vec<String>,
+}
+
+impl Default for ProactivePolicySection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            quiet_hours: default_proactive_quiet_hours(),
+            daily_budget: default_proactive_daily_budget(),
+            min_gap_minutes: default_proactive_min_gap_minutes(),
+            cooldown_after_reject_minutes: default_proactive_cooldown_after_reject_minutes(),
+            allowed_trigger_types: default_proactive_allowed_trigger_types(),
+            sensitive_topics: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -699,6 +733,30 @@ impl Default for TranscriptCorrectionPolicySection {
 
 fn default_transcript_correction_provider() -> String {
     "default_llm".to_string()
+}
+
+fn default_proactive_quiet_hours() -> Vec<String> {
+    vec!["23:00-08:00".to_string()]
+}
+
+fn default_proactive_daily_budget() -> u32 {
+    4
+}
+
+fn default_proactive_min_gap_minutes() -> u32 {
+    90
+}
+
+fn default_proactive_cooldown_after_reject_minutes() -> u32 {
+    180
+}
+
+fn default_proactive_allowed_trigger_types() -> Vec<String> {
+    vec![
+        "time_check_in".to_string(),
+        "memory_follow_up".to_string(),
+        "event_notice".to_string(),
+    ]
 }
 
 fn default_transcript_correction_timeout() -> u64 {

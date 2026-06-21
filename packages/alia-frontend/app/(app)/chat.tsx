@@ -24,6 +24,7 @@ import type {
 import { useSession } from '@/lib/session/provider';
 import { useTranslation } from '@/lib/session/use-translation';
 import { cn } from '@/lib/utils';
+import { useLocalSearchParams } from 'expo-router';
 import {
   AlertCircle,
   MessageCircle,
@@ -66,6 +67,7 @@ type DisplayMessage = {
 export default function ChatScreen() {
   const tr = useTranslation();
   const session = useSession();
+  const params = useLocalSearchParams<{ conversation?: string | string[] }>();
   const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const desktop = width >= 900;
@@ -89,6 +91,9 @@ export default function ChatScreen() {
     Boolean(pending && pending.status !== 'error' && pending.status !== 'stopped') ||
     confirmationBusy;
   const selectedConversation = conversations.data?.find((item) => item.id === selectedId) ?? null;
+  const requestedConversationId = Array.isArray(params.conversation)
+    ? params.conversation[0]
+    : params.conversation;
   const chatConfirmations = React.useMemo(
     () =>
       (confirmations.data ?? []).filter(
@@ -105,6 +110,17 @@ export default function ChatScreen() {
       setSelectedId(conversations.data[0].id);
     }
   }, [conversations.data, draftMode, selectedId]);
+
+  React.useEffect(() => {
+    if (!requestedConversationId || isBusy || !conversations.data?.length) return;
+    const exists = conversations.data.some((item) => item.id === requestedConversationId);
+    if (exists && selectedId !== requestedConversationId) {
+      setDraftMode(false);
+      setSelectedId(requestedConversationId);
+      setPending(null);
+      setPageError(null);
+    }
+  }, [conversations.data, isBusy, requestedConversationId, selectedId]);
 
   const displayMessages = React.useMemo(
     () => buildDisplayMessages(messages.data ?? [], pending, selectedId, tr),

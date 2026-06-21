@@ -104,6 +104,14 @@ pub struct TextChatTurnOutput {
 }
 
 #[derive(Debug, Clone)]
+pub struct ProactiveChatTurnOutput {
+    pub session_id: Uuid,
+    pub turn_id: Uuid,
+    pub text: String,
+    pub interrupted: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct ConfirmedToolResumeOutput {
     pub turn_id: Uuid,
     pub tool_result: ToolResult,
@@ -580,6 +588,7 @@ pub async fn run_text_chat_turn(
         None,
         false,
         None,
+        None,
         turn_id,
     )
     .await?;
@@ -590,6 +599,98 @@ pub async fn run_text_chat_turn(
         text: result.text,
         streamed: result.streamed,
         audio_streamed: result.audio_streamed,
+        interrupted: result.interrupted,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_proactive_chat_turn(
+    prompt: &str,
+    user_id: &str,
+    session_id: Uuid,
+    modules: &ModuleRegistry,
+    channel: &dyn ChannelAdapter,
+    target: &ChannelTarget,
+    channel_id: &str,
+    event_bus: &EventBus,
+    debug_output: bool,
+    policies: &PipelinePolicies,
+) -> anyhow::Result<ProactiveChatTurnOutput> {
+    let result = process_text(
+        prompt,
+        user_id,
+        modules,
+        channel,
+        target,
+        channel_id,
+        event_bus,
+        debug_output,
+        false,
+        false,
+        &policies.conversation,
+        &policies.tools,
+        &policies.cache,
+        &policies.cache_policy,
+        &policies.memory,
+        None,
+        true,
+        None,
+        Some(session_id),
+        None,
+    )
+    .await?;
+
+    if result.session_id != session_id {
+        anyhow::bail!(
+            "proactive turn used unexpected session_id: expected {session_id}, got {}",
+            result.session_id
+        );
+    }
+
+    if !result.interrupted {
+        modules
+            .conversation
+            .append_message(
+                session_id,
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: result.text.clone(),
+                    name: None,
+                    ..ChatMessage::default()
+                },
+            )
+            .await?;
+        modules
+            .conversation
+            .append_event(
+                session_id,
+                ConversationEventEntry {
+                    turn_id: result.turn_id,
+                    sequence: 9000,
+                    event_type: "proactive_turn_started".to_string(),
+                    actor: "proactive".to_string(),
+                    summary: Some("Proactive assistant turn persisted".to_string()),
+                    payload: serde_json::json!({
+                        "assistant_only": true,
+                        "prompt_chars": prompt.chars().count(),
+                        "response_chars": result.text.chars().count(),
+                    }),
+                },
+            )
+            .await?;
+    }
+
+    event_bus.publish(ServerEvent::ConversationTurnCompleted {
+        channel_id: channel_id.to_string(),
+        user_id: user_id.to_string(),
+        user_uuid: stable_user_uuid(user_id),
+        session_id,
+    });
+
+    Ok(ProactiveChatTurnOutput {
+        session_id: result.session_id,
+        turn_id: result.turn_id,
+        text: result.text,
         interrupted: result.interrupted,
     })
 }
@@ -738,6 +839,7 @@ async fn process_event(
                 memory_config,
                 None,
                 false,
+                None,
                 None,
                 None,
             )
@@ -1010,6 +1112,7 @@ async fn process_event(
                 turn.interrupt_config.discard_interrupted_turn_history,
                 correction_trace,
                 None,
+                None,
             )
             .await
             {
@@ -1268,6 +1371,7 @@ async fn process_text(
     turn: Option<&VoiceTurn>,
     defer_persistence: bool,
     transcript_correction: Option<TranscriptCorrectionResult>,
+    session_id_override: Option<Uuid>,
     requested_turn_id: Option<Uuid>,
 ) -> anyhow::Result<TextResult> {
     let uid = stable_user_uuid(user_id);
@@ -1282,10 +1386,15 @@ async fn process_text(
     let memory_context_used = runtime_context_has_user_memory(&runtime_context);
 
     // 1. Get active session and load history
-    let session_id = modules
-        .conversation
-        .get_or_create_active_session(channel_id, user_id)
-        .await?;
+    let session_id = match session_id_override {
+        Some(session_id) => session_id,
+        None => {
+            modules
+                .conversation
+                .get_or_create_active_session(channel_id, user_id)
+                .await?
+        }
+    };
     let history = modules
         .conversation
         .get_history(

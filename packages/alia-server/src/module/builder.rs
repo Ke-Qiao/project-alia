@@ -18,6 +18,7 @@ use crate::module::registry::ModuleRegistry;
 use crate::plugins::PluginStorageService;
 #[cfg(feature = "plugin-home-assistant")]
 use crate::plugins::home_assistant::HomeAssistantPlugin;
+use crate::proactive::{ProactiveCheckActionExecutor, ProactiveService};
 use crate::providers::adapter::{
     CacheBackend, ConversationBackend, EmbeddingAdapter, LlmAdapter, MemoryBackend,
     SchedulerBackend, SttAdapter, ToolRegistry, TtsAdapter,
@@ -576,13 +577,29 @@ impl ServerBuilder {
             self.config.policies.transcript_correction.clone(),
         )));
 
+        let modules = Arc::new(registry);
+        let proactive = Arc::new(ProactiveService::new(
+            self.db.clone(),
+            modules.clone(),
+            self.event_bus.clone(),
+            settings.clone(),
+            pipeline_policies.clone(),
+            self.config.server.debug_output,
+        ));
+        action_registry
+            .register(Arc::new(ProactiveCheckActionExecutor::new(
+                proactive.clone(),
+            )))
+            .await;
+
         let state = AppState {
             db: self.db,
             channels: channel_registry,
             event_bus: self.event_bus,
             artifacts: artifact_registry,
             plugin_storage,
-            modules: Arc::new(registry),
+            proactive,
+            modules,
             sensors: sensor_registry,
             conditions: condition_registry,
             actions: action_registry,

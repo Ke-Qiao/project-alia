@@ -152,6 +152,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
       'core.policies.insights',
       'core.policies.cache',
       'core.policies.tools',
+      'core.policies.proactive',
     ],
     editablePrefixes: [
       'core.policies.routing',
@@ -160,6 +161,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
       'core.policies.insights',
       'core.policies.cache',
       'core.policies.tools',
+      'core.policies.proactive',
     ],
     links: [
       {

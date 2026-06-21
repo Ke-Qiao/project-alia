@@ -8,6 +8,7 @@ pub mod insights;
 pub mod memories;
 pub mod personas;
 pub mod plugins;
+pub mod proactive;
 pub mod rules;
 pub mod scheduler;
 pub mod sensors;
@@ -38,6 +39,7 @@ fn api_routes() -> Router<AppState> {
         .merge(voice::routes())
         .merge(conversations::routes())
         .merge(plugins::routes())
+        .merge(proactive::routes())
         .merge(rules::routes())
         .merge(scheduler::routes())
         .merge(settings::routes())

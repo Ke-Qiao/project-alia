@@ -918,6 +918,41 @@ impl SettingsRegistry {
                 ),
                 schema("Refresh Tool Search Embeddings", "bool", false),
             ),
+            (
+                "core.policies.proactive.enabled",
+                json!(config.policies.proactive.enabled),
+                schema("Enable Proactive Companion", "bool", false),
+            ),
+            (
+                "core.policies.proactive.quiet_hours",
+                json!(config.policies.proactive.quiet_hours),
+                schema("Proactive Quiet Hours", "string[]", false),
+            ),
+            (
+                "core.policies.proactive.daily_budget",
+                json!(config.policies.proactive.daily_budget),
+                schema("Proactive Daily Budget", "number", false),
+            ),
+            (
+                "core.policies.proactive.min_gap_minutes",
+                json!(config.policies.proactive.min_gap_minutes),
+                schema("Proactive Minimum Gap Minutes", "number", false),
+            ),
+            (
+                "core.policies.proactive.cooldown_after_reject_minutes",
+                json!(config.policies.proactive.cooldown_after_reject_minutes),
+                schema("Proactive Rejection Cooldown Minutes", "number", false),
+            ),
+            (
+                "core.policies.proactive.allowed_trigger_types",
+                json!(config.policies.proactive.allowed_trigger_types),
+                schema("Proactive Allowed Trigger Types", "string[]", false),
+            ),
+            (
+                "core.policies.proactive.sensitive_topics",
+                json!(config.policies.proactive.sensitive_topics),
+                schema("Proactive Sensitive Topics", "string[]", false),
+            ),
             // Profiles
             (
                 "core.profiles.default_voice",

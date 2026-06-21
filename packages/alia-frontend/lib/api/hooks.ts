@@ -22,6 +22,11 @@ import type {
   MemoryConsolidationResult,
   MemoryInfo,
   MemoryPrivacy,
+  ProactiveCheckRequest,
+  ProactiveCheckResponse,
+  ProactiveFeedbackRequest,
+  ProactiveFeedbackResponse,
+  ProactiveStatusResponse,
   RelationshipProfile,
   SensorSummary,
   SendConversationMessageRequest,
@@ -375,6 +380,32 @@ export function useRejectToolConfirmation() {
         `/api/v1/tool-confirmations/${arg}/reject`,
         { method: 'POST', token }
       )
+  );
+}
+
+export function useProactiveStatus() {
+  const session = useSession();
+  return useSWR(
+    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/proactive/status'),
+    ([, , path]) => authedFetcher<ProactiveStatusResponse>(session, path)
+  );
+}
+
+export function useRunProactiveCheck() {
+  return useApiMutation<ProactiveCheckRequest, ProactiveCheckResponse>('/api/v1/proactive/check');
+}
+
+export function useSubmitProactiveFeedback(attemptId?: string | null) {
+  const session = useSession();
+  const path = attemptId ? `/api/v1/proactive/attempts/${attemptId}/feedback` : null;
+  return useSWRMutation(
+    path ? keyFor(session.effectiveBaseUrl, session.accessToken, path) : null,
+    ([baseUrl, token, endpoint], { arg }: MutationArg<ProactiveFeedbackRequest>) =>
+      apiRequest<ProactiveFeedbackResponse>(baseUrl, endpoint, {
+        method: 'POST',
+        body: arg,
+        token,
+      })
   );
 }
 

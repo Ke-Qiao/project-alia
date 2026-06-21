@@ -191,6 +191,29 @@ async fn expression_policy_settings_are_registered() {
 }
 
 #[tokio::test]
+async fn proactive_policy_settings_are_registered() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let config = ServerConfig::load(&workspace.join("config/server.example.toml")).unwrap();
+    let settings = SettingsRegistry::new();
+    settings.seed_from_config(&config).await;
+
+    for key in [
+        "core.policies.proactive.enabled",
+        "core.policies.proactive.quiet_hours",
+        "core.policies.proactive.daily_budget",
+        "core.policies.proactive.min_gap_minutes",
+        "core.policies.proactive.cooldown_after_reject_minutes",
+        "core.policies.proactive.allowed_trigger_types",
+        "core.policies.proactive.sensitive_topics",
+    ] {
+        assert!(
+            settings.get_entry(key).await.is_some(),
+            "{key} should be exposed as a runtime proactive policy setting"
+        );
+    }
+}
+
+#[tokio::test]
 async fn core_services_are_not_exposed_as_replaceable_module_slots() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let config = ServerConfig::load(&workspace.join("config/server.example.toml")).unwrap();
