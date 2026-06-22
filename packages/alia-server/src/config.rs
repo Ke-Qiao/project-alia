@@ -310,6 +310,15 @@ fn default_llm_provider_profiles() -> BTreeMap<String, LlmProviderProfileSection
             "gemini".to_string(),
             LlmProviderProfileSection::Gemini(GeminiProviderSection::default()),
         ),
+        (
+            "local_embedding".to_string(),
+            LlmProviderProfileSection::OpenAi(OpenAiProviderSection {
+                api_key: String::new(),
+                base_url: "http://127.0.0.1:1234/v1".to_string(),
+                api_family: OpenAiApiFamily::ChatCompletions,
+                health_probe_enabled: false,
+            }),
+        ),
         ("noop".to_string(), LlmProviderProfileSection::Noop),
     ])
 }
@@ -1078,6 +1087,12 @@ impl Default for ProfilesSection {
 }
 
 impl ProfilesSection {
+    fn ensure_default_llm_profiles(&mut self) {
+        for (id, profile) in default_llm_profiles() {
+            self.llm.entry(id).or_insert(profile);
+        }
+    }
+
     pub fn default_voice_profile(&self) -> VoiceProfileSection {
         self.voice
             .get(&self.default_voice)
@@ -1154,6 +1169,17 @@ fn default_llm_profiles() -> BTreeMap<String, LlmProfileSection> {
                 model: "text-embedding-3-small".to_string(),
                 kind: LlmProfileKind::Embedding,
                 dimensions: Some(1536),
+                request: LlmRequestOptionsSection::default(),
+                provider_specific: BTreeMap::new(),
+            },
+        ),
+        (
+            "local_embedding".to_string(),
+            LlmProfileSection {
+                provider: "local_embedding".to_string(),
+                model: "qwen3-embedding-0.6b".to_string(),
+                kind: LlmProfileKind::Embedding,
+                dimensions: Some(1024),
                 request: LlmRequestOptionsSection::default(),
                 provider_specific: BTreeMap::new(),
             },
@@ -2131,6 +2157,7 @@ impl ServerConfig {
         let mut config: ServerConfig = toml::from_str(&content)?;
         config.config_dir = config_dir;
         config.providers.ensure_default_llm_provider_profiles();
+        config.profiles.ensure_default_llm_profiles();
 
         // Environment variable overrides for sensitive fields
         if let Ok(url) = std::env::var("DATABASE_URL") {
