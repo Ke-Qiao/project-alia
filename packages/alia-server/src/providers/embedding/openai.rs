@@ -79,6 +79,8 @@ fn openai_embedding_dimension(model: &str) -> usize {
         "text-embedding-3-small" => 1536,
         "text-embedding-3-large" => 3072,
         "text-embedding-ada-002" => 1536,
+        "text-embedding-nomic-embed-text-v1.5" => 768,
+        "qwen3-embedding-0.6b" => 1024,
         _ => 1536,
     }
 }

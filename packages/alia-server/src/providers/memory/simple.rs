@@ -25,11 +25,13 @@ use crate::providers::adapter::{
 const DEFAULT_TENANT_ID: Uuid = Uuid::nil();
 const EMBEDDING_PROFILE_1536: &str = "openai.text-embedding-3-small.1536.cosine.v1";
 const EMBEDDING_PROFILE_1024: &str = "generic.embedding.1024.cosine.v1";
+const EMBEDDING_PROFILE_768: &str = "generic.embedding.768.cosine.v1";
 
 #[derive(Debug, Clone, Copy)]
 enum MemoryEmbeddingTarget {
     Dim1536,
     Dim1024,
+    Dim768,
 }
 
 impl MemoryEmbeddingTarget {
@@ -37,6 +39,7 @@ impl MemoryEmbeddingTarget {
         match self {
             Self::Dim1536 => 1536,
             Self::Dim1024 => 1024,
+            Self::Dim768 => 768,
         }
     }
 
@@ -44,6 +47,7 @@ impl MemoryEmbeddingTarget {
         match self {
             Self::Dim1536 => "memory_embeddings_1536",
             Self::Dim1024 => "memory_embeddings_1024",
+            Self::Dim768 => "memory_embeddings_768",
         }
     }
 }
@@ -52,6 +56,7 @@ fn supported_embedding_target(profile: &str, dimension: usize) -> Option<MemoryE
     match (profile, dimension) {
         (EMBEDDING_PROFILE_1536, 1536) => Some(MemoryEmbeddingTarget::Dim1536),
         (EMBEDDING_PROFILE_1024, 1024) => Some(MemoryEmbeddingTarget::Dim1024),
+        (EMBEDDING_PROFILE_768, 768) => Some(MemoryEmbeddingTarget::Dim768),
         _ => None,
     }
 }
@@ -265,6 +270,14 @@ impl AliaMemory {
                 1024,
                 "cosine",
                 "vector(1024)",
+            ),
+            (
+                EMBEDDING_PROFILE_768,
+                "generic",
+                "embedding-768",
+                768,
+                "cosine",
+                "vector(768)",
             ),
         ] {
             db.execute(Statement::from_sql_and_values(

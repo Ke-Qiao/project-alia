@@ -1177,9 +1177,9 @@ fn default_llm_profiles() -> BTreeMap<String, LlmProfileSection> {
             "local_embedding".to_string(),
             LlmProfileSection {
                 provider: "local_embedding".to_string(),
-                model: "qwen3-embedding-0.6b".to_string(),
+                model: "text-embedding-nomic-embed-text-v1.5".to_string(),
                 kind: LlmProfileKind::Embedding,
-                dimensions: Some(1024),
+                dimensions: Some(768),
                 request: LlmRequestOptionsSection::default(),
                 provider_specific: BTreeMap::new(),
             },

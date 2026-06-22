@@ -460,8 +460,10 @@ fn memory_runtime_migration_declares_pgvector_profile_and_graph_tables() {
     assert!(sql.contains("openai.text-embedding-3-small.1536.cosine.v1"));
     assert!(sql.contains("openai.text-embedding-3-large.3072.cosine.v1"));
     assert!(sql.contains("generic.embedding.1024.cosine.v1"));
+    assert!(sql.contains("generic.embedding.768.cosine.v1"));
     assert!(sql.contains("memory_embeddings_1536"));
     assert!(sql.contains("memory_embeddings_1024"));
+    assert!(sql.contains("memory_embeddings_768"));
     assert!(sql.contains("USING hnsw (embedding vector_cosine_ops)"));
     assert!(sql.contains("CREATE TABLE IF NOT EXISTS memory_nodes"));
     assert!(sql.contains("CREATE TABLE IF NOT EXISTS memory_edges"));

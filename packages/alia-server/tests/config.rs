@@ -139,8 +139,11 @@ fn parses_split_example_config() {
     let local_embedding = config.profiles.llm_profile("local_embedding").unwrap();
     assert_eq!(local_embedding.provider, "local_embedding");
     assert_eq!(local_embedding.kind, LlmProfileKind::Embedding);
-    assert_eq!(local_embedding.model, "qwen3-embedding-0.6b");
-    assert_eq!(local_embedding.dimensions, Some(1024));
+    assert_eq!(
+        local_embedding.model,
+        "text-embedding-nomic-embed-text-v1.5"
+    );
+    assert_eq!(local_embedding.dimensions, Some(768));
     let LlmProviderProfileRef::OpenAi(local_embedding_provider) =
         config.llm_provider_profile("local_embedding").unwrap()
     else {

@@ -277,7 +277,7 @@ const SETTING_HINTS: Record<string, string> = {
   'core.profiles.llm.local_embedding.provider':
     'Dedicated local provider so embedding does not share the chat model endpoint.',
   'core.profiles.llm.local_embedding.model': 'Model name exposed by the local embedding server.',
-  'core.profiles.llm.local_embedding.dimensions': 'Use 1024 for the first local memory profile.',
+  'core.profiles.llm.local_embedding.dimensions': 'Use 768 for LM Studio Nomic or 1024 for Qwen embedding.',
   'core.providers.llm.local_embedding.base_url': 'OpenAI-compatible local embedding API endpoint.',
   'core.providers.llm.local_embedding.api_key': 'Optional for local or private-network embedding servers.',
   'core.providers.llm.local_embedding.api_family': 'Ignored by embeddings; kept for provider compatibility.',
@@ -928,12 +928,12 @@ function EmbeddingSettingsPanel({
               onApplyValues({
                 'core.llm.roles.embedding': 'local_embedding',
                 'core.profiles.llm.local_embedding.provider': 'local_embedding',
-                'core.profiles.llm.local_embedding.model': 'qwen3-embedding-0.6b',
-                'core.profiles.llm.local_embedding.dimensions': 1024,
+                'core.profiles.llm.local_embedding.model': 'text-embedding-nomic-embed-text-v1.5',
+                'core.profiles.llm.local_embedding.dimensions': 768,
                 'core.providers.llm.local_embedding.base_url': 'http://127.0.0.1:1234/v1',
-                'core.policies.memory.active_embedding_profile': 'generic.embedding.1024.cosine.v1',
+                'core.policies.memory.active_embedding_profile': 'generic.embedding.768.cosine.v1',
                 'core.policies.memory.enabled': true,
-                'core.policies.cache.semantic_match_enabled': true,
+                'core.policies.cache.semantic_match_enabled': false,
               })
             }>
             <Icon as={Database} className="size-4" />
