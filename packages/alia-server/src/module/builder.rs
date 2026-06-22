@@ -82,6 +82,18 @@ fn apply_startup_settings_to_config(config: &mut ServerConfig, settings: &BTreeM
     if let Some(value) = bool_setting(settings, "core.policies.routing.major_llm_enabled") {
         config.policies.routing.major_llm_enabled = value;
     }
+    if let Some(value) = bool_setting(settings, "core.policies.memory.enabled") {
+        config.policies.memory.enabled = value;
+    }
+    if let Some(value) = string_setting(settings, "core.policies.memory.active_embedding_profile") {
+        config.policies.memory.active_embedding_profile = value;
+    }
+    if let Some(value) = u64_setting(settings, "core.policies.memory.graph_depth") {
+        config.policies.memory.graph_depth = (value as u32).clamp(1, 4);
+    }
+    if let Some(value) = bool_setting(settings, "core.policies.memory.consolidation_enabled") {
+        config.policies.memory.consolidation_enabled = value;
+    }
 
     for (provider_id, provider) in &mut config.providers.llm {
         let LlmProviderProfileSection::OpenAi(openai) = provider else {
@@ -884,6 +896,16 @@ mod tests {
                 "core.policies.routing.minor_llm_enabled".to_string(),
                 json!(false),
             ),
+            ("core.policies.memory.enabled".to_string(), json!(true)),
+            (
+                "core.policies.memory.active_embedding_profile".to_string(),
+                json!("generic.embedding.768.cosine.v1"),
+            ),
+            ("core.policies.memory.graph_depth".to_string(), json!(3)),
+            (
+                "core.policies.memory.consolidation_enabled".to_string(),
+                json!(false),
+            ),
             ("core.modules.stt".to_string(), json!("noop")),
             ("core.modules.tts".to_string(), json!("noop")),
             ("core.llm.roles.default".to_string(), json!("major")),
@@ -924,6 +946,13 @@ mod tests {
         assert_eq!(config.profiles.llm["major"].model, "deepseek-v4-flash");
         assert_eq!(config.profiles.llm["major"].request.max_output_tokens, 1024);
         assert_eq!(config.profiles.llm["embedding"].dimensions, Some(1536));
+        assert!(config.policies.memory.enabled);
+        assert_eq!(
+            config.policies.memory.active_embedding_profile,
+            "generic.embedding.768.cosine.v1"
+        );
+        assert_eq!(config.policies.memory.graph_depth, 3);
+        assert!(!config.policies.memory.consolidation_enabled);
 
         match config.providers.llm.get(&major_provider).unwrap() {
             LlmProviderProfileSection::OpenAi(provider) => {

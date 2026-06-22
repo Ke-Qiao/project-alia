@@ -160,6 +160,7 @@ impl ModuleRegistry {
             Some(self.stt.as_ref()),
             Some(self.tts.as_ref()),
             Some(self.embedding.as_ref()),
+            Some(self.memory.as_ref()),
             Some(self.cache.as_ref()),
             Some(self.skills.as_ref()),
             Some(self.router.as_ref()),
