@@ -3497,6 +3497,13 @@ async fn semantic_cache_candidates(
     let Some(embedding) = embeddings.first() else {
         return Vec::new();
     };
+    if embedding.len() != 1024 {
+        tracing::debug!(
+            dimensions = embedding.len(),
+            "semantic cache lookup skipped because llm_cache uses 1024-dimensional vectors"
+        );
+        return Vec::new();
+    }
     let candidates = match modules
         .cache
         .get_semantic_candidates(Some(user_id), embedding, 3)
@@ -3891,6 +3898,13 @@ async fn update_cache_entry_embedding(
     let Some(embedding) = embeddings.first() else {
         return;
     };
+    if embedding.len() != 1024 {
+        tracing::debug!(
+            dimensions = embedding.len(),
+            "cache embedding update skipped because llm_cache uses 1024-dimensional vectors"
+        );
+        return;
+    }
     if let Err(error) = modules
         .cache
         .update_embedding(user_id, query_text, scope, embedding)

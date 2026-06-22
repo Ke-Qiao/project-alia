@@ -340,7 +340,7 @@ impl CacheBackend for DbCache {
         query_embedding: &[f32],
         limit: usize,
     ) -> anyhow::Result<Vec<SemanticCacheCandidate>> {
-        if !self.semantic_enabled || query_embedding.is_empty() || limit == 0 {
+        if !self.semantic_enabled || query_embedding.len() != 1024 || limit == 0 {
             return Ok(Vec::new());
         }
 
@@ -436,6 +436,10 @@ impl DbCache {
         scope: &str,
         embedding: &[f32],
     ) -> anyhow::Result<()> {
+        if embedding.len() != 1024 {
+            return Ok(());
+        }
+
         let db = self.db()?;
         let hash = Self::make_hash(scope, user_id, query);
 

@@ -136,6 +136,20 @@ fn parses_split_example_config() {
     assert_eq!(embedding.kind, LlmProfileKind::Embedding);
     assert_eq!(embedding.model, "text-embedding-3-small");
     assert_eq!(embedding.dimensions, Some(1536));
+    let local_embedding = config.profiles.llm_profile("local_embedding").unwrap();
+    assert_eq!(local_embedding.provider, "local_embedding");
+    assert_eq!(local_embedding.kind, LlmProfileKind::Embedding);
+    assert_eq!(local_embedding.model, "qwen3-embedding-0.6b");
+    assert_eq!(local_embedding.dimensions, Some(1024));
+    let LlmProviderProfileRef::OpenAi(local_embedding_provider) =
+        config.llm_provider_profile("local_embedding").unwrap()
+    else {
+        panic!("local_embedding should be OpenAI-compatible");
+    };
+    assert_eq!(
+        local_embedding_provider.base_url,
+        "http://127.0.0.1:1234/v1"
+    );
     let sentence_expression = config.profiles.llm_profile("sentence_expression").unwrap();
     assert_eq!(sentence_expression.kind, LlmProfileKind::Chat);
     assert!(sentence_expression.request.json_mode);

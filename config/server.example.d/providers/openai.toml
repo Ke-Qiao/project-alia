@@ -17,3 +17,12 @@ api_key = ""
 base_url = "http://127.0.0.1:1234/v1"
 api_family = "chat_completions"
 health_probe_enabled = false
+
+[providers.llm.local_embedding]
+# Dedicated local/OpenAI-compatible embedding endpoint. Keep this separate from
+# chat providers so changing embedding base URL does not affect the main LLM.
+type = "openai"
+api_key = ""
+base_url = "http://127.0.0.1:1234/v1"
+api_family = "chat_completions"
+health_probe_enabled = false

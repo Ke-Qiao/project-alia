@@ -250,6 +250,12 @@ const SETTING_LABELS: Record<string, string> = {
   'core.profiles.llm.embedding.provider': 'Embedding provider',
   'core.profiles.llm.embedding.model': 'Embedding model',
   'core.profiles.llm.embedding.dimensions': 'Embedding dimensions',
+  'core.profiles.llm.local_embedding.provider': 'Local embedding provider',
+  'core.profiles.llm.local_embedding.model': 'Local embedding model',
+  'core.profiles.llm.local_embedding.dimensions': 'Local embedding dimensions',
+  'core.providers.llm.local_embedding.base_url': 'Local embedding base URL',
+  'core.providers.llm.local_embedding.api_key': 'Local embedding API key',
+  'core.providers.llm.local_embedding.api_family': 'Local embedding API family',
   'core.policies.memory.active_embedding_profile': 'Memory vector profile',
   'core.providers.whisper_cpp.endpoint': 'STT endpoint',
   'core.providers.whisper_cpp.language': 'STT language',
@@ -268,6 +274,13 @@ const SETTING_HINTS: Record<string, string> = {
   'core.profiles.llm.embedding.provider': 'Use openai for cloud or OpenAI-compatible embedding APIs.',
   'core.profiles.llm.embedding.model': 'Embedding model name exposed by the selected provider.',
   'core.profiles.llm.embedding.dimensions': 'Vector dimensions written by the embedding model.',
+  'core.profiles.llm.local_embedding.provider':
+    'Dedicated local provider so embedding does not share the chat model endpoint.',
+  'core.profiles.llm.local_embedding.model': 'Model name exposed by the local embedding server.',
+  'core.profiles.llm.local_embedding.dimensions': 'Use 1024 for the first local memory profile.',
+  'core.providers.llm.local_embedding.base_url': 'OpenAI-compatible local embedding API endpoint.',
+  'core.providers.llm.local_embedding.api_key': 'Optional for local or private-network embedding servers.',
+  'core.providers.llm.local_embedding.api_family': 'Ignored by embeddings; kept for provider compatibility.',
   'core.policies.memory.active_embedding_profile':
     'Storage profile for memory vectors. Keep this aligned with model and dimensions.',
   'core.providers.whisper_cpp.endpoint': 'Local or LAN Whisper.cpp service used before assistant reasoning.',
@@ -908,6 +921,24 @@ function EmbeddingSettingsPanel({
         </SettingGroup>
 
         <View className="flex-row flex-wrap gap-2">
+          <Button
+            variant="outline"
+            disabled={disabled}
+            onPress={() =>
+              onApplyValues({
+                'core.llm.roles.embedding': 'local_embedding',
+                'core.profiles.llm.local_embedding.provider': 'local_embedding',
+                'core.profiles.llm.local_embedding.model': 'qwen3-embedding-0.6b',
+                'core.profiles.llm.local_embedding.dimensions': 1024,
+                'core.providers.llm.local_embedding.base_url': 'http://127.0.0.1:1234/v1',
+                'core.policies.memory.active_embedding_profile': 'generic.embedding.1024.cosine.v1',
+                'core.policies.memory.enabled': true,
+                'core.policies.cache.semantic_match_enabled': true,
+              })
+            }>
+            <Icon as={Database} className="size-4" />
+            <Text>Use local embedding</Text>
+          </Button>
           <Button
             variant="outline"
             disabled={disabled}

@@ -24,6 +24,37 @@ use crate::providers::adapter::{
 
 const DEFAULT_TENANT_ID: Uuid = Uuid::nil();
 const EMBEDDING_PROFILE_1536: &str = "openai.text-embedding-3-small.1536.cosine.v1";
+const EMBEDDING_PROFILE_1024: &str = "generic.embedding.1024.cosine.v1";
+
+#[derive(Debug, Clone, Copy)]
+enum MemoryEmbeddingTarget {
+    Dim1536,
+    Dim1024,
+}
+
+impl MemoryEmbeddingTarget {
+    fn dimensions(self) -> usize {
+        match self {
+            Self::Dim1536 => 1536,
+            Self::Dim1024 => 1024,
+        }
+    }
+
+    fn table_name(self) -> &'static str {
+        match self {
+            Self::Dim1536 => "memory_embeddings_1536",
+            Self::Dim1024 => "memory_embeddings_1024",
+        }
+    }
+}
+
+fn supported_embedding_target(profile: &str, dimension: usize) -> Option<MemoryEmbeddingTarget> {
+    match (profile, dimension) {
+        (EMBEDDING_PROFILE_1536, 1536) => Some(MemoryEmbeddingTarget::Dim1536),
+        (EMBEDDING_PROFILE_1024, 1024) => Some(MemoryEmbeddingTarget::Dim1024),
+        _ => None,
+    }
+}
 
 type UserMemories = HashMap<Uuid, Vec<MemoryNode>>;
 
@@ -159,12 +190,13 @@ impl AliaMemory {
         self.config.read().await.active_embedding_profile.clone()
     }
 
-    async fn should_use_1536_embedding(&self) -> bool {
-        self.active_profile().await == EMBEDDING_PROFILE_1536
-            && self
-                .embedding()
-                .await
-                .is_some_and(|embedding| embedding.dimension() == 1536)
+    async fn active_embedding_target(
+        &self,
+    ) -> Option<(String, Arc<dyn EmbeddingAdapter>, MemoryEmbeddingTarget)> {
+        let profile = self.active_profile().await;
+        let embedding = self.embedding().await?;
+        let target = supported_embedding_target(&profile, embedding.dimension())?;
+        Some((profile, embedding, target))
     }
 
     async fn refresh_embedding_health(&self) {
@@ -180,7 +212,7 @@ impl AliaMemory {
                 diagnostics.embedding_probe = "no_embedding_adapter".to_string();
             }
             Some(embedding)
-                if profile == EMBEDDING_PROFILE_1536 && embedding.dimension() == 1536 =>
+                if supported_embedding_target(&profile, embedding.dimension()).is_some() =>
             {
                 diagnostics.embedding = "available".to_string();
                 diagnostics.embedding_probe = "dimension_matches_active_profile".to_string();
@@ -227,7 +259,7 @@ impl AliaMemory {
                 "vector(3072)",
             ),
             (
-                "generic.embedding.1024.cosine.v1",
+                EMBEDDING_PROFILE_1024,
                 "generic",
                 "embedding-1024",
                 1024,
@@ -628,29 +660,33 @@ impl AliaMemory {
     }
 
     async fn write_embedding_if_available(&self, db: &DatabaseConnection, id: Uuid, content: &str) {
-        if !self.should_use_1536_embedding().await {
+        let Some((profile, embedding, target)) = self.active_embedding_target().await else {
             let mut diagnostics = self.diagnostics.write().await;
             diagnostics.embedding = "unavailable_or_dimension_mismatch".to_string();
             diagnostics.retrieval = "keyword_overlap".to_string();
             return;
-        }
-        let Some(embedding) = self.embedding().await else {
-            return;
         };
-        let profile = self.active_profile().await;
         match embedding.embed(&[content.to_string()]).await {
-            Ok(vectors) if vectors.first().is_some_and(|vector| vector.len() == 1536) => {
+            Ok(vectors)
+                if vectors
+                    .first()
+                    .is_some_and(|vector| vector.len() == target.dimensions()) =>
+            {
                 let literal = vector_literal(&vectors[0]);
+                let sql = format!(
+                    r#"
+                    INSERT INTO {} (memory_id, profile_id, embedding)
+                    VALUES ($1::uuid, $2, $3::vector)
+                    ON CONFLICT (memory_id, profile_id) DO UPDATE SET
+                        embedding = EXCLUDED.embedding,
+                        created_at = NOW()
+                    "#,
+                    target.table_name()
+                );
                 let result = db
                     .execute(Statement::from_sql_and_values(
                         DatabaseBackend::Postgres,
-                        r#"
-                        INSERT INTO memory_embeddings_1536 (memory_id, profile_id, embedding)
-                        VALUES ($1::uuid, $2, $3::vector)
-                        ON CONFLICT (memory_id, profile_id) DO UPDATE SET
-                            embedding = EXCLUDED.embedding,
-                            created_at = NOW()
-                        "#,
+                        &sql,
                         vec![id.to_string().into(), profile.into(), literal.into()],
                     ))
                     .await;
@@ -907,64 +943,67 @@ impl AliaMemory {
         query: &str,
         opts: RetrievalOpts,
     ) -> anyhow::Result<Vec<MemoryNode>> {
-        if self.should_use_1536_embedding().await
-            && let Some(embedding) = self.embedding().await
+        if let Some((profile, embedding, target)) = self.active_embedding_target().await
             && let Ok(vectors) = embedding.embed(&[query.to_string()]).await
             && let Some(vector) = vectors.first()
-            && vector.len() == 1536
+            && vector.len() == target.dimensions()
         {
             let vector_literal = vector_literal(vector);
+            let embedding_table = target.table_name();
+            let sql = format!(
+                r#"
+                WITH ranked AS (
+                SELECT m.id::text, m.kind, m.scope, m.memory_layer, m.node_type,
+                       m.content, m.summary, m.confidence, m.salience, m.importance,
+                       m.visibility, m.sensitive, m.status,
+                       to_jsonb(m.topic_tags) AS topic_tags,
+                       to_jsonb(m.affect_tags) AS affect_tags,
+                       to_jsonb(m.source_event_ids) AS source_event_ids,
+                       m.evidence, m.metadata, m.superseded_by::text, m.expires_at,
+                       1 - (e.embedding <=> $3::vector) AS semantic_similarity,
+                       GREATEST(0.0, 1.0 - EXTRACT(EPOCH FROM (NOW() - m.updated_at)) / 2592000.0) AS recency_score,
+                       LEAST(1.0, COALESCE(edge_stats.edge_count, 0)::real / 3.0) AS graph_relevance,
+                       CASE WHEN cardinality(m.affect_tags) > 0 THEN 0.5 ELSE 0.0 END AS affect_relevance
+                FROM memory_items m
+                JOIN {embedding_table} e ON e.memory_id = m.id
+                LEFT JOIN LATERAL (
+                    SELECT COUNT(*) AS edge_count
+                    FROM memory_edges edge
+                    WHERE edge.evidence_memory_id = m.id
+                      AND edge.tenant_id = m.tenant_id
+                      AND edge.user_id = m.user_id
+                ) edge_stats ON TRUE
+                WHERE m.tenant_id = $1::uuid
+                  AND m.user_id = $2::uuid
+                  AND e.profile_id = $4
+                  AND m.status = 'active'
+                  AND ($5::text[] IS NULL OR m.memory_layer = ANY($5::text[]))
+                  AND (m.expires_at IS NULL OR m.expires_at > NOW())
+                )
+                SELECT *,
+                       (
+                           0.40 * semantic_similarity
+                         + 0.15 * recency_score
+                         + 0.15 * salience
+                         + 0.10 * importance
+                         + 0.10 * graph_relevance
+                         + 0.05 * confidence
+                         + 0.05 * affect_relevance
+                       ) AS final_score
+                FROM ranked
+                ORDER BY final_score DESC, semantic_similarity DESC
+                LIMIT $6
+                "#
+            );
             let rows = db
                 .query_all(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
-                    r#"
-                    WITH ranked AS (
-                    SELECT m.id::text, m.kind, m.scope, m.memory_layer, m.node_type,
-                           m.content, m.summary, m.confidence, m.salience, m.importance,
-                           m.visibility, m.sensitive, m.status,
-                           to_jsonb(m.topic_tags) AS topic_tags,
-                           to_jsonb(m.affect_tags) AS affect_tags,
-                           to_jsonb(m.source_event_ids) AS source_event_ids,
-                           m.evidence, m.metadata, m.superseded_by::text, m.expires_at,
-                           1 - (e.embedding <=> $3::vector) AS semantic_similarity,
-                           GREATEST(0.0, 1.0 - EXTRACT(EPOCH FROM (NOW() - m.updated_at)) / 2592000.0) AS recency_score,
-                           LEAST(1.0, COALESCE(edge_stats.edge_count, 0)::real / 3.0) AS graph_relevance,
-                           CASE WHEN cardinality(m.affect_tags) > 0 THEN 0.5 ELSE 0.0 END AS affect_relevance
-                    FROM memory_items m
-                    JOIN memory_embeddings_1536 e ON e.memory_id = m.id
-                    LEFT JOIN LATERAL (
-                        SELECT COUNT(*) AS edge_count
-                        FROM memory_edges edge
-                        WHERE edge.evidence_memory_id = m.id
-                          AND edge.tenant_id = m.tenant_id
-                          AND edge.user_id = m.user_id
-                    ) edge_stats ON TRUE
-                    WHERE m.tenant_id = $1::uuid
-                      AND m.user_id = $2::uuid
-                      AND e.profile_id = $4
-                      AND m.status = 'active'
-                      AND ($5::text[] IS NULL OR m.memory_layer = ANY($5::text[]))
-                      AND (m.expires_at IS NULL OR m.expires_at > NOW())
-                    )
-                    SELECT *,
-                           (
-                               0.40 * semantic_similarity
-                             + 0.15 * recency_score
-                             + 0.15 * salience
-                             + 0.10 * importance
-                             + 0.10 * graph_relevance
-                             + 0.05 * confidence
-                             + 0.05 * affect_relevance
-                           ) AS final_score
-                    FROM ranked
-                    ORDER BY final_score DESC, semantic_similarity DESC
-                    LIMIT $6
-                    "#,
+                    &sql,
                     vec![
                         DEFAULT_TENANT_ID.to_string().into(),
                         user_id.to_string().into(),
                         vector_literal.into(),
-                        self.active_profile().await.into(),
+                        profile.into(),
                         opts.layers.clone().into(),
                         opts.max_results.unwrap_or(10).clamp(1, 50).into(),
                     ],

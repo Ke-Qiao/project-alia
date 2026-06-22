@@ -4,6 +4,7 @@
 //! Supports text-embedding-3-small, text-embedding-3-large, text-embedding-ada-002.
 
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -82,6 +83,20 @@ fn openai_embedding_dimension(model: &str) -> usize {
     }
 }
 
+fn base_url_allows_missing_api_key(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<Ipv4Addr>()
+        .is_ok_and(|addr| addr.is_loopback() || addr.is_private() || addr.is_link_local())
+}
+
 impl Default for OpenAiEmbedding {
     fn default() -> Self {
         Self::new()
@@ -122,7 +137,7 @@ impl ModuleLifecycle for OpenAiEmbedding {
             .dimensions
             .unwrap_or_else(|| openai_embedding_dimension(&config.model));
 
-        if config.api_key.is_empty() {
+        if config.api_key.is_empty() && !base_url_allows_missing_api_key(&config.base_url) {
             tracing::warn!("OpenAI API key not configured for embedding");
         }
 
@@ -138,8 +153,8 @@ impl ModuleLifecycle for OpenAiEmbedding {
 
     async fn health_check(&self) -> ModuleHealth {
         let config = self.config.read().await;
-        if config.api_key.is_empty() {
-            ModuleHealth::Unhealthy("API key not configured".to_string())
+        if config.api_key.is_empty() && !base_url_allows_missing_api_key(&config.base_url) {
+            ModuleHealth::Degraded("API key not configured; embedding disabled".to_string())
         } else {
             ModuleHealth::Healthy
         }
@@ -188,7 +203,7 @@ impl EmbeddingAdapter for OpenAiEmbedding {
             return Ok(Vec::new());
         }
 
-        let config = self.config.read().await;
+        let config = self.config.read().await.clone();
 
         let request = EmbedRequest {
             model: config.model.clone(),
@@ -200,14 +215,16 @@ impl EmbeddingAdapter for OpenAiEmbedding {
             },
         };
 
-        let response = self
+        let mut request_builder = self
             .client
             .post(format!("{}/embeddings", config.base_url))
-            .header("Authorization", format!("Bearer {}", config.api_key))
             .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await?;
+            .json(&request);
+        if !config.api_key.is_empty() {
+            request_builder =
+                request_builder.header("Authorization", format!("Bearer {}", config.api_key));
+        }
+        let response = request_builder.send().await?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -228,5 +245,23 @@ impl EmbeddingAdapter for OpenAiEmbedding {
             .try_read()
             .map(|config| config.dimension)
             .unwrap_or(1536)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base_url_allows_missing_api_key;
+
+    #[test]
+    fn local_embedding_endpoints_can_omit_api_key() {
+        assert!(base_url_allows_missing_api_key("http://127.0.0.1:1234/v1"));
+        assert!(base_url_allows_missing_api_key("http://localhost:1234/v1"));
+        assert!(base_url_allows_missing_api_key(
+            "http://192.168.2.3:1234/v1"
+        ));
+        assert!(!base_url_allows_missing_api_key(
+            "https://api.openai.com/v1"
+        ));
+        assert!(!base_url_allows_missing_api_key("https://api.deepseek.com"));
     }
 }

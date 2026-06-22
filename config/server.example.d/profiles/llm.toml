@@ -60,3 +60,9 @@ provider = "openai"
 kind = "embedding"
 model = "text-embedding-3-small"
 dimensions = 1536
+
+[profiles.llm.local_embedding]
+provider = "local_embedding"
+kind = "embedding"
+model = "qwen3-embedding-0.6b"
+dimensions = 1024
