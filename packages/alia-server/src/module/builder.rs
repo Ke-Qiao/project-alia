@@ -1,15 +1,17 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use sea_orm::DatabaseConnection;
+use serde_json::Value;
 use tokio::sync::RwLock;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::JwtKeys;
 use crate::channels::{ChannelAdapter, ChannelRegistry, PipelinePolicies, spawn_pipeline};
-use crate::config::MemorySection;
-use crate::config::ServerConfig;
+use crate::config::{LlmProviderProfileSection, OpenAiApiFamily};
+use crate::config::{MemorySection, ServerConfig};
 use crate::event::EventBus;
 use crate::expression::ExpressionRuntime;
 use crate::module::factory;
@@ -36,7 +38,58 @@ use crate::scheduler::evaluators::{
     TimeRangeConditionEvaluator,
 };
 use crate::settings::SettingsRegistry;
+use crate::settings::values::{bool_setting, f32_setting, string_setting, u64_setting};
 use crate::state::AppState;
+
+fn apply_startup_settings_to_config(config: &mut ServerConfig, settings: &BTreeMap<String, Value>) {
+    if let Some(value) = u64_setting(settings, "core.policies.routing.timeout_sec") {
+        config.policies.routing.timeout_sec = value;
+    }
+    if let Some(value) = bool_setting(settings, "core.policies.routing.minor_llm_enabled") {
+        config.policies.routing.minor_llm_enabled = value;
+    }
+    if let Some(value) = bool_setting(settings, "core.policies.routing.major_llm_enabled") {
+        config.policies.routing.major_llm_enabled = value;
+    }
+
+    for (provider_id, provider) in &mut config.providers.llm {
+        let LlmProviderProfileSection::OpenAi(openai) = provider else {
+            continue;
+        };
+        let prefix = format!("core.providers.llm.{provider_id}");
+        if let Some(value) = string_setting(settings, &format!("{prefix}.api_key")) {
+            openai.api_key = value;
+        }
+        if let Some(value) = string_setting(settings, &format!("{prefix}.base_url")) {
+            openai.base_url = value;
+        }
+        if let Some(value) = string_setting(settings, &format!("{prefix}.api_family")) {
+            openai.api_family = match value.as_str() {
+                "responses" => OpenAiApiFamily::Responses,
+                _ => OpenAiApiFamily::ChatCompletions,
+            };
+        }
+    }
+
+    for (profile_id, profile) in &mut config.profiles.llm {
+        let prefix = format!("core.profiles.llm.{profile_id}");
+        if let Some(value) = string_setting(settings, &format!("{prefix}.model")) {
+            profile.model = value;
+        }
+        if let Some(value) = f32_setting(settings, &format!("{prefix}.temperature")) {
+            profile.request.temperature = value;
+        }
+        if let Some(value) = u64_setting(settings, &format!("{prefix}.max_output_tokens")) {
+            profile.request.max_output_tokens = value.min(u32::MAX as u64) as u32;
+        }
+        let top_p_key = format!("{prefix}.top_p");
+        if settings.get(&top_p_key).is_some_and(Value::is_null) {
+            profile.request.top_p = None;
+        } else if let Some(value) = f32_setting(settings, &top_p_key) {
+            profile.request.top_p = Some(value);
+        }
+    }
+}
 
 pub struct ServerBuilder {
     config: Arc<ServerConfig>,
@@ -154,6 +207,15 @@ impl ServerBuilder {
             tracing::warn!(error = %e, "failed to load persisted settings (non-fatal)");
         }
         settings.set_persist_path(settings_path).await;
+        let mut effective_config = (*self.config).clone();
+        let startup_settings = settings
+            .all()
+            .await
+            .into_iter()
+            .map(|(key, entry)| (key, entry.value))
+            .collect::<BTreeMap<_, _>>();
+        apply_startup_settings_to_config(&mut effective_config, &startup_settings);
+        let config = Arc::new(effective_config);
         sensor_registry.attach_db(self.db.clone()).await?;
         sensor_registry
             .attach_artifacts(artifact_registry.clone())
@@ -161,7 +223,7 @@ impl ServerBuilder {
 
         let base_ctx = ModuleContext {
             db: self.db.clone(),
-            config: self.config.clone(),
+            config: config.clone(),
             event_bus: self.event_bus.clone(),
             cancel_token: self.cancel_token.clone(),
             settings: settings.clone(),
@@ -188,17 +250,17 @@ impl ServerBuilder {
         // Create provider adapters from config; core services are fixed below.
         let mut minor_llm = match self.minor_llm {
             Some(llm) => llm,
-            None if self.config.policies.routing.minor_llm_enabled => {
-                factory::create_llm(&self.config, &self.config.llm.roles.minor)?
+            None if config.policies.routing.minor_llm_enabled => {
+                factory::create_llm(&config, &config.llm.roles.minor)?
             }
-            None => factory::create_llm(&self.config, "noop")?,
+            None => factory::create_llm(&config, "noop")?,
         };
         let mut major_llm = match self.major_llm {
             Some(llm) => llm,
-            None if self.config.policies.routing.major_llm_enabled => {
-                factory::create_llm(&self.config, &self.config.llm.roles.major)?
+            None if config.policies.routing.major_llm_enabled => {
+                factory::create_llm(&config, &config.llm.roles.major)?
             }
-            None => factory::create_llm(&self.config, "noop")?,
+            None => factory::create_llm(&config, "noop")?,
         };
         let mut transcript_correction_llm = match self.transcript_correction_llm {
             Some(llm) => Some(llm),
@@ -208,7 +270,7 @@ impl ServerBuilder {
                 .roles
                 .transcript_correction
                 .as_deref()
-                .map(|profile| factory::create_llm(&self.config, profile))
+                .map(|profile| factory::create_llm(&config, profile))
                 .transpose()?,
         };
         let mut memory_capture_llm = match self.memory_capture_llm {
@@ -219,7 +281,7 @@ impl ServerBuilder {
                 .roles
                 .memory_capture
                 .as_deref()
-                .map(|profile| factory::create_llm(&self.config, profile))
+                .map(|profile| factory::create_llm(&config, profile))
                 .transpose()?,
         };
         let mut sentence_expression_llm = match self.sentence_expression_llm {
@@ -230,26 +292,26 @@ impl ServerBuilder {
                 .roles
                 .sentence_expression
                 .as_deref()
-                .map(|profile| factory::create_llm(&self.config, profile))
+                .map(|profile| factory::create_llm(&config, profile))
                 .transpose()?,
         };
         let mut stt = self
             .stt
-            .unwrap_or_else(|| factory::create_stt(&self.config.modules.stt));
+            .unwrap_or_else(|| factory::create_stt(&config.modules.stt));
         let mut tts = self
             .tts
-            .unwrap_or_else(|| factory::create_tts(&self.config.modules.tts));
+            .unwrap_or_else(|| factory::create_tts(&config.modules.tts));
         let mut embedding = match self.embedding {
             Some(embedding) => embedding,
-            None => factory::create_embedding(&self.config, &self.config.llm.roles.embedding)?,
+            None => factory::create_embedding(&config, &config.llm.roles.embedding)?,
         };
         let mut conversation: Box<dyn ConversationBackend> =
             Box::new(crate::providers::conversation::DatabaseConversationBackend::new());
-        let mut memory = factory::create_memory(&self.config.policies.memory);
+        let mut memory = factory::create_memory(&config.policies.memory);
         let mut cache = factory::create_cache();
         let mut skills = factory::create_skills();
         let mut persona = factory::create_persona();
-        let mut insights = factory::create_insights(self.config.policies.insights.enabled);
+        let mut insights = factory::create_insights(config.policies.insights.enabled);
         let mut router = factory::create_router();
         let mut rule_engine = factory::create_rule_engine();
 
@@ -286,7 +348,7 @@ impl ServerBuilder {
 
         let mut tools =
             factory::create_tools_with_sensors(sensor_registry.clone(), channel_registry.clone());
-        let expression_runtime = Arc::new(ExpressionRuntime::from_config(&self.config));
+        let expression_runtime = Arc::new(ExpressionRuntime::from_config(&config));
         if let Err(error) = expression_runtime.attach_db(self.db.clone()).await {
             tracing::warn!(
                 error = ?error,
@@ -302,7 +364,7 @@ impl ServerBuilder {
         // Context with scheduler for modules that need it
         let ctx = ModuleContext {
             db: self.db.clone(),
-            config: self.config.clone(),
+            config: config.clone(),
             event_bus: self.event_bus.clone(),
             cancel_token: self.cancel_token.clone(),
             settings: settings.clone(),
@@ -357,7 +419,7 @@ impl ServerBuilder {
         let memory_capture_llm: Option<Arc<dyn LlmAdapter>> = memory_capture_llm.map(Arc::from);
         let sentence_expression_llm: Option<Arc<dyn LlmAdapter>> =
             sentence_expression_llm.map(Arc::from);
-        let default_llm = if self.config.llm.roles.default == self.config.llm.roles.minor {
+        let default_llm = if config.llm.roles.default == config.llm.roles.minor {
             minor_llm.clone()
         } else {
             major_llm.clone()
@@ -374,7 +436,7 @@ impl ServerBuilder {
         init_module(stt.as_mut(), &ctx).await;
         init_module(tts.as_mut(), &ctx).await;
         init_module(memory.as_mut(), &ctx).await;
-        let mut effective_memory_config = self.config.policies.memory.clone();
+        let mut effective_memory_config = config.policies.memory.clone();
         if effective_memory_config.enabled
             && let Err(reason) =
                 verify_memory_health(memory.as_ref(), &effective_memory_config).await
@@ -418,11 +480,11 @@ impl ServerBuilder {
         let configured_extensions = self.extensions;
 
         #[cfg(feature = "plugin-home-assistant")]
-        if self.config.plugins.home_assistant.enabled {
+        if config.plugins.home_assistant.enabled {
             configured_extensions.push(Box::new(HomeAssistantPlugin::new()));
         }
         #[cfg(not(feature = "plugin-home-assistant"))]
-        if self.config.plugins.home_assistant.enabled {
+        if config.plugins.home_assistant.enabled {
             tracing::warn!(
                 "home_assistant plugin is enabled in config but the plugin-home-assistant feature is disabled"
             );
@@ -449,7 +511,7 @@ impl ServerBuilder {
 
         // Initialize channels from config + explicit with_channel() calls
         // Create channels from [[channels]] config
-        for ch_cfg in &self.config.channels {
+        for ch_cfg in &config.channels {
             if !ch_cfg.enabled() {
                 tracing::info!(channel_id = ch_cfg.id(), "channel disabled, skipping");
                 continue;
@@ -564,17 +626,17 @@ impl ServerBuilder {
         }
 
         // Build JWT keys
-        let jwt_keys = JwtKeys::new(&self.config.auth.jwt_secret);
+        let jwt_keys = JwtKeys::new(&config.auth.jwt_secret);
 
         // Start sensor auto-cleanup
         sensor_registry.spawn_cleanup_loop(self.cancel_token.clone());
         let pipeline_policies = Arc::new(RwLock::new(PipelinePolicies::new(
-            self.config.policies.conversation.clone(),
-            self.config.policies.tools.clone(),
-            self.config.policies.cache.clone(),
-            self.config.resources.cache_policy.clone(),
+            config.policies.conversation.clone(),
+            config.policies.tools.clone(),
+            config.policies.cache.clone(),
+            config.resources.cache_policy.clone(),
             effective_memory_config,
-            self.config.policies.transcript_correction.clone(),
+            config.policies.transcript_correction.clone(),
         )));
 
         let modules = Arc::new(registry);
@@ -584,7 +646,7 @@ impl ServerBuilder {
             self.event_bus.clone(),
             settings.clone(),
             pipeline_policies.clone(),
-            self.config.server.debug_output,
+            config.server.debug_output,
         ));
         action_registry
             .register(Arc::new(ProactiveCheckActionExecutor::new(
@@ -603,7 +665,7 @@ impl ServerBuilder {
             sensors: sensor_registry,
             conditions: condition_registry,
             actions: action_registry,
-            config: self.config,
+            config,
             jwt_keys: Arc::new(jwt_keys),
             settings,
             pipeline_policies: pipeline_policies.clone(),
@@ -766,5 +828,62 @@ async fn register_initialized_channel(
         channel_registry
             .mark_disabled(&channel_id, channel_type, reason)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn startup_settings_override_restart_required_router_and_llm_config() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut config = ServerConfig::load(&workspace.join("config/server.example.toml")).unwrap();
+        let major_provider = config.profiles.llm["major"].provider.clone();
+        let settings = BTreeMap::from([
+            (
+                "core.policies.routing.minor_llm_enabled".to_string(),
+                json!(false),
+            ),
+            (
+                format!("core.providers.llm.{major_provider}.api_key"),
+                json!("deepseek-test-key"),
+            ),
+            (
+                format!("core.providers.llm.{major_provider}.base_url"),
+                json!("https://api.deepseek.com"),
+            ),
+            (
+                format!("core.providers.llm.{major_provider}.api_family"),
+                json!("chat_completions"),
+            ),
+            (
+                "core.profiles.llm.major.model".to_string(),
+                json!("deepseek-v4-flash"),
+            ),
+            (
+                "core.profiles.llm.major.max_output_tokens".to_string(),
+                json!(1024),
+            ),
+        ]);
+
+        apply_startup_settings_to_config(&mut config, &settings);
+
+        assert!(!config.policies.routing.minor_llm_enabled);
+        assert_eq!(config.profiles.llm["major"].model, "deepseek-v4-flash");
+        assert_eq!(config.profiles.llm["major"].request.max_output_tokens, 1024);
+
+        match config.providers.llm.get(&major_provider).unwrap() {
+            LlmProviderProfileSection::OpenAi(provider) => {
+                assert_eq!(provider.api_key, "deepseek-test-key");
+                assert_eq!(provider.base_url, "https://api.deepseek.com");
+                assert_eq!(provider.api_family, OpenAiApiFamily::ChatCompletions);
+            }
+            other => panic!("expected OpenAI-compatible provider, got {other:?}"),
+        }
     }
 }

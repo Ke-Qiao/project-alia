@@ -243,9 +243,12 @@ impl SettingsRegistry {
             .ok_or_else(|| anyhow::anyhow!("no persist path configured"))?;
 
         // Convert to a serializable map (value only, no schema)
+        // TOML has no null representation. Null-valued optional settings are
+        // equivalent to an absent runtime override, so omit them on disk.
         let values: BTreeMap<String, serde_json::Value> = inner
             .entries
             .iter()
+            .filter(|(_, e)| !e.value.is_null())
             .map(|(k, e)| (k.clone(), e.value.clone()))
             .collect();
 

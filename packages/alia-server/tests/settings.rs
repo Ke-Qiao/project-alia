@@ -1,7 +1,9 @@
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use alia_server::config::ServerConfig;
 use alia_server::settings::SettingsRegistry;
+use serde_json::json;
 
 #[tokio::test]
 async fn memory_policy_settings_are_registered_without_backend_slot() {
@@ -211,6 +213,40 @@ async fn proactive_policy_settings_are_registered() {
             "{key} should be exposed as a runtime proactive policy setting"
         );
     }
+}
+
+#[tokio::test]
+async fn settings_save_skips_null_values_that_toml_cannot_represent() {
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "alia-settings-save-{pid}-{suffix}.toml",
+        pid = std::process::id()
+    ));
+
+    let settings = SettingsRegistry::new();
+    settings.set_persist_path(path.clone()).await;
+    settings
+        .set("core.example.optional_provider", serde_json::Value::Null)
+        .await;
+    settings
+        .set("core.profiles.llm.major.model", json!("deepseek-v4-flash"))
+        .await;
+
+    settings.save().await.unwrap();
+
+    let loaded = SettingsRegistry::new();
+    loaded.load_persisted(&path).await.unwrap();
+
+    assert_eq!(
+        loaded.get("core.profiles.llm.major.model").await,
+        Some(json!("deepseek-v4-flash"))
+    );
+    assert_eq!(loaded.get("core.example.optional_provider").await, None);
+
+    let _ = std::fs::remove_file(path);
 }
 
 #[tokio::test]
