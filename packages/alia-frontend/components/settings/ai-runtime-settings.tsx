@@ -20,6 +20,7 @@ import { useTranslation } from '@/lib/session/use-translation';
 import {
   Brain,
   Clock,
+  Database,
   Gauge,
   KeyRound,
   MessageCircle,
@@ -220,6 +221,15 @@ const LATENCY_TOGGLES: LatencyToggle[] = [
     description: 'Uses a model to narrow tool candidates before final reasoning.',
     impact: 'high',
   },
+];
+
+const MEMORY_EMBEDDING_TOGGLES: LatencyToggle[] = [
+  {
+    key: 'core.policies.memory.enabled',
+    title: 'Memory retrieval',
+    description: 'Allows saved personal context to be retrieved for assistant replies.',
+    impact: 'background',
+  },
   {
     key: 'core.policies.cache.semantic_match_enabled',
     title: 'Semantic cache lookup',
@@ -236,6 +246,11 @@ const LANGUAGE_CHOICES = [
 ];
 
 const SETTING_LABELS: Record<string, string> = {
+  'core.llm.roles.embedding': 'Embedding profile',
+  'core.profiles.llm.embedding.provider': 'Embedding provider',
+  'core.profiles.llm.embedding.model': 'Embedding model',
+  'core.profiles.llm.embedding.dimensions': 'Embedding dimensions',
+  'core.policies.memory.active_embedding_profile': 'Memory vector profile',
   'core.providers.whisper_cpp.endpoint': 'STT endpoint',
   'core.providers.whisper_cpp.language': 'STT language',
   'core.providers.whisper_cpp.request_timeout_sec': 'STT timeout',
@@ -249,6 +264,12 @@ const SETTING_LABELS: Record<string, string> = {
 };
 
 const SETTING_HINTS: Record<string, string> = {
+  'core.llm.roles.embedding': 'Named LLM profile used for memory vectors and semantic cache embeddings.',
+  'core.profiles.llm.embedding.provider': 'Use openai for cloud or OpenAI-compatible embedding APIs.',
+  'core.profiles.llm.embedding.model': 'Embedding model name exposed by the selected provider.',
+  'core.profiles.llm.embedding.dimensions': 'Vector dimensions written by the embedding model.',
+  'core.policies.memory.active_embedding_profile':
+    'Storage profile for memory vectors. Keep this aligned with model and dimensions.',
   'core.providers.whisper_cpp.endpoint': 'Local or LAN Whisper.cpp service used before assistant reasoning.',
   'core.providers.whisper_cpp.language': 'Recognition language hint. Leave automatic only if your STT service supports it.',
   'core.providers.whisper_cpp.request_timeout_sec': 'Upper bound for one STT request before the turn is considered failed.',
@@ -391,6 +412,14 @@ export function AiRuntimeSettings({ section }: { section: SettingsSection }) {
           ) : null}
         </CardContent>
       </Card>
+
+      <EmbeddingSettingsPanel
+        entries={entries}
+        drafts={drafts}
+        disabled={patch.isMutating}
+        onApplyValues={applyValues}
+        onDraftChange={updateDraft}
+      />
 
       <Card>
         <CardHeader>
@@ -751,6 +780,158 @@ function ModelRolePanel({
   );
 }
 
+function EmbeddingSettingsPanel({
+  disabled,
+  drafts,
+  entries,
+  onApplyValues,
+  onDraftChange,
+}: {
+  entries: SettingsResponse;
+  drafts: Drafts;
+  disabled: boolean;
+  onDraftChange: (key: string, value: string) => void;
+  onApplyValues: (values: PatchValues) => void;
+}) {
+  const roleKey = 'core.llm.roles.embedding';
+  const roleEntry = entries[roleKey];
+  if (!roleEntry) return null;
+
+  const profileId = settingText(roleEntry, drafts[roleKey]).trim();
+  const providerKey = profileId ? `core.profiles.llm.${profileId}.provider` : '';
+  const providerEntry = providerKey ? entries[providerKey] : undefined;
+  const providerId = providerEntry ? settingText(providerEntry, drafts[providerKey]).trim() : '';
+  const dimensionKey = profileId ? `core.profiles.llm.${profileId}.dimensions` : '';
+  const dimensions = dimensionKey ? settingText(entries[dimensionKey], drafts[dimensionKey]) : '';
+  const providerAccessKeys = providerId
+    ? ['api_key', 'base_url', 'api_family']
+        .map((field) => `core.providers.llm.${providerId}.${field}`)
+        .filter((key) => Boolean(entries[key]))
+    : [];
+
+  return (
+    <Card>
+      <CardHeader>
+        <View className="gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <View className="min-w-0 flex-1 gap-1">
+            <View className="flex-row items-center gap-2">
+              <Icon as={Database} className="size-5" />
+              <CardTitle>Memory embedding</CardTitle>
+            </View>
+            <CardDescription>
+              Configure the vector model used by memory retrieval and semantic cache lookup.
+            </CardDescription>
+          </View>
+          <View className="flex-row flex-wrap gap-2">
+            {profileId ? <StatusBadge status={profileId} /> : null}
+            {providerId ? <StatusBadge status={providerId} /> : null}
+            {dimensions ? <StatusBadge status={`${dimensions} dims`} /> : null}
+          </View>
+        </View>
+      </CardHeader>
+      <CardContent className="gap-5">
+        <SettingGroup title="Embedding model" icon={Database}>
+          <FieldGrid>
+            <SettingTextField
+              settingKey={roleKey}
+              entries={entries}
+              drafts={drafts}
+              onDraftChange={onDraftChange}
+            />
+            {providerKey ? (
+              <SettingTextField
+                settingKey={providerKey}
+                entries={entries}
+                drafts={drafts}
+                onDraftChange={onDraftChange}
+              />
+            ) : null}
+            {profileId ? (
+              <SettingTextField
+                settingKey={`core.profiles.llm.${profileId}.model`}
+                entries={entries}
+                drafts={drafts}
+                onDraftChange={onDraftChange}
+              />
+            ) : null}
+            {dimensionKey ? (
+              <SettingTextField
+                settingKey={dimensionKey}
+                entries={entries}
+                drafts={drafts}
+                onDraftChange={onDraftChange}
+              />
+            ) : null}
+          </FieldGrid>
+        </SettingGroup>
+
+        {providerAccessKeys.length ? (
+          <>
+            <Separator />
+            <SettingGroup title="Provider access" icon={KeyRound}>
+              <FieldGrid>
+                {providerAccessKeys.map((key) => (
+                  <SettingTextField
+                    key={key}
+                    settingKey={key}
+                    entries={entries}
+                    drafts={drafts}
+                    onDraftChange={onDraftChange}
+                  />
+                ))}
+              </FieldGrid>
+            </SettingGroup>
+          </>
+        ) : null}
+
+        <Separator />
+        <SettingGroup title="Memory retrieval" icon={Brain}>
+          <FieldGrid>
+            <SettingTextField
+              settingKey="core.policies.memory.active_embedding_profile"
+              entries={entries}
+              drafts={drafts}
+              onDraftChange={onDraftChange}
+            />
+          </FieldGrid>
+          <View className="gap-3">
+            {MEMORY_EMBEDDING_TOGGLES.map((item) => (
+              <SettingToggleRow
+                key={item.key}
+                item={item}
+                entries={entries}
+                drafts={drafts}
+                onDraftChange={onDraftChange}
+              />
+            ))}
+          </View>
+        </SettingGroup>
+
+        <View className="flex-row flex-wrap gap-2">
+          <Button
+            variant="outline"
+            disabled={disabled}
+            onPress={() =>
+              onApplyValues({
+                'core.llm.roles.embedding': 'embedding',
+                'core.profiles.llm.embedding.provider': 'openai',
+                'core.profiles.llm.embedding.model': 'text-embedding-3-small',
+                'core.profiles.llm.embedding.dimensions': 1536,
+                'core.policies.memory.active_embedding_profile':
+                  'openai.text-embedding-3-small.1536.cosine.v1',
+                'core.policies.memory.enabled': true,
+                'core.policies.cache.semantic_match_enabled': true,
+              })
+            }>
+            <Icon as={KeyRound} className="size-4" />
+            <Text>Use cloud embedding</Text>
+          </Button>
+        </View>
+      </CardContent>
+    </Card>
+  );
+}
+
 function SettingGroup({
   children,
   icon,
@@ -867,7 +1048,7 @@ function SettingToggleRow({
   item,
   onDraftChange,
 }: {
-  item: (typeof LATENCY_TOGGLES)[number];
+  item: LatencyToggle;
   entries: SettingsResponse;
   drafts: Drafts;
   onDraftChange: (key: string, value: string) => void;
