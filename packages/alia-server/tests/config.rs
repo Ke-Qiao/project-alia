@@ -108,16 +108,13 @@ fn parses_split_example_config() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let config = ServerConfig::load(&workspace.join("config/server.example.toml")).unwrap();
 
-    assert_eq!(config.modules.stt, "whisper_cpp");
-    assert_eq!(config.modules.tts, "gpt_sovits");
+    assert_eq!(config.modules.stt, "noop");
+    assert_eq!(config.modules.tts, "noop");
     assert_eq!(config.llm.roles.minor, "minor");
     assert_eq!(config.llm.roles.major, "major");
     assert!(config.llm.roles.transcript_correction.is_none());
     assert!(config.llm.roles.memory_capture.is_none());
-    assert_eq!(
-        config.llm.roles.sentence_expression.as_deref(),
-        Some("sentence_expression")
-    );
+    assert!(config.llm.roles.sentence_expression.is_none());
     assert_eq!(config.llm.roles.embedding, "embedding");
     let minor_llm = config.profiles.llm_profile("minor").unwrap();
     assert_eq!(minor_llm.provider, "gemini");

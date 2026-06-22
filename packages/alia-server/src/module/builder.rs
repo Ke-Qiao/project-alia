@@ -38,10 +38,41 @@ use crate::scheduler::evaluators::{
     TimeRangeConditionEvaluator,
 };
 use crate::settings::SettingsRegistry;
-use crate::settings::values::{bool_setting, f32_setting, string_setting, u64_setting};
+use crate::settings::values::{
+    bool_setting, f32_setting, optional_string_setting, string_setting, u64_setting, usize_setting,
+};
 use crate::state::AppState;
 
 fn apply_startup_settings_to_config(config: &mut ServerConfig, settings: &BTreeMap<String, Value>) {
+    if let Some(value) = string_setting(settings, "core.modules.stt") {
+        config.modules.stt = value;
+    }
+    if let Some(value) = string_setting(settings, "core.modules.tts") {
+        config.modules.tts = value;
+    }
+
+    if let Some(value) = string_setting(settings, "core.llm.roles.minor") {
+        config.llm.roles.minor = value;
+    }
+    if let Some(value) = string_setting(settings, "core.llm.roles.major") {
+        config.llm.roles.major = value;
+    }
+    if let Some(value) = string_setting(settings, "core.llm.roles.default") {
+        config.llm.roles.default = value;
+    }
+    if let Some(value) = string_setting(settings, "core.llm.roles.embedding") {
+        config.llm.roles.embedding = value;
+    }
+    if let Some(value) = optional_string_setting(settings, "core.llm.roles.transcript_correction") {
+        config.llm.roles.transcript_correction = value;
+    }
+    if let Some(value) = optional_string_setting(settings, "core.llm.roles.memory_capture") {
+        config.llm.roles.memory_capture = value;
+    }
+    if let Some(value) = optional_string_setting(settings, "core.llm.roles.sentence_expression") {
+        config.llm.roles.sentence_expression = value;
+    }
+
     if let Some(value) = u64_setting(settings, "core.policies.routing.timeout_sec") {
         config.policies.routing.timeout_sec = value;
     }
@@ -75,6 +106,12 @@ fn apply_startup_settings_to_config(config: &mut ServerConfig, settings: &BTreeM
         let prefix = format!("core.profiles.llm.{profile_id}");
         if let Some(value) = string_setting(settings, &format!("{prefix}.model")) {
             profile.model = value;
+        }
+        let dimensions_key = format!("{prefix}.dimensions");
+        if settings.get(&dimensions_key).is_some_and(Value::is_null) {
+            profile.dimensions = None;
+        } else if let Some(value) = usize_setting(settings, &dimensions_key) {
+            profile.dimensions = Some(value);
         }
         if let Some(value) = f32_setting(settings, &format!("{prefix}.temperature")) {
             profile.request.temperature = value;
@@ -264,8 +301,7 @@ impl ServerBuilder {
         };
         let mut transcript_correction_llm = match self.transcript_correction_llm {
             Some(llm) => Some(llm),
-            None => self
-                .config
+            None => config
                 .llm
                 .roles
                 .transcript_correction
@@ -275,8 +311,7 @@ impl ServerBuilder {
         };
         let mut memory_capture_llm = match self.memory_capture_llm {
             Some(llm) => Some(llm),
-            None => self
-                .config
+            None => config
                 .llm
                 .roles
                 .memory_capture
@@ -286,8 +321,7 @@ impl ServerBuilder {
         };
         let mut sentence_expression_llm = match self.sentence_expression_llm {
             Some(llm) => Some(llm),
-            None => self
-                .config
+            None => config
                 .llm
                 .roles
                 .sentence_expression
@@ -843,12 +877,18 @@ mod tests {
     fn startup_settings_override_restart_required_router_and_llm_config() {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut config = ServerConfig::load(&workspace.join("config/server.example.toml")).unwrap();
+        config.llm.roles.sentence_expression = Some("sentence_expression".to_string());
         let major_provider = config.profiles.llm["major"].provider.clone();
         let settings = BTreeMap::from([
             (
                 "core.policies.routing.minor_llm_enabled".to_string(),
                 json!(false),
             ),
+            ("core.modules.stt".to_string(), json!("noop")),
+            ("core.modules.tts".to_string(), json!("noop")),
+            ("core.llm.roles.default".to_string(), json!("major")),
+            ("core.llm.roles.embedding".to_string(), json!("embedding")),
+            ("core.llm.roles.sentence_expression".to_string(), json!("")),
             (
                 format!("core.providers.llm.{major_provider}.api_key"),
                 json!("deepseek-test-key"),
@@ -869,13 +909,21 @@ mod tests {
                 "core.profiles.llm.major.max_output_tokens".to_string(),
                 json!(1024),
             ),
+            (
+                "core.profiles.llm.embedding.dimensions".to_string(),
+                json!(1536),
+            ),
         ]);
 
         apply_startup_settings_to_config(&mut config, &settings);
 
+        assert_eq!(config.modules.stt, "noop");
+        assert_eq!(config.modules.tts, "noop");
+        assert_eq!(config.llm.roles.sentence_expression, None);
         assert!(!config.policies.routing.minor_llm_enabled);
         assert_eq!(config.profiles.llm["major"].model, "deepseek-v4-flash");
         assert_eq!(config.profiles.llm["major"].request.max_output_tokens, 1024);
+        assert_eq!(config.profiles.llm["embedding"].dimensions, Some(1536));
 
         match config.providers.llm.get(&major_provider).unwrap() {
             LlmProviderProfileSection::OpenAi(provider) => {

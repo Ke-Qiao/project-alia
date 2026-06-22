@@ -59,8 +59,10 @@ cancel_streaming_tts_on_interrupt = true
 discard_interrupted_turn_history = true
 
 [modules]
-stt = "whisper_cpp"
-tts = "gpt_sovits"
+# Web-first default: voice providers can be enabled later by switching these
+# to "whisper_cpp" and "gpt_sovits" after local services are available.
+stt = "noop"
+tts = "noop"
 
 [llm.roles]
 minor = "minor"
@@ -75,4 +77,4 @@ embedding = "embedding"
 # memory_capture = "memory_capture"
 # Optional dedicated LLM for sentence-level TTS expression judgement. Omit to
 # use deterministic expression rules only.
-sentence_expression = "sentence_expression"
+# sentence_expression = "sentence_expression"

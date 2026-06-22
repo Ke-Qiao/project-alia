@@ -797,7 +797,7 @@ pub fn evaluate_policy_gate(
     if !policy.enabled {
         return Some("disabled".to_string());
     }
-    if is_in_quiet_hours(Local::now().time(), &policy.quiet_hours) {
+    if is_in_quiet_hours(now.with_timezone(&Local).time(), &policy.quiet_hours) {
         return Some("quiet_hours".to_string());
     }
     let budget = effective_daily_budget(policy.daily_budget, state.less_often_level);
@@ -1145,6 +1145,7 @@ mod tests {
         let enabled = ProactivePolicySummary {
             enabled: true,
             daily_budget: 1,
+            quiet_hours: Vec::new(),
             ..ProactivePolicySummary::default()
         };
         assert_eq!(

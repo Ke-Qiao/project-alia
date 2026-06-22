@@ -1,4 +1,7 @@
 [providers.llm.openai]
+# Default cloud provider profile. The embedding profile uses this provider so
+# users without a local embedding server can enter an OpenAI-compatible API key
+# and base URL from Settings.
 type = "openai"
 api_key = ""
 base_url = "https://api.openai.com/v1"
