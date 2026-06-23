@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Icon } from '@/components/ui/icon';
 import { Text } from '@/components/ui/text';
 import { Textarea } from '@/components/ui/textarea';
-import { apiRequest, connectConversationStream } from '@/lib/api/client';
+import { apiRequest, connectConversationStream, normalizeApiPath } from '@/lib/api/client';
 import {
   useApproveToolConfirmation,
   useConversationMessages,
@@ -28,6 +28,7 @@ import { useLocalSearchParams } from 'expo-router';
 import {
   AlertCircle,
   MessageCircle,
+  PanelRightOpen,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -44,6 +45,7 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useSWRConfig } from 'swr';
 
 type PendingTurnStatus = 'opening' | 'thinking' | 'streaming' | 'recovering' | 'stopped' | 'error';
 
@@ -67,6 +69,7 @@ type DisplayMessage = {
 export default function ChatScreen() {
   const tr = useTranslation();
   const session = useSession();
+  const { mutate: mutateCache } = useSWRConfig();
   const params = useLocalSearchParams<{ conversation?: string | string[] }>();
   const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
@@ -76,10 +79,15 @@ export default function ChatScreen() {
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [draftMode, setDraftMode] = React.useState(false);
   const [draft, setDraft] = React.useState('');
+  const [mobileWorkspaceOpen, setMobileWorkspaceOpen] = React.useState(false);
   const [pending, setPending] = React.useState<PendingTurn | null>(null);
   const [pageError, setPageError] = React.useState<string | null>(null);
+  const [recentConfirmationIds, setRecentConfirmationIds] = React.useState<Set<string>>(
+    () => new Set()
+  );
+  const [workspaceRefreshToken, setWorkspaceRefreshToken] = React.useState(0);
   const messages = useConversationMessages(selectedId);
-  const confirmations = useToolConfirmations(selectedId);
+  const confirmations = useToolConfirmations(selectedId, undefined, 'all');
   const approveConfirmation = useApproveToolConfirmation();
   const rejectConfirmation = useRejectToolConfirmation();
   const scrollRef = React.useRef<ScrollView | null>(null);
@@ -100,9 +108,11 @@ export default function ChatScreen() {
         (confirmation) =>
           confirmation.source === 'chat' &&
           confirmation.conversation_id === selectedId &&
-          (!pending?.turnId || !confirmation.turn_id || confirmation.turn_id === pending.turnId)
+          (confirmation.status === 'pending' ||
+            recentConfirmationIds.has(confirmation.id) ||
+            (!!pending?.turnId && confirmation.turn_id === pending.turnId))
       ),
-    [confirmations.data, pending?.turnId, selectedId]
+    [confirmations.data, pending?.turnId, recentConfirmationIds, selectedId]
   );
 
   React.useEffect(() => {
@@ -132,6 +142,10 @@ export default function ChatScreen() {
     return () => clearTimeout(timer);
   }, [displayMessages.length, pending?.assistantText, selectedId]);
 
+  React.useEffect(() => {
+    if (desktop) setMobileWorkspaceOpen(false);
+  }, [desktop]);
+
   React.useEffect(
     () => () => {
       activeTurnRef.current = null;
@@ -146,6 +160,7 @@ export default function ChatScreen() {
     setDraftMode(true);
     setSelectedId(null);
     setPending(null);
+    setRecentConfirmationIds(new Set());
     setPageError(null);
   }
 
@@ -154,7 +169,39 @@ export default function ChatScreen() {
     setDraftMode(false);
     setSelectedId(id);
     setPending(null);
+    setRecentConfirmationIds(new Set());
     setPageError(null);
+  }
+
+  async function refreshAgentState(conversationId: string | null | undefined = selectedId) {
+    const tasks: Array<Promise<unknown>> = [conversations.mutate(), confirmations.mutate()];
+    if (conversationId && session.effectiveBaseUrl && session.accessToken) {
+      const messagesPath = normalizeApiPath(`/api/v1/conversations/${conversationId}/messages`, {
+        limit: 1000,
+      });
+      const confirmationsPath = normalizeApiPath('/api/v1/tool-confirmations', {
+        conversation_id: conversationId,
+        status: 'all',
+      });
+      const eventsPath = normalizeApiPath(`/api/v1/conversations/${conversationId}/events`, {
+        limit: 500,
+      });
+      tasks.push(mutateCache([session.effectiveBaseUrl, session.accessToken, messagesPath]));
+      tasks.push(mutateCache([session.effectiveBaseUrl, session.accessToken, confirmationsPath]));
+      tasks.push(mutateCache([session.effectiveBaseUrl, session.accessToken, eventsPath]));
+    } else {
+      tasks.push(messages.mutate());
+    }
+    await Promise.all(tasks);
+    setWorkspaceRefreshToken((current) => current + 1);
+  }
+
+  function rememberConfirmation(id: string) {
+    setRecentConfirmationIds((current) => {
+      const next = new Set(current);
+      next.add(id);
+      return next;
+    });
   }
 
   async function ensureConversation(text: string) {
@@ -225,7 +272,7 @@ export default function ChatScreen() {
           ? { ...current, assistantText: response.assistant.content, status: 'streaming' }
           : current
       );
-      await Promise.all([messages.mutate(), conversations.mutate()]);
+      await refreshAgentState(conversationId);
       if (activeTurnRef.current === turnId) {
         setPending(null);
       }
@@ -321,9 +368,10 @@ export default function ChatScreen() {
 
   async function approveToolConfirmation(confirmation: ToolConfirmation) {
     setPageError(null);
+    rememberConfirmation(confirmation.id);
     try {
       await approveConfirmation.trigger(confirmation.id);
-      await Promise.all([messages.mutate(), conversations.mutate(), confirmations.mutate()]);
+      await refreshAgentState(confirmation.conversation_id ?? selectedId);
       setPending(null);
     } catch (error) {
       setPageError(errorMessage(error, tr('confirmations.error.approve')));
@@ -332,9 +380,10 @@ export default function ChatScreen() {
 
   async function rejectToolConfirmation(confirmation: ToolConfirmation) {
     setPageError(null);
+    rememberConfirmation(confirmation.id);
     try {
       await rejectConfirmation.trigger(confirmation.id);
-      await confirmations.mutate();
+      await refreshAgentState(confirmation.conversation_id ?? selectedId);
       setPending(null);
     } catch (error) {
       setPageError(errorMessage(error, tr('confirmations.error.reject')));
@@ -354,6 +403,18 @@ export default function ChatScreen() {
             </Text>
           </View>
           <View className="flex-row flex-wrap gap-2">
+            {!desktop ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!selectedId}
+                onPress={() => setMobileWorkspaceOpen((current) => !current)}>
+                <Icon as={PanelRightOpen} className="size-4" />
+                <Text>
+                  {mobileWorkspaceOpen ? tr('workspacePanel.close') : tr('workspacePanel.open')}
+                </Text>
+              </Button>
+            ) : null}
             <Button variant="outline" size="sm" onPress={() => conversations.mutate()}>
               <Icon as={RefreshCw} className="size-4" />
               <Text>{tr('chat.refresh')}</Text>
@@ -391,6 +452,15 @@ export default function ChatScreen() {
               </Badge>
             </View>
           </View>
+
+          {!desktop && mobileWorkspaceOpen ? (
+            <WorkspaceSidePanel
+              conversationId={selectedId}
+              onRequestClose={() => setMobileWorkspaceOpen(false)}
+              refreshToken={workspaceRefreshToken}
+              variant="inline"
+            />
+          ) : null}
 
           <ScrollView
             ref={scrollRef}
@@ -468,7 +538,13 @@ export default function ChatScreen() {
             </View>
           </View>
         </View>
-        {desktop ? <WorkspaceSidePanel conversationId={selectedId} /> : null}
+        {desktop ? (
+          <WorkspaceSidePanel
+            conversationId={selectedId}
+            refreshToken={workspaceRefreshToken}
+            variant="side"
+          />
+        ) : null}
       </View>
     </View>
   );

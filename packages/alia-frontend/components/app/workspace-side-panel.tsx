@@ -19,12 +19,27 @@ import {
 import type { AgentEvent, JsonValue, ToolConfirmation, ToolResult } from '@/lib/api/types';
 import { useTranslation } from '@/lib/session/use-translation';
 import { cn } from '@/lib/utils';
-import { Activity, ChevronLeft, ChevronRight, Eye, FileText, Play, RefreshCw, Save, Terminal, Wrench } from 'lucide-react-native';
+import {
+  Activity,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  FileText,
+  Play,
+  RefreshCw,
+  Save,
+  Terminal,
+  Wrench,
+  X,
+} from 'lucide-react-native';
 import * as React from 'react';
 import { ScrollView, View } from 'react-native';
 
 type WorkspaceSidePanelProps = {
   conversationId?: string | null;
+  onRequestClose?: () => void;
+  refreshToken?: number;
+  variant?: 'side' | 'inline';
 };
 
 type WorkspaceTab = 'files' | 'commands' | 'tools' | 'trace';
@@ -63,7 +78,12 @@ const tabs: Array<{ id: WorkspaceTab; icon: typeof FileText; labelKey: string }>
   { id: 'trace', icon: Activity, labelKey: 'workspacePanel.trace' },
 ];
 
-export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) {
+export function WorkspaceSidePanel({
+  conversationId,
+  onRequestClose,
+  refreshToken = 0,
+  variant = 'side',
+}: WorkspaceSidePanelProps) {
   const tr = useTranslation();
   const [open, setOpen] = React.useState(true);
   const [activeTab, setActiveTab] = React.useState<WorkspaceTab>('files');
@@ -75,7 +95,9 @@ export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) 
   const [fileWriteResult, setFileWriteResult] = React.useState<ToolResult | null>(null);
   const events = useConversationEvents(conversationId, 500);
   const confirmations = useToolConfirmations(conversationId, undefined, 'all');
-  const sandboxFiles = useSandboxFiles(open && activeTab === 'files');
+  const visible = variant === 'inline' || open;
+  const side = variant === 'side';
+  const sandboxFiles = useSandboxFiles(visible && activeTab === 'files');
   const executeTool = useExecuteTool();
   const approveConfirmation = useApproveToolConfirmation();
   const rejectConfirmation = useRejectToolConfirmation();
@@ -112,10 +134,17 @@ export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) 
   const fileActionBusy =
     activeTab === 'files' &&
     (executeTool.isMutating || approveConfirmation.isMutating || rejectConfirmation.isMutating);
+  const CloseIcon = side ? ChevronRight : X;
+  const closeLabel = side ? tr('workspacePanel.collapse') : tr('workspacePanel.close');
 
   async function refreshWorkspaceData() {
     await Promise.all([confirmations.mutate(), events.mutate(), sandboxFiles.mutate()]);
   }
+
+  React.useEffect(() => {
+    if (!refreshToken) return;
+    void refreshWorkspaceData();
+  }, [refreshToken]);
 
   async function readSandboxFile(entry: SandboxEntry) {
     if (entry.kind !== 'file') return;
@@ -246,7 +275,7 @@ export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) 
     }
   }
 
-  if (!open) {
+  if (side && !open) {
     return (
       <View className="border-border bg-background w-14 border-l">
         <View className="items-center gap-2 p-2">
@@ -264,7 +293,11 @@ export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) 
   }
 
   return (
-    <View className="border-border bg-background w-96 max-w-[34vw] border-l">
+    <View
+      className={cn(
+        'border-border bg-background',
+        side ? 'w-96 max-w-[34vw] border-l' : 'h-96 w-full border-b'
+      )}>
       <View className="border-border gap-3 border-b p-3">
         <View className="flex-row items-center justify-between gap-2">
           <View className="min-w-0 flex-1">
@@ -274,11 +307,17 @@ export function WorkspaceSidePanel({ conversationId }: WorkspaceSidePanelProps) 
             </Text>
           </View>
           <Button
-            accessibilityLabel={tr('workspacePanel.collapse')}
+            accessibilityLabel={closeLabel}
             size="icon"
             variant="ghost"
-            onPress={() => setOpen(false)}>
-            <Icon as={ChevronRight} className="size-4" />
+            onPress={() => {
+              if (side) {
+                setOpen(false);
+              } else {
+                onRequestClose?.();
+              }
+            }}>
+            <Icon as={CloseIcon} className="size-4" />
           </Button>
         </View>
         <View className="flex-row flex-wrap gap-1">
