@@ -52,7 +52,7 @@
     },
     "extra": {
       "router": {
-        "root": "app"
+        "root": "packages/alia-frontend/app"
       }
     }
   }

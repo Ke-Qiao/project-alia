@@ -17,6 +17,7 @@ config.resolver.nodeModulesPaths = [
   path.resolve(projectRoot, 'node_modules'),
   path.resolve(workspaceRoot, 'node_modules'),
 ];
+config.transformer.unstable_allowRequireContext = true;
 
 const rewriteRequestUrl = config.server.rewriteRequestUrl;
 config.server.rewriteRequestUrl = (url) => {
