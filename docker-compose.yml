@@ -4,7 +4,7 @@ services:
     container_name: alia-postgres
     restart: unless-stopped
     ports:
-      - "5432:5432"
+      - "${ALIA_POSTGRES_PORT:-5433}:5432"
     environment:
       POSTGRES_USER: alia
       POSTGRES_PASSWORD: alia_dev

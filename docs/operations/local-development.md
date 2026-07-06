@@ -24,6 +24,11 @@ cp config/embedded.example.toml config/embedded.toml
 
 Edit `config/server.toml` to choose modules and channels. Then tune providers in
 `config/server.d/providers/` and policies in `config/server.d/policies/`.
+Docker Compose publishes PostgreSQL on `localhost:5433` by default so it does
+not collide with a local PostgreSQL listening on `5432`. Set
+`ALIA_POSTGRES_PORT=5432` before running Compose if you want the old port. If
+you already have `config/server.toml`, update `[database].url` to the same port
+or run the server with `DATABASE_URL` set.
 
 Detailed package setup lives in:
 

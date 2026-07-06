@@ -1,0 +1,215 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="2200" viewBox="0 0 1800 2200" role="img" aria-label="Project Alia 当前工作流讲解图">
+  <defs>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#1f2937" flood-opacity="0.12"/>
+    </filter>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#718096"/>
+    </marker>
+    <style>
+      text {
+        font-family: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", Arial, sans-serif;
+      }
+      .title { font-size: 58px; font-weight: 900; fill: #0f172a; }
+      .subtitle { font-size: 34px; font-weight: 650; fill: #475569; }
+      .hint { font-size: 25px; font-weight: 500; fill: #64748b; }
+      .section { font-size: 28px; font-weight: 800; }
+      .card-title { font-size: 34px; font-weight: 850; fill: #111827; }
+      .card-subtitle { font-size: 24px; font-weight: 600; fill: #526072; }
+      .card-text { font-size: 23px; font-weight: 520; fill: #263244; }
+      .number { font-size: 28px; font-weight: 850; fill: #ffffff; }
+      .note-title { font-size: 36px; font-weight: 900; fill: #111827; }
+      .note-text { font-size: 27px; font-weight: 650; fill: #334155; }
+      .small { font-size: 22px; font-weight: 600; fill: #94a3b8; }
+      .arrow { fill: none; stroke: #718096; stroke-width: 5; stroke-linecap: round; marker-end: url(#arrow); }
+      .arrow-risk { fill: none; stroke: #b45309; stroke-width: 5; stroke-linecap: round; stroke-dasharray: 12 12; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <rect width="1800" height="2200" fill="#f7fafc"/>
+  <circle cx="1600" cy="120" r="180" fill="#dbeafe" opacity="0.6"/>
+  <circle cx="200" cy="2070" r="220" fill="#dcfce7" opacity="0.45"/>
+
+  <text x="90" y="105" class="title">Project Alia 当前工作流</text>
+  <text x="90" y="165" class="subtitle">从一句话，到理解、行动、反馈和记忆</text>
+  <text x="90" y="215" class="hint">面向非技术听众：把 Alia 想成“有入口、有大脑、有双手、会复盘”的个人助手。</text>
+
+  <rect x="55" y="245" width="1690" height="375" rx="32" fill="#eff6ff" opacity="0.7" stroke="#bfdbfe" stroke-width="2"/>
+  <rect x="90" y="245" width="300" height="56" rx="28" fill="#dbeafe" stroke="#93c5fd" stroke-width="2"/>
+  <text x="240" y="282" text-anchor="middle" class="section" fill="#1e3a8a">一、接收请求</text>
+
+  <rect x="55" y="680" width="1690" height="410" rx="32" fill="#f5f3ff" opacity="0.9" stroke="#c7d2fe" stroke-width="2"/>
+  <rect x="90" y="680" width="330" height="56" rx="28" fill="#ede9fe" stroke="#c4b5fd" stroke-width="2"/>
+  <text x="255" y="717" text-anchor="middle" class="section" fill="#4c1d95">二、理解与决策</text>
+
+  <rect x="55" y="1150" width="1690" height="410" rx="32" fill="#f0fdf4" opacity="0.82" stroke="#bbf7d0" stroke-width="2"/>
+  <rect x="90" y="1150" width="330" height="56" rx="28" fill="#dcfce7" stroke="#86efac" stroke-width="2"/>
+  <text x="255" y="1187" text-anchor="middle" class="section" fill="#14532d">三、反馈与沉淀</text>
+
+  <g id="card-1">
+    <rect x="90" y="280" width="500" height="300" rx="22" fill="#ffffff" stroke="#d8e1ee" stroke-width="3" filter="url(#shadow)"/>
+    <rect x="90" y="280" width="500" height="14" rx="7" fill="#2563eb"/>
+    <circle cx="138" cy="336" r="28" fill="#2563eb"/>
+    <text x="138" y="346" text-anchor="middle" class="number">1</text>
+    <text x="182" y="329" class="card-title">用户或环境发起请求</text>
+    <text x="134" y="385" class="card-subtitle">入口可以是说话、打字，或自动触发。</text>
+    <circle cx="144" cy="435" r="5" fill="#2563eb"/>
+    <text x="164" y="444" class="card-text">用户说一句话或在前端输入</text>
+    <circle cx="144" cy="480" r="5" fill="#2563eb"/>
+    <text x="164" y="489" class="card-text">定时任务、传感器、规则也能触发</text>
+    <circle cx="144" cy="525" r="5" fill="#2563eb"/>
+    <text x="164" y="534" class="card-text">目标是把“我想做什么”送进系统</text>
+  </g>
+
+  <g id="card-2">
+    <rect x="650" y="280" width="500" height="300" rx="22" fill="#ffffff" stroke="#d8e1ee" stroke-width="3" filter="url(#shadow)"/>
+    <rect x="650" y="280" width="500" height="14" rx="7" fill="#0f766e"/>
+    <circle cx="698" cy="336" r="28" fill="#0f766e"/>
+    <text x="698" y="346" text-anchor="middle" class="number">2</text>
+    <text x="742" y="329" class="card-title">前端或边缘节点接住请求</text>
+    <text x="694" y="385" class="card-subtitle">先完成靠近用户的一层交互。</text>
+    <circle cx="704" cy="435" r="5" fill="#0f766e"/>
+    <text x="724" y="444" class="card-text">前端负责聊天、设置、状态展示</text>
+    <circle cx="704" cy="480" r="5" fill="#0f766e"/>
+    <text x="724" y="489" class="card-text">语音设备负责唤醒、录音、播放、打断</text>
+    <circle cx="704" cy="525" r="5" fill="#0f766e"/>
+    <text x="724" y="534" class="card-text">这一步让用户感觉响应及时</text>
+  </g>
+
+  <g id="card-3">
+    <rect x="1210" y="280" width="500" height="300" rx="22" fill="#ffffff" stroke="#d8e1ee" stroke-width="3" filter="url(#shadow)"/>
+    <rect x="1210" y="280" width="500" height="14" rx="7" fill="#7c3aed"/>
+    <circle cx="1258" cy="336" r="28" fill="#7c3aed"/>
+    <text x="1258" y="346" text-anchor="middle" class="number">3</text>
+    <text x="1302" y="329" class="card-title">中心服务端统一处理</text>
+    <text x="1254" y="385" class="card-subtitle">这是 Alia 的“大脑”和总调度台。</text>
+    <circle cx="1264" cy="435" r="5" fill="#7c3aed"/>
+    <text x="1284" y="444" class="card-text">语音转文字，或接收已有文字</text>
+    <circle cx="1264" cy="480" r="5" fill="#7c3aed"/>
+    <text x="1284" y="489" class="card-text">找到用户、会话、历史和当前上下文</text>
+    <circle cx="1264" cy="525" r="5" fill="#7c3aed"/>
+    <text x="1284" y="534" class="card-text">读取记忆、人格、规则和可用能力</text>
+  </g>
+
+  <g id="card-4">
+    <rect x="90" y="720" width="500" height="330" rx="22" fill="#ffffff" stroke="#d8e1ee" stroke-width="3" filter="url(#shadow)"/>
+    <rect x="90" y="720" width="500" height="14" rx="7" fill="#ea580c"/>
+    <circle cx="138" cy="776" r="28" fill="#ea580c"/>
+    <text x="138" y="786" text-anchor="middle" class="number">4</text>
+    <text x="182" y="769" class="card-title">理解意图并选择路线</text>
+    <text x="134" y="825" class="card-subtitle">系统判断这次请求应该怎么解决。</text>
+    <circle cx="144" cy="875" r="5" fill="#ea580c"/>
+    <text x="164" y="884" class="card-text">是聊天、查询、任务，还是家居控制</text>
+    <circle cx="144" cy="920" r="5" fill="#ea580c"/>
+    <text x="164" y="929" class="card-text">选择轻量模型或强模型</text>
+    <circle cx="144" cy="965" r="5" fill="#ea580c"/>
+    <text x="164" y="974" class="card-text">决定是否需要技能、工具或自动化参与</text>
+  </g>
+
+  <g id="card-5">
+    <rect x="650" y="720" width="500" height="330" rx="22" fill="#ffffff" stroke="#d8e1ee" stroke-width="3" filter="url(#shadow)"/>
+    <rect x="650" y="720" width="500" height="14" rx="7" fill="#dc2626"/>
+    <circle cx="698" cy="776" r="28" fill="#dc2626"/>
+    <text x="698" y="786" text-anchor="middle" class="number">5</text>
+    <text x="742" y="769" class="card-title">需要行动时调用工具</text>
+    <text x="694" y="825" class="card-subtitle">工具是真正能做事的能力。</text>
+    <circle cx="704" cy="875" r="5" fill="#dc2626"/>
+    <text x="724" y="884" class="card-text">读取传感器、查询时间、搜索记忆</text>
+    <circle cx="704" cy="920" r="5" fill="#dc2626"/>
+    <text x="724" y="929" class="card-text">操作沙箱文件、运行受控命令</text>
+    <circle cx="704" cy="965" r="5" fill="#dc2626"/>
+    <text x="724" y="974" class="card-text">控制设备或调用插件能力</text>
+  </g>
+
+  <g id="card-6">
+    <rect x="1210" y="720" width="500" height="330" rx="22" fill="#fffaf0" stroke="#d8e1ee" stroke-width="3" filter="url(#shadow)"/>
+    <rect x="1210" y="720" width="500" height="14" rx="7" fill="#b45309"/>
+    <circle cx="1258" cy="776" r="28" fill="#b45309"/>
+    <text x="1258" y="786" text-anchor="middle" class="number">6</text>
+    <text x="1302" y="769" class="card-title">危险动作先请求确认</text>
+    <text x="1254" y="825" class="card-subtitle">不是所有事都让 AI 直接执行。</text>
+    <circle cx="1264" cy="875" r="5" fill="#b45309"/>
+    <text x="1284" y="884" class="card-text">写文件、运行命令、破坏性操作要批准</text>
+    <circle cx="1264" cy="920" r="5" fill="#b45309"/>
+    <text x="1284" y="929" class="card-text">前端展示确认卡片和风险说明</text>
+    <circle cx="1264" cy="965" r="5" fill="#b45309"/>
+    <text x="1284" y="974" class="card-text">拒绝后系统会停止对应动作</text>
+  </g>
+
+  <g id="card-7">
+    <rect x="90" y="1190" width="500" height="330" rx="22" fill="#ffffff" stroke="#d8e1ee" stroke-width="3" filter="url(#shadow)"/>
+    <rect x="90" y="1190" width="500" height="14" rx="7" fill="#4f46e5"/>
+    <circle cx="138" cy="1246" r="28" fill="#4f46e5"/>
+    <text x="138" y="1256" text-anchor="middle" class="number">7</text>
+    <text x="182" y="1239" class="card-title">整合结果并生成回答</text>
+    <text x="134" y="1295" class="card-subtitle">把工具结果、记忆和当前任务合在一起。</text>
+    <circle cx="144" cy="1345" r="5" fill="#4f46e5"/>
+    <text x="164" y="1354" class="card-text">工具结果回到大模型继续思考</text>
+    <circle cx="144" cy="1390" r="5" fill="#4f46e5"/>
+    <text x="164" y="1399" class="card-text">生成最终文字回复</text>
+    <circle cx="144" cy="1435" r="5" fill="#4f46e5"/>
+    <text x="164" y="1444" class="card-text">必要时规划语气、表达和动作</text>
+  </g>
+
+  <g id="card-8">
+    <rect x="650" y="1190" width="500" height="330" rx="22" fill="#ffffff" stroke="#d8e1ee" stroke-width="3" filter="url(#shadow)"/>
+    <rect x="650" y="1190" width="500" height="14" rx="7" fill="#0891b2"/>
+    <circle cx="698" cy="1246" r="28" fill="#0891b2"/>
+    <text x="698" y="1256" text-anchor="middle" class="number">8</text>
+    <text x="742" y="1239" class="card-title">通过多个通道反馈给用户</text>
+    <text x="694" y="1295" class="card-subtitle">同一套大脑，可以用不同形式回应。</text>
+    <circle cx="704" cy="1345" r="5" fill="#0891b2"/>
+    <text x="724" y="1354" class="card-text">前端显示文字、流式回答和工作区状态</text>
+    <circle cx="704" cy="1390" r="5" fill="#0891b2"/>
+    <text x="724" y="1399" class="card-text">语音设备播放 TTS 语音</text>
+    <circle cx="704" cy="1435" r="5" fill="#0891b2"/>
+    <text x="724" y="1444" class="card-text">未来身体执行点头、看向用户等动作</text>
+  </g>
+
+  <g id="card-9">
+    <rect x="1210" y="1190" width="500" height="330" rx="22" fill="#f7fff9" stroke="#d8e1ee" stroke-width="3" filter="url(#shadow)"/>
+    <rect x="1210" y="1190" width="500" height="14" rx="7" fill="#16a34a"/>
+    <circle cx="1258" cy="1246" r="28" fill="#16a34a"/>
+    <text x="1258" y="1256" text-anchor="middle" class="number">9</text>
+    <text x="1302" y="1239" class="card-title">记录、记忆和复盘</text>
+    <text x="1254" y="1295" class="card-subtitle">让系统下次更连续，也方便人检查。</text>
+    <circle cx="1264" cy="1345" r="5" fill="#16a34a"/>
+    <text x="1284" y="1354" class="card-text">保存聊天和重要事件</text>
+    <circle cx="1264" cy="1390" r="5" fill="#16a34a"/>
+    <text x="1284" y="1399" class="card-text">可控地写入长期记忆</text>
+    <circle cx="1264" cy="1435" r="5" fill="#16a34a"/>
+    <text x="1284" y="1444" class="card-text">记录为什么这么做、调用了什么</text>
+  </g>
+
+  <path d="M 590 430 C 620 430, 620 430, 650 430" class="arrow"/>
+  <path d="M 1150 430 C 1180 430, 1180 430, 1210 430" class="arrow"/>
+  <path d="M 1460 580 C 1460 635, 1460 665, 1460 720" class="arrow"/>
+  <rect x="1360" y="624" width="200" height="44" rx="22" fill="#ffffff" stroke="#d8e1ee"/>
+  <text x="1460" y="654" text-anchor="middle" font-size="22" font-weight="750" fill="#718096">进入大脑</text>
+
+  <path d="M 1210 885 C 1180 885, 1180 885, 1150 885" class="arrow"/>
+  <path d="M 650 885 C 620 885, 620 885, 590 885" class="arrow"/>
+  <path d="M 340 1050 C 340 1105, 340 1135, 340 1190" class="arrow"/>
+  <rect x="240" y="1094" width="200" height="44" rx="22" fill="#ffffff" stroke="#d8e1ee"/>
+  <text x="340" y="1124" text-anchor="middle" font-size="22" font-weight="750" fill="#718096">产生答案</text>
+
+  <path d="M 590 1355 C 620 1355, 620 1355, 650 1355" class="arrow"/>
+  <path d="M 1150 1355 C 1180 1355, 1180 1355, 1210 1355" class="arrow"/>
+  <path d="M 1150 940 C 1180 940, 1180 940, 1210 940" class="arrow-risk"/>
+  <rect x="1065" y="918" width="170" height="44" rx="22" fill="#ffffff" stroke="#fed7aa"/>
+  <text x="1150" y="948" text-anchor="middle" font-size="22" font-weight="750" fill="#b45309">高风险</text>
+  <path d="M 1460 1050 C 1400 1110, 1120 1140, 930 1190" class="arrow-risk"/>
+  <rect x="1168" y="1090" width="220" height="44" rx="22" fill="#ffffff" stroke="#fed7aa"/>
+  <text x="1278" y="1120" text-anchor="middle" font-size="22" font-weight="750" fill="#b45309">批准后继续</text>
+
+  <rect x="90" y="1665" width="1620" height="350" rx="28" fill="#ffffff" stroke="#d8e1ee" stroke-width="3" filter="url(#shadow)"/>
+  <rect x="90" y="1665" width="1620" height="14" rx="7" fill="#334155"/>
+  <text x="130" y="1735" class="note-title">这张图要传达的三个重点</text>
+  <text x="145" y="1800" class="note-text">1. Alia 不是单纯聊天机器人：它能理解请求、调用工具、控制设备，并把过程记录下来。</text>
+  <text x="145" y="1855" class="note-text">2. Alia 也不是让 AI 直接乱操作：涉及文件、命令、设备等高风险动作时，需要用户确认。</text>
+  <text x="145" y="1910" class="note-text">3. 机器人身体是输出通道之一：核心价值先在“个人 Agent 大脑”里，身体、语音、动作可以逐步接上。</text>
+  <text x="145" y="1970" class="hint">讲解顺序建议：先讲用户入口，再讲中心大脑，再讲工具执行，最后讲反馈与记忆。</text>
+
+  <text x="1710" y="2135" text-anchor="end" class="small">Project Alia · workflow overview · 2026-06-20</text>
+</svg>

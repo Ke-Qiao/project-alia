@@ -1,4 +1,9 @@
-import { ApiError, type ConversationStreamEvent, type JsonValue } from '@/lib/api/types';
+import {
+  ApiError,
+  type ConversationStreamEvent,
+  type HealthResponse,
+  type JsonValue,
+} from '@/lib/api/types';
 import type { SessionContextShape } from '@/lib/api/session-shape';
 
 type RequestOptions = Omit<RequestInit, 'body'> & {
@@ -43,6 +48,10 @@ function isJsonResponse(response: Response) {
   return response.headers.get('content-type')?.includes('application/json') ?? false;
 }
 
+function isJsonObject(value: unknown): value is Record<string, JsonValue> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
 function readableErrorMessage(value: JsonValue | undefined, fallback: string): string {
   if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
@@ -75,16 +84,26 @@ export async function apiRequest<T>(
   { body, token, headers, ...init }: RequestOptions = {}
 ): Promise<T> {
   const url = toApiUrl(baseUrl, path);
-  const response = await fetch(url, {
-    ...init,
-    headers: {
-      Accept: 'application/json',
-      ...(body !== undefined ? { 'Content-Type': 'application/json' } : null),
-      ...(token ? { Authorization: `Bearer ${token}` } : null),
-      ...headers,
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...init,
+      headers: {
+        Accept: 'application/json',
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : null),
+        ...(token ? { Authorization: `Bearer ${token}` } : null),
+        ...headers,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (error) {
+    const reason = error instanceof Error && error.message ? ` ${error.message}.` : '';
+    throw new ApiError(
+      0,
+      `Unable to reach Alia server at ${url}.${reason} Check the server URL and make sure the backend is running.`,
+      null
+    );
+  }
 
   const jsonResponse = isJsonResponse(response);
   const payload = jsonResponse ? ((await response.json()) as JsonValue) : null;
@@ -107,6 +126,43 @@ export async function apiRequest<T>(
   }
 
   return payload as T;
+}
+
+export function assertAliaHealthResponse(
+  health: HealthResponse,
+  baseUrl: string | null
+): asserts health is HealthResponse {
+  const payload = health as unknown;
+  if (!isJsonObject(payload)) {
+    throw new ApiError(
+      200,
+      `Expected Alia API JSON from ${toApiUrl(baseUrl, '/health')}, but the health payload was not an object. Check the server URL.`,
+      null
+    );
+  }
+
+  const status = typeof payload.status === 'string' ? payload.status : '';
+  const mode = typeof payload.mode === 'string' ? payload.mode : '';
+  const version = typeof payload.version === 'string' ? payload.version : '';
+  const modules = payload.modules;
+  const runtimeStatus = ['ok', 'healthy', 'degraded', 'unhealthy'].includes(status);
+  const setupStatus = status === 'setup' && mode === 'oobe';
+
+  if (setupStatus || (runtimeStatus && version && isJsonObject(modules))) {
+    return;
+  }
+
+  throw new ApiError(
+    200,
+    `Expected Alia API JSON from ${toApiUrl(baseUrl, '/health')}, but the health payload did not match Alia Server. Check the server URL.`,
+    payload
+  );
+}
+
+export async function healthRequest(baseUrl: string | null) {
+  const health = await apiRequest<HealthResponse>(baseUrl, '/health');
+  assertAliaHealthResponse(health, baseUrl);
+  return health;
 }
 
 export function authedFetcher<T>(session: SessionContextShape, path: string) {

@@ -1,0 +1,220 @@
+digraph ProjectAliaTechnicalWorkflow {
+  graph [
+    rankdir=TB,
+    bgcolor="#f8fafc",
+    pad="0.4",
+    nodesep="0.45",
+    ranksep="0.7",
+    splines=ortho,
+    fontname="PingFang SC"
+  ];
+
+  node [
+    shape=box,
+    style="rounded,filled",
+    color="#cbd5e1",
+    penwidth=1.6,
+    fillcolor="#ffffff",
+    fontname="PingFang SC",
+    fontsize=14,
+    margin="0.14,0.10"
+  ];
+
+  edge [
+    color="#64748b",
+    penwidth=1.6,
+    arrowsize=0.75,
+    fontname="PingFang SC",
+    fontsize=12
+  ];
+
+  title [
+    shape=plain,
+    label=<
+      <TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0">
+        <TR><TD><FONT POINT-SIZE="26"><B>Project Alia 详细工作流（当前代码路径）</B></FONT></TD></TR>
+        <TR><TD><FONT POINT-SIZE="15">语音入口、文本入口、Agent Pipeline、工具确认、TTS/身体表达、记忆与追踪</FONT></TD></TR>
+      </TABLE>
+    >
+  ];
+
+  subgraph cluster_startup {
+    label="0. 启动与模块装配";
+    color="#bfdbfe";
+    fillcolor="#eff6ff";
+    style="rounded,filled";
+
+    start0 [label="0.1 EmbeddedBuilder::build\n创建 EmbeddedStore / EventBus / AudioBus\n文件: embedded/module/builder.rs"];
+    start1 [label="0.2 factory::create_wakeword / create_edge_stt / create_vad\n按 config.modules 选择 sherpa_onnx 或 noop\n文件: embedded/module/factory.rs"];
+    start2 [label="0.3 SpeechPipeline::new + ModuleLifecycle::start\n订阅 AudioBus 和 EventBus\n文件: embedded/module/speech.rs"];
+    start3 [label="0.4 audio_capture.start_capture(&AudioBus)\n麦克风帧写入共享音频总线\n文件: embedded/module/builder.rs"];
+    start4 [label="0.5 EmbeddedNode::run\n启动 gRPC 服务 AudioStream / Settings / Sensor / Expression\n文件: embedded/module/builder.rs"];
+  }
+
+  subgraph cluster_voice {
+    label="1. 语音入口：唤醒、录音、本地判断、上传";
+    color="#a7f3d0";
+    fillcolor="#ecfdf5";
+    style="rounded,filled";
+
+    v1 [label="1.1 AudioCaptureBackend::start_capture\n持续采集 PCM AudioFrame"];
+    v2 [label="1.2 SpeechPipeline::start loop\nrx.recv() 取每一帧音频"];
+    v3 [label="1.3 WakeWordEngine::detect\nSherpaOnnxKws::detect 只做关键词唤醒\n不是 STT/ASR"];
+    v4 [label="1.4 play_direct_response_action_or_keyword\n播放 wakeword 提示音"];
+    v5 [label="1.5 play_direct_response_action(listening_start)\n提示用户开始说话"];
+    v6 [label="1.6 PendingSpeechCapture::wakeword\n标记下一段语音捕获"];
+    v7 [label="1.7 prepare_vad_for_capture\nVAD reset，失败则固定窗口兜底"];
+    v8 [label="1.8 SpeechCapture::new / push\n把唤醒后的 PCM 累积到 SpeechCapture"];
+    v9 [label="1.9 VoiceActivityEngine::accept\nSherpaOnnxVad::accept 判断 Speech / Finished"];
+    v10 [label="1.10 SpeechCapture::completion_reason\nvad_finished / max_duration / no_speech_timeout"];
+    v11 [label="1.11 handle_utterance\n处理完整用户短语音"];
+    v12 [label="1.12 EdgeSttEngine::transcribe_short\nSherpaOnnxStt::transcribe_short 本地短句 STT"];
+    v13 [label="1.13 DirectResponseEngine::match_keyword\n本地直响：取消、再见、固定回应等"];
+    v14 [label="1.14 upload_to_server\n本地不直接处理时上传原始 PCM"];
+    v15 [label="1.15 upload_pcm16_to_server\nServerAudioIngressClient::upload_captured_audio\n发送 CapturedAudioChunk"];
+    v16 [label="1.I interrupt_server_active_turn\n唤醒词打断播放/思考时调用\nInterruptActiveTurnRequest", fillcolor="#fff7ed", color="#fed7aa"];
+  }
+
+  subgraph cluster_text {
+    label="2. 文本入口：前端聊天进入同一套大脑";
+    color="#bae6fd";
+    fillcolor="#f0f9ff";
+    style="rounded,filled";
+
+    t1 [label="2.1 ChatScreen::sendMessage\n创建 turnId，打开 WebSocket 流"];
+    t2 [label="2.2 useCreateConversation / ensureConversation\nPOST /api/v1/conversations"];
+    t3 [label="2.3 apiRequest POST messages\n/api/v1/conversations/{id}/messages"];
+    t4 [label="2.4 conversations::send_message\n校验会话归属，设置 active session"];
+    t5 [label="2.5 run_text_chat_turn\n文本入口直接进入 process_text"];
+    t6 [label="2.S connectConversationStream\nWebSocket 接收 stream_chunk / stream_end"];
+  }
+
+  subgraph cluster_ingress {
+    label="3. 服务端接收语音";
+    color="#ddd6fe";
+    fillcolor="#f5f3ff";
+    style="rounded,filled";
+
+    s1 [label="3.1 ServerAudioIngressService::upload_captured_audio\n认证 embedded ingress token"];
+    s2 [label="3.2 收集 tonic::Streaming<CapturedAudioChunk>\n合并为 AudioPayload"];
+    s3 [label="3.3 event_bus.publish\nServerEvent::ChannelInput(AudioInput)"];
+    s4 [label="3.4 spawn_pipeline\n订阅 EventBus，收到 ChannelInput 后并发 process_event"];
+    s5 [label="3.I interrupt_active_turn\n发布 ChannelEvent::InterruptActiveTurn", fillcolor="#fff7ed", color="#fed7aa"];
+  }
+
+  subgraph cluster_pipeline {
+    label="4. Agent Pipeline：语音/文本共用";
+    color="#fecaca";
+    fillcolor="#fff1f2";
+    style="rounded,filled";
+
+    p1 [label="4.1 process_event(AudioInput)\nVoiceTurnRegistry::begin 注册可打断语音轮次"];
+    p2 [label="4.2 prepare_audio_for_stt\nPCM/Opus/WAV 归一化给 server STT"];
+    p3 [label="4.3 modules.stt.transcribe_result\n服务端 STT 得到 transcript"];
+    p4 [label="4.4 correct_stt_transcript\n可选转写纠错/高风险澄清"];
+    p5 [label="4.5 process_text\n语音修正文本和前端文本都进入这里"];
+    p6 [label="4.6 build_base_system_messages\n加载 persona / memory context / skill context"];
+    p7 [label="4.7 conversation.get_or_create_active_session\n读取会话历史 get_history"];
+    p8 [label="4.8 AgentTrace::record(turn_started)\n写入可观察事件"];
+    p9 [label="4.9 cache.get / semantic_cache_candidates\n先查安全缓存"];
+    p10 [label="4.10 modules.router.route\n选择 cache / skill / minor_llm / major_llm"];
+    p11 [label="4.11 skills.resolve\n如果是技能路线，注入技能 system prompt"];
+    p12 [label="4.12 select_all_tools / select_tools_for_skill\n工具候选排序、embedding、可选小模型过滤"];
+    p13 [label="4.13 execute_llm_response\n选择普通 chat、stream，或 tool loop"];
+  }
+
+  subgraph cluster_tools {
+    label="5. 工具执行与确认";
+    color="#fde68a";
+    fillcolor="#fffbeb";
+    style="rounded,filled";
+
+    tool1 [label="5.1 run_llm_tool_loop\n注入 TOOL_USE_SYSTEM_PROMPT"];
+    tool2 [label="5.2 llm.chat_with_tools / chat_stream_with_tools\n模型产出 native tool calls 或文本 JSON fallback"];
+    tool3 [label="5.3 normalize_tool_response / parse_text_tool_calls\n标准化工具调用"];
+    tool4 [label="5.4 tool_requires_confirmation\n判断 definition.require_confirmation 或 policy 列表"];
+    tool5 [label="5.5 create_tool_confirmation\n写 tool_confirmations，返回“需要确认”"];
+    tool6 [label="5.6 前端 ToolConfirmationCard\n用户 Approve / Reject"];
+    tool7 [label="5.7 approve_chat_confirmation\nresume_confirmed_tool_confirmation 继续原 turn"];
+    tool8 [label="5.8 execute_pipeline_tool_call\n超时保护后调用 modules.tools.execute"];
+    tool9 [label="5.9 BuiltinToolRegistry::execute\n找到 ToolExecutor 并发布 ToolCallStarted/Completed"];
+    tool10 [label="5.10 ToolExecutor::execute\nsandbox_* / memory_* / sensor_* / schedule_task 等真实动作"];
+    tool11 [label="5.11 tool_result_message\n工具结果回填给 LLM 继续生成最终回答"];
+  }
+
+  subgraph cluster_output {
+    label="6. 回答、TTS、身体表达、回放";
+    color="#c7d2fe";
+    fillcolor="#eef2ff";
+    style="rounded,filled";
+
+    o1 [label="6.1 observe_assistant_affect_for_turn\n根据结果更新表达状态"];
+    o2 [label="6.2 plan_expression_for_response\n生成 ExpressionPlan / SpeechExpression"];
+    o3 [label="6.3 deliver_tts_audio\n选择 streaming TTS 或 buffered TTS"];
+    o4 [label="6.4 modules.tts.synthesize_stream_request / synthesize_request\nTTS provider 生成音频"];
+    o5 [label="6.5 EmbeddedChannel::send_audio_stream / send_audio\n调用 Pi 的 AudioStream gRPC"];
+    o6 [label="6.6 AudioStreamService::play_audio\nPi 端登记 pending playback 并返回 ack"];
+    o7 [label="6.7 AudioStreamService::upload_audio\n接收音频 chunk，playback.play"];
+    o8 [label="6.8 execute_expression_and_trace\n通过 execute_expression 调用运动/表达适配器"];
+    o9 [label="6.9 AudioPlaybackBackend::play\n扬声器播放 TTS 或直响音频"];
+  }
+
+  subgraph cluster_persist {
+    label="7. 记录、记忆、复盘";
+    color="#bbf7d0";
+    fillcolor="#f0fdf4";
+    style="rounded,filled";
+
+    r1 [label="7.1 persist_text_interaction\n保存 user/assistant 消息"];
+    r2 [label="7.2 capture_turn_memory\n按 memory policy 提取长期记忆"];
+    r3 [label="7.3 record_memory_capture_trace\n记录 memory_capture agent event"];
+    r4 [label="7.4 cache_write_for_response\n符合安全条件时写 pending cache"];
+    r5 [label="7.5 AgentTrace::record(turn_completed)\n前端 events/trace 面板可查看"];
+    r6 [label="7.6 event_bus.publish ConversationTurnCompleted\n通知 UI/后台 insights"];
+  }
+
+  title -> start0 [style=invis];
+  start0 -> start1 -> start2 -> start3 -> start4;
+
+  start3 -> v1;
+  v1 -> v2 -> v3;
+  v3 -> v4 [label="检测到唤醒词"];
+  v4 -> v5 -> v6 -> v7 -> v8 -> v9 -> v10 -> v11 -> v12;
+  v12 -> v13 [label="本地转写成功"];
+  v13 -> v14 [label="无本地直响命中"];
+  v13 -> o9 [label="命中本地直响", color="#16a34a"];
+  v12 -> v14 [label="无转写/失败"];
+  v14 -> v15 -> s1;
+  v3 -> v16 [label="播放/思考中再次唤醒", color="#b45309"];
+  v16 -> s5 [color="#b45309"];
+
+  t1 -> t2 -> t3 -> t4 -> t5;
+  t1 -> t6 [style=dashed, label="打开流"];
+  t5 -> p5 [label="文本入口复用"];
+
+  s1 -> s2 -> s3 -> s4 -> p1;
+  s5 -> s4 [color="#b45309"];
+
+  p1 -> p2 -> p3 -> p4 -> p5;
+  p5 -> p6 -> p7 -> p8 -> p9 -> p10;
+  p10 -> p11 [label="Skill"];
+  p10 -> p12 [label="Minor/Major LLM"];
+  p11 -> p12 -> p13;
+  p13 -> tool1 [label="需要工具"];
+  p13 -> o1 [label="不需要工具"];
+
+  tool1 -> tool2 -> tool3 -> tool4;
+  tool4 -> tool5 [label="需要确认", color="#b45309"];
+  tool5 -> tool6 -> tool7 -> tool8 [color="#b45309"];
+  tool4 -> tool8 [label="可直接执行"];
+  tool8 -> tool9 -> tool10 -> tool11 -> o1;
+
+  o1 -> o2;
+  o2 -> o8 [style=dashed, label="表达动作"];
+  o2 -> o3 -> o4 -> o5 -> o6 -> o7 -> o9;
+  o1 -> r1 [label="文本/前端场景可先落库"];
+  o9 -> r1 [label="语音播放后"];
+
+  r1 -> r2 -> r3 -> r4 -> r5 -> r6;
+  t6 -> r5 [style=dashed, label="前端读取 stream/events"];
+}

@@ -1,0 +1,140 @@
+digraph ProjectAliaVoiceWorkflow {
+  graph [
+    rankdir=TB,
+    bgcolor="#f8fafc",
+    pad="0.35",
+    nodesep="0.35",
+    ranksep="0.55",
+    splines=polyline,
+    fontname="PingFang SC"
+  ];
+
+  node [
+    shape=box,
+    style="rounded,filled",
+    color="#cbd5e1",
+    penwidth=1.5,
+    fillcolor="#ffffff",
+    fontname="PingFang SC",
+    fontsize=13,
+    margin="0.12,0.08"
+  ];
+
+  edge [
+    color="#64748b",
+    penwidth=1.5,
+    arrowsize=0.7,
+    fontname="PingFang SC",
+    fontsize=11
+  ];
+
+  title [
+    shape=plain,
+    label=<
+      <TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0">
+        <TR><TD><FONT POINT-SIZE="24"><B>语音热路径：从唤醒词到 server STT</B></FONT></TD></TR>
+        <TR><TD><FONT POINT-SIZE="13">当前实现：KWS 唤醒 → VAD 捕获 → edge STT 尝试 → 本地直响或上传 server → server STT → process_text</FONT></TD></TR>
+      </TABLE>
+    >
+  ];
+
+  subgraph cluster_audio {
+    label="A. embedded 麦克风与唤醒";
+    color="#bfdbfe";
+    fillcolor="#eff6ff";
+    style="rounded,filled";
+
+    a1 [label="A1 AudioCaptureBackend::start_capture\n持续采集 PCM"];
+    a2 [label="A2 AudioBus\n广播 AudioFrame"];
+    a3 [label="A3 SpeechPipeline::start\nrx.recv() 读取每帧"];
+    a4 [label="A4 WakeWordEngine::detect\nSherpaOnnxKws::detect\n只检测关键词，不做 ASR/STT"];
+  }
+
+  subgraph cluster_prompt {
+    label="B. 唤醒后的本地提示";
+    color="#a7f3d0";
+    fillcolor="#ecfdf5";
+    style="rounded,filled";
+
+    b1 [label="B1 ModuleEvent::WakeWordDetected\n发布唤醒事件"];
+    b2 [label="B2 play_direct_response_action_or_keyword\n播放 wakeword 提示音"];
+    b3 [label="B3 play_direct_response_action(listening_start)\n播放开始聆听提示"];
+    b4 [label="B4 PendingSpeechCapture::wakeword\n准备捕获用户语音"];
+  }
+
+  subgraph cluster_capture {
+    label="C. post-wake 语音捕获与 VAD";
+    color="#fde68a";
+    fillcolor="#fffbeb";
+    style="rounded,filled";
+
+    c1 [label="C1 prepare_vad_for_capture\nvad.reset()"];
+    c2 [label="C2 SpeechCapture::new\n设定 fixed/min/max deadline"];
+    c3 [label="C3 SpeechCapture::push\n累积 PCM"];
+    c4 [label="C4 VoiceActivityEngine::accept\nSherpaOnnxVad::accept"];
+    c5 [label="C5 SpeechCapture::observe_vad\n记录 Speech / Finished"];
+    c6 [label="C6 SpeechCapture::completion_reason\nvad_finished / max_duration / timeout"];
+  }
+
+  subgraph cluster_local {
+    label="D. 本地短句处理";
+    color="#fed7aa";
+    fillcolor="#fff7ed";
+    style="rounded,filled";
+
+    d1 [label="D1 handle_utterance\n收到完整 SpeechCapture"];
+    d2 [label="D2 AudioDebugRecorder::record_wake_capture\n可选保存调试音频"];
+    d3 [label="D3 EdgeSttEngine::transcribe_short\nSherpaOnnxStt::transcribe_short"];
+    d4 [label="D4 DirectResponseEngine::match_keyword\n匹配 cancel / fallback / 本地规则"];
+    d5 [label="D5 play_direct_response\n命中本地直响则播放并结束"];
+  }
+
+  subgraph cluster_upload {
+    label="E. 上传到 server";
+    color="#ddd6fe";
+    fillcolor="#f5f3ff";
+    style="rounded,filled";
+
+    e1 [label="E1 upload_or_play_fallback\n本地处理不了则上传"];
+    e2 [label="E2 upload_to_server\n读取 BindingManager::status"];
+    e3 [label="E3 derive_audio_ingress_endpoint\nHTTP 端口 +1 得到 gRPC ingress"];
+    e4 [label="E4 ingress_auth\ndevice keypair 签发 Bearer token"];
+    e5 [label="E5 upload_pcm16_to_server\n切分 CapturedAudioChunk"];
+  }
+
+  subgraph cluster_server {
+    label="F. server audio ingress";
+    color="#fecaca";
+    fillcolor="#fff1f2";
+    style="rounded,filled";
+
+    f1 [label="F1 ServerAudioIngressService::upload_captured_audio\n验证 token + channel"];
+    f2 [label="F2 stream.message loop\n合并音频 bytes / sample_rate / user_id"];
+    f3 [label="F3 event_bus.publish\nChannelEvent::AudioInput"];
+    f4 [label="F4 spawn_pipeline\n收到 ChannelInput 后调用 process_event"];
+    f5 [label="F5 process_event(AudioInput)\nVoiceTurnRegistry::begin"];
+    f6 [label="F6 prepare_audio_for_stt\n格式归一化"];
+    f7 [label="F7 modules.stt.transcribe_result\nserver STT provider"];
+    f8 [label="F8 correct_stt_transcript\n保守纠错，可要求澄清"];
+    f9 [label="F9 process_text\n进入统一 Agent Pipeline"];
+  }
+
+  interrupt [
+    label="I. 打断支线\nwakeword during playback/thinking\ninterrupt_server_active_turn → ServerAudioIngressService::interrupt_active_turn → ChannelEvent::InterruptActiveTurn",
+    fillcolor="#fff7ed",
+    color="#fb923c"
+  ];
+
+  title -> a1 [style=invis];
+  a1 -> a2 -> a3 -> a4;
+  a4 -> b1 [label="检测到关键词"];
+  b1 -> b2 -> b3 -> b4;
+  b4 -> c1 -> c2 -> c3 -> c4 -> c5 -> c6;
+  c6 -> d1 -> d2 -> d3 -> d4;
+  d4 -> d5 [label="命中本地规则", color="#16a34a"];
+  d4 -> e1 [label="未命中", color="#7c3aed"];
+  d3 -> e1 [label="无本地转写/失败", color="#7c3aed"];
+  e1 -> e2 -> e3 -> e4 -> e5 -> f1 -> f2 -> f3 -> f4 -> f5 -> f6 -> f7 -> f8 -> f9;
+  a4 -> interrupt [label="播放/思考中再次唤醒", color="#fb923c"];
+  interrupt -> f4 [style=dashed, color="#fb923c"];
+}

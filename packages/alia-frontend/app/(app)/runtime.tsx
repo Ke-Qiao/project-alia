@@ -34,6 +34,7 @@ import {
   ThumbsUp,
   type LucideIcon,
 } from 'lucide-react-native';
+import * as React from 'react';
 import { View } from 'react-native';
 
 export default function RuntimeScreen() {
@@ -47,6 +48,12 @@ export default function RuntimeScreen() {
   const runProactiveCheck = useRunProactiveCheck();
   const latestProactiveAttempt = proactive.data?.recent_attempts[0] ?? null;
   const submitProactiveFeedback = useSubmitProactiveFeedback(latestProactiveAttempt?.id);
+  const [proactiveActionError, setProactiveActionError] = React.useState<string | null>(null);
+  const proactiveError =
+    proactiveActionError ??
+    (proactive.error
+      ? errorMessage(proactive.error, tr('runtime.proactive.failed.description'))
+      : null);
   const modules = Object.entries(health.data?.modules ?? {});
   const activeConnectors = channels.data?.active ?? [];
   const disabledConnectors = channels.data?.disabled ?? [];
@@ -113,19 +120,30 @@ export default function RuntimeScreen() {
         data={proactive.data}
         latestAttempt={latestProactiveAttempt}
         checking={runProactiveCheck.isMutating}
+        error={proactiveError}
         feedbackBusy={submitProactiveFeedback.isMutating}
         onCheck={async () => {
-          await runProactiveCheck.trigger({
-            trigger_type: 'time_check_in',
-            reason: tr('runtime.proactive.manualReason'),
-            manual_override: true,
-          });
-          await proactive.mutate();
+          setProactiveActionError(null);
+          try {
+            await runProactiveCheck.trigger({
+              trigger_type: 'time_check_in',
+              reason: tr('runtime.proactive.manualReason'),
+              manual_override: true,
+            });
+            await proactive.mutate();
+          } catch (error) {
+            setProactiveActionError(errorMessage(error, tr('runtime.proactive.failed.description')));
+          }
         }}
         onFeedback={async (feedback) => {
           if (!latestProactiveAttempt) return;
-          await submitProactiveFeedback.trigger({ feedback });
-          await proactive.mutate();
+          setProactiveActionError(null);
+          try {
+            await submitProactiveFeedback.trigger({ feedback });
+            await proactive.mutate();
+          } catch (error) {
+            setProactiveActionError(errorMessage(error, tr('runtime.proactive.failed.description')));
+          }
         }}
         tr={tr}
       />
@@ -331,6 +349,7 @@ export default function RuntimeScreen() {
 function ProactiveCard({
   checking,
   data,
+  error,
   feedbackBusy,
   latestAttempt,
   loading,
@@ -340,6 +359,7 @@ function ProactiveCard({
 }: {
   checking: boolean;
   data: ReturnType<typeof useProactiveStatus>['data'];
+  error: string | null;
   feedbackBusy: boolean;
   latestAttempt: ProactiveAttempt | null;
   loading: boolean;
@@ -383,6 +403,7 @@ function ProactiveCard({
             </View>
             <Text className="text-lg font-semibold">{title}</Text>
             <Text className="text-muted-foreground text-sm leading-5">{description}</Text>
+            {error ? <Text className="text-destructive text-sm leading-5">{error}</Text> : null}
           </View>
           <View className="bg-secondary size-11 items-center justify-center rounded-lg">
             <Icon as={Bell} className="size-5" />
@@ -546,4 +567,8 @@ function formatRuntimeText(
     (text, [name, value]) => text.replace(`{${name}}`, String(value)),
     tr(key)
   );
+}
+
+function errorMessage(error: unknown, fallback: string) {
+  return error instanceof Error && error.message ? error.message : fallback;
 }

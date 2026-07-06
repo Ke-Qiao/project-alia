@@ -1,0 +1,153 @@
+digraph ProjectAliaAgentWorkflow {
+  graph [
+    rankdir=TB,
+    bgcolor="#f8fafc",
+    pad="0.35",
+    nodesep="0.35",
+    ranksep="0.55",
+    splines=polyline,
+    fontname="PingFang SC"
+  ];
+
+  node [
+    shape=box,
+    style="rounded,filled",
+    color="#cbd5e1",
+    penwidth=1.5,
+    fillcolor="#ffffff",
+    fontname="PingFang SC",
+    fontsize=13,
+    margin="0.12,0.08"
+  ];
+
+  edge [
+    color="#64748b",
+    penwidth=1.5,
+    arrowsize=0.7,
+    fontname="PingFang SC",
+    fontsize=11
+  ];
+
+  title [
+    shape=plain,
+    label=<
+      <TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0">
+        <TR><TD><FONT POINT-SIZE="24"><B>Agent 热路径：process_text 之后发生什么</B></FONT></TD></TR>
+        <TR><TD><FONT POINT-SIZE="13">语音和文本共用：上下文 → 缓存 → 路由 → 工具/LLM → 表达/TTS → 持久化/记忆</FONT></TD></TR>
+      </TABLE>
+    >
+  ];
+
+  subgraph cluster_entry {
+    label="A. 两个入口汇合";
+    color="#bfdbfe";
+    fillcolor="#eff6ff";
+    style="rounded,filled";
+
+    e1 [label="语音入口\nprocess_event(AudioInput)\nSTT 后调用 process_text"];
+    e2 [label="文本入口\nconversations::send_message\nrun_text_chat_turn 调用 process_text"];
+    e3 [label="process_text\n统一 Agent Pipeline"];
+  }
+
+  subgraph cluster_context {
+    label="B. 组装上下文";
+    color="#a7f3d0";
+    fillcolor="#ecfdf5";
+    style="rounded,filled";
+
+    c1 [label="stable_user_uuid\n生成稳定 user UUID"];
+    c2 [label="build_base_system_messages\npersona + runtime prompt"];
+    c3 [label="retrieve_runtime_memory_context_pack\n取 MemoryContextPack"];
+    c4 [label="conversation.get_or_create_active_session\n确保 active session"];
+    c5 [label="conversation.get_history\n读取历史消息"];
+    c6 [label="AgentTrace::record(turn_started)\n记录起点"];
+  }
+
+  subgraph cluster_route {
+    label="C. 缓存与路由";
+    color="#fde68a";
+    fillcolor="#fffbeb";
+    style="rounded,filled";
+
+    r1 [label="modules.cache.get\nexact cache 安全命中则直接返回"];
+    r2 [label="semantic_cache_candidates\n语义缓存候选"];
+    r3 [label="modules.router.route\nCacheHit / Skill / MinorLlm / MajorLlm"];
+    r4 [label="modules.skills.resolve\nSkill 路线注入 domain prompt"];
+    r5 [label="select_all_tools / select_tools_for_skill\n选择本轮可用工具"];
+    r6 [label="select_ranked_or_llm_filtered_tools\nrouting_text/keywords/embedding + 小模型过滤"];
+  }
+
+  subgraph cluster_llm {
+    label="D. LLM 与工具循环";
+    color="#fecaca";
+    fillcolor="#fff1f2";
+    style="rounded,filled";
+
+    l1 [label="execute_llm_response\n决定 chat / stream / tool_loop"];
+    l2 [label="llm.chat / stream_llm_response\n无工具时直接生成"];
+    l3 [label="run_llm_tool_loop\n注入 TOOL_USE_SYSTEM_PROMPT"];
+    l4 [label="llm.chat_with_tools\n模型提出工具调用"];
+    l5 [label="normalize_tool_response\nnative tool call 或 JSON fallback"];
+    l6 [label="tool_requires_confirmation\n高风险工具先暂停"];
+    l7 [label="create_tool_confirmation\n保存 continuation"];
+    l8 [label="resume_confirmed_tool_confirmation\n用户批准后恢复"];
+    l9 [label="execute_pipeline_tool_call\ntimeout 包裹"];
+    l10 [label="BuiltinToolRegistry::execute\n调用具体 ToolExecutor"];
+    l11 [label="tool_result_message\n工具结果回填给 LLM"];
+  }
+
+  subgraph cluster_output {
+    label="E. 输出与表达";
+    color="#ddd6fe";
+    fillcolor="#f5f3ff";
+    style="rounded,filled";
+
+    o1 [label="observe_assistant_affect_for_turn\n更新表达/情绪状态"];
+    o2 [label="plan_expression_for_response\n生成 ExpressionPlan"];
+    o3 [label="deliver_tts_audio\n语音 channel 走 TTS"];
+    o4 [label="modules.tts.synthesize_stream_request\nstreaming TTS"];
+    o5 [label="modules.tts.synthesize_request\nbuffered TTS fallback"];
+    o6 [label="channel.send_audio_stream / send_audio\n发送给 embedded"];
+    o7 [label="execute_expression_and_trace\n执行 pre/speech/post 表达动作"];
+  }
+
+  subgraph cluster_persist {
+    label="F. 持久化与复盘";
+    color="#bbf7d0";
+    fillcolor="#f0fdf4";
+    style="rounded,filled";
+
+    p1 [label="persist_text_interaction\n写入 user / assistant 消息"];
+    p2 [label="capture_turn_memory\n按策略提取长期记忆"];
+    p3 [label="record_memory_capture_trace\n记录 memory_capture event"];
+    p4 [label="cache_write_for_response\n安全响应进入 pending cache"];
+    p5 [label="AgentTrace::record(turn_completed)\n记录最终路线和工具使用"];
+    p6 [label="ConversationTurnCompleted\n通知 UI / insights"];
+  }
+
+  title -> e1 [style=invis];
+  e1 -> e3;
+  e2 -> e3;
+  e3 -> c1 -> c2 -> c3 -> c4 -> c5 -> c6 -> r1 -> r2 -> r3;
+  r3 -> r4 [label="Skill"];
+  r3 -> r5 [label="Minor/Major"];
+  r4 -> r5 -> r6 -> l1;
+  l1 -> l2 [label="无工具"];
+  l1 -> l3 [label="有工具"];
+  l3 -> l4 -> l5 -> l6;
+  l6 -> l7 [label="需要确认", color="#b45309"];
+  l7 -> l8 -> l9 [color="#b45309"];
+  l6 -> l9 [label="可执行"];
+  l9 -> l10 -> l11 -> l3 [label="可能继续多轮工具"];
+  l2 -> o1;
+  l3 -> o1 [label="最终回复"];
+  o1 -> o2 -> o3;
+  o2 -> o7 [style=dashed, label="表达动作"];
+  o3 -> o4;
+  o3 -> o5;
+  o4 -> o6;
+  o5 -> o6;
+  o6 -> p1;
+  o7 -> p1 [style=dashed];
+  p1 -> p2 -> p3 -> p4 -> p5 -> p6;
+}

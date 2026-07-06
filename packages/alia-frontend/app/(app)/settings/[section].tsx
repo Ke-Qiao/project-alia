@@ -30,7 +30,7 @@ import type { SettingEntry, SettingsResponse, SettingsUpdateResponse } from '@/l
 import type { Locale } from '@/lib/i18n';
 import { useSession } from '@/lib/session/provider';
 import { useTranslation } from '@/lib/session/use-translation';
-import { Link, Redirect, useLocalSearchParams } from 'expo-router';
+import { Link, Redirect, useLocalSearchParams, type Href } from 'expo-router';
 import {
   BellRing,
   Cable,
@@ -51,7 +51,7 @@ export default function SettingsSectionScreen() {
   const section = findSettingsSection(sectionId);
 
   if (!section) {
-    return <Redirect href="/settings" />;
+    return <Redirect href={'/settings' as Href} />;
   }
 
   if (section.kind === 'config') {

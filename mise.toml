@@ -8,7 +8,7 @@ ALIA_CONFIG_PATH = "config/server.toml"
 
 [tasks.dev-server]
 description = "Run alia-server in dev mode"
-run = "cargo run -p alia-server"
+run = "DATABASE_URL=postgres://alia:alia_dev@localhost:${ALIA_POSTGRES_PORT:-5433}/alia?sslmode=disable cargo run -p alia-server"
 
 [tasks.dev-frontend]
 description = "Run alia-frontend dev server"

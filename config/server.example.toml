@@ -30,7 +30,7 @@ log_level = "info"
 debug_output = false
 
 [database]
-url = "postgres://alia:alia_dev@localhost/alia?sslmode=disable"
+url = "postgres://alia:alia_dev@localhost:5433/alia?sslmode=disable"
 max_connections = 10
 min_connections = 2
 

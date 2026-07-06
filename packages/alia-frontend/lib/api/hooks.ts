@@ -4,6 +4,7 @@ import {
   apiRequest,
   authedFetcher,
   connectConversationStream,
+  healthRequest,
   normalizeApiPath,
 } from '@/lib/api/client';
 import type {
@@ -16,7 +17,6 @@ import type {
   ConversationStreamEvent,
   CreateConversationRequest,
   DeviceInfo,
-  HealthResponse,
   MatchSkillResponse,
   MemoryCapabilities,
   MemoryConsolidationResult,
@@ -61,14 +61,14 @@ export function useHealth() {
     session.hydrated && session.effectiveBaseUrl !== null
       ? [session.effectiveBaseUrl, 'public', '/health']
       : null,
-    ([baseUrl, , path]) => apiRequest<HealthResponse>(baseUrl, path),
+    ([baseUrl]) => healthRequest(baseUrl),
     { refreshInterval: 15000 }
   );
 }
 
 export function useProbeServer() {
   return useSWRMutation('server-probe', (_key, { arg }: MutationArg<{ baseUrl: string | null }>) =>
-    apiRequest<HealthResponse>(arg.baseUrl, '/health')
+    healthRequest(arg.baseUrl)
   );
 }
 

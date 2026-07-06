@@ -43,10 +43,10 @@ const routeMeta = {
   '/memories': { label: 'nav.memories' },
   '/connectors': { label: 'nav.connectors' },
   '/settings': { label: 'nav.settings' },
-  '/skills': { label: 'nav.skills', parent: '/settings' },
-  '/tools': { label: 'nav.tools', parent: '/settings' },
-  '/expression': { label: 'nav.expression', parent: '/settings' },
-  '/signals': { label: 'nav.sensors', parent: '/settings' },
+  '/skills': { label: 'nav.skills', parent: '/settings' as Href },
+  '/tools': { label: 'nav.tools', parent: '/settings' as Href },
+  '/expression': { label: 'nav.expression', parent: '/settings' as Href },
+  '/signals': { label: 'nav.sensors', parent: '/settings' as Href },
 } as const;
 
 type AppHref = keyof typeof routeMeta;

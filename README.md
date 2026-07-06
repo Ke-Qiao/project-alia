@@ -39,6 +39,9 @@ graph LR
 mise install
 
 # 2. Start PostgreSQL
+# Docker Compose exposes it on localhost:5433 by default to avoid
+# colliding with a local PostgreSQL on 5432. Override with
+# ALIA_POSTGRES_PORT=5432 if needed.
 docker compose up -d
 
 # 3. Copy and edit config files
@@ -71,10 +74,10 @@ pnpm dev:backend
 ## Mise Tasks
 
 ```bash
-mise run dev-server     # cargo run -p alia-server
+mise run dev-server     # cargo run -p alia-server with dev DATABASE_URL
 mise run dev-frontend   # pnpm dev (in alia-frontend)
 mise run check          # cargo check --workspace
-mise run db             # docker compose up -d postgres
+mise run db             # docker compose up -d postgres (localhost:5433 by default)
 ```
 
 ## Project Structure
