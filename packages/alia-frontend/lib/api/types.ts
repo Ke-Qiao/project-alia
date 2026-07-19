@@ -174,6 +174,8 @@ export type SettingsUpdateResponse = {
   errors: string[];
 };
 
+export type CatalogStatus = 'active' | 'pending';
+
 export type Skill = {
   id: string;
   name: string;
@@ -181,7 +183,7 @@ export type Skill = {
   description?: string | null;
   category: string;
   intent_patterns: JsonValue;
-  tools: string[];
+  preferred_tools: string[];
   prompt_template?: string | null;
   cacheable: boolean;
   enabled: boolean;
@@ -189,6 +191,30 @@ export type Skill = {
   source: string;
   created_at: string;
   updated_at: string;
+};
+
+export type UpdateSkillRequest = {
+  display_name?: string;
+  description?: string;
+  category?: string;
+  intent_patterns?: string[];
+  preferred_tools?: string[];
+  prompt_template?: string | null;
+  cacheable?: boolean;
+  enabled?: boolean;
+  priority?: number;
+};
+
+export type SkillMutationResponse = {
+  persisted: boolean;
+  catalog_status: CatalogStatus;
+  skill: Skill;
+};
+
+export type SkillDeleteResponse = {
+  persisted: boolean;
+  catalog_status: CatalogStatus;
+  success: boolean;
 };
 
 export type MatchSkillResponse = {

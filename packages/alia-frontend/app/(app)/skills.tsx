@@ -9,7 +9,8 @@ import { Icon } from '@/components/ui/icon';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Text } from '@/components/ui/text';
-import { useApiAction, useMatchSkill, useSkills } from '@/lib/api/hooks';
+import { useMatchSkill, useSkills, useUpdateSkill } from '@/lib/api/hooks';
+import { useSession } from '@/lib/session/provider';
 import { useTranslation } from '@/lib/session/use-translation';
 import { Brain, Search } from 'lucide-react-native';
 import * as React from 'react';
@@ -17,18 +18,27 @@ import { View } from 'react-native';
 
 export default function SkillsScreen() {
   const tr = useTranslation();
+  const session = useSession();
   const skills = useSkills();
   const match = useMatchSkill();
-  const action = useApiAction();
+  const updateSkill = useUpdateSkill();
   const [intent, setIntent] = React.useState('');
+  const [catalogWarning, setCatalogWarning] = React.useState<string | null>(null);
+  const isAdmin = session.user?.role === 'admin';
 
   async function toggleSkill(name: string, enabled: boolean) {
-    await action.trigger({
-      path: `/api/v1/skills/${encodeURIComponent(name)}`,
-      method: 'PUT',
-      body: { enabled },
-    });
-    await skills.mutate();
+    if (!isAdmin) return;
+    try {
+      const response = await updateSkill.trigger({ name, updates: { enabled } });
+      setCatalogWarning(
+        response.catalog_status === 'pending'
+          ? tr('skills.catalogPendingWarning')
+          : null
+      );
+      await skills.mutate();
+    } catch {
+      // The mutation hook retains the error for the page footer.
+    }
   }
 
   async function matchIntent() {
@@ -55,6 +65,7 @@ export default function SkillsScreen() {
         </>
       }
       data={skills.data ?? []}
+      extraData={`${isAdmin}:${updateSkill.isMutating}`}
       keyExtractor={(skill) => skill.id}
       empty={
         <EmptyState
@@ -64,19 +75,33 @@ export default function SkillsScreen() {
         />
       }
       header={
-        match.data ? (
-          <IntentMatchCard
-            matched={match.data.matched}
-            skill={match.data.skill}
-            confidence={match.data.confidence}
-          />
+        !isAdmin || match.data ? (
+          <View className="gap-3">
+            {!isAdmin ? (
+              <Text className="text-muted-foreground text-sm">{tr('skills.adminOnlyToggle')}</Text>
+            ) : null}
+            {match.data ? (
+              <IntentMatchCard
+                matched={match.data.matched}
+                skill={match.data.skill}
+                confidence={match.data.confidence}
+              />
+            ) : null}
+          </View>
         ) : null
       }
       footer={
-        skills.error || action.error || match.error ? (
-          <Text className="text-destructive text-sm">
-            {(skills.error ?? action.error ?? match.error)?.message}
-          </Text>
+        catalogWarning || skills.error || updateSkill.error || match.error ? (
+          <View className="gap-2">
+            {catalogWarning ? (
+              <Text className="text-muted-foreground text-sm">{catalogWarning}</Text>
+            ) : null}
+            {skills.error || updateSkill.error || match.error ? (
+              <Text className="text-destructive text-sm">
+                {(skills.error ?? updateSkill.error ?? match.error)?.message}
+              </Text>
+            ) : null}
+          </View>
         ) : null
       }
       renderItem={({ item: skill }) => (
@@ -97,7 +122,7 @@ export default function SkillsScreen() {
               <Text className="text-muted-foreground text-sm leading-5">{skill.description}</Text>
             ) : null}
             <View className="flex-row flex-wrap gap-2">
-              {skill.tools.map((tool) => (
+              {skill.preferred_tools.map((tool) => (
                 <StatusBadge key={tool} status={tool} />
               ))}
             </View>
@@ -109,6 +134,7 @@ export default function SkillsScreen() {
               <Switch
                 checked={skill.enabled}
                 onCheckedChange={(checked) => toggleSkill(skill.name, checked)}
+                disabled={!isAdmin || updateSkill.isMutating}
               />
             </View>
           </CardContent>

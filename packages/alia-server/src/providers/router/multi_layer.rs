@@ -1,7 +1,9 @@
 //! Multi-layer router backed by the configured minor LLM.
 //!
-//! The router asks the minor model to classify the current turn, then routes to
-//! a skill context, the minor LLM, or the major LLM. It is intentionally
+//! When both tiers are enabled, the router asks the minor model to classify the
+//! current turn and chooses the minor or major LLM. Single-tier configurations
+//! route directly. Skill matching is owned by `SkillProvider` and runs before
+//! this router in the channel pipeline. The router is intentionally
 //! provider-neutral: the minor model is supplied through `LlmAdapter`, so the
 //! server does not depend on a specific local model runtime.
 
@@ -25,8 +27,6 @@ use crate::settings::values::{bool_setting, u64_setting};
 #[derive(Debug, Deserialize)]
 pub struct Classification {
     pub route: String,
-    #[serde(default)]
-    pub skill_name: Option<String>,
     #[serde(default)]
     pub confidence: Option<f32>,
     #[serde(default)]
@@ -75,33 +75,17 @@ struct RouterState {
 const ASSISTANT_NAME_PLACEHOLDER: &str = "{assistant_name}";
 
 /// Classification prompt when both LLM tiers are available.
-const CLASSIFICATION_PROMPT_BOTH_TEMPLATE: &str = r#"You are an intent classifier inside the smart home AI assistant named {assistant_name}. You do NOT answer the user. Your only job is to classify the user's message into one of three execution routes so the correct downstream system handles it.
+const CLASSIFICATION_PROMPT_BOTH_TEMPLATE: &str = r#"You are an intent classifier inside the smart home AI assistant named {assistant_name}. You do NOT answer the user. Skill routing has already been handled upstream. Your only job is to choose which language-model tier should handle the remaining message.
 
 ## Your output
 
 Respond with a single JSON object. No markdown fences, no explanation, no extra text.
 
 ```
-{"route":"<route>","skill_name":"<if skill>","confidence":<0-1>,"reasoning":"<one line>"}
+{"route":"<route>","confidence":<0-1>,"reasoning":"<one line>"}
 ```
 
 ## Routes
-
-### "skill" - deterministic system, sensor, memory, or automation commands
-Use when the user gives a clear, actionable command that maps to one of these skills:
-
-| skill_name | When to use |
-|---|---|
-| timer_alarm | Set timer, countdown, alarm, reminder |
-| weather_query | Current weather, forecast, rain/snow check |
-| device_status | Available sensors, device status, local temperature/readings |
-| home_assistant_lights | List, read, or control Home Assistant lights/lamps, 灯/灯光/台灯, turn on/off lights |
-| embedded_volume_control | Read or set alia-embedded microphone capture or speaker playback volume |
-| memory_query | "Do you remember...", "What did I say last time?" |
-| rule_management | Create/edit/delete automation rules |
-
-Do not extract action parameters here. Skills are cognitive context only; downstream tool calling will produce strict tool arguments.
-For lights, lamps, 灯, 灯光, 台灯, 开灯, 关灯, or Home Assistant light requests, choose home_assistant_lights rather than device_status.
 
 ### "minor_llm" - simple, short replies
 Use when a lightweight model can handle it in one turn:
@@ -121,49 +105,10 @@ Use for anything that needs deep thinking, creativity, or user context:
 
 ## Decision priority
 
-1. If the message is a clear supported system command, choose "skill".
-2. If it is trivial small-talk or a one-word/simple reply, choose "minor_llm".
-3. Everything else chooses "major_llm".
+1. If it is trivial small-talk or a one-word/simple reply, choose "minor_llm".
+2. Everything else chooses "major_llm".
 
-When in doubt between "minor_llm" and "major_llm", always choose "major_llm".
-When in doubt between "skill" and "major_llm", choose "major_llm" so the downstream LLM can reason with tools."#;
-
-/// Classification prompt when only the minor LLM tier is available.
-const CLASSIFICATION_PROMPT_MINOR_ONLY_TEMPLATE: &str = r#"You are an intent classifier inside the smart home AI assistant named {assistant_name}. You do NOT answer the user. Your only job is to classify the user's message into one of two execution routes so the correct downstream system handles it.
-
-## Your output
-
-Respond with a single JSON object. No markdown fences, no explanation, no extra text.
-
-```
-{"route":"<route>","skill_name":"<if skill>","confidence":<0-1>,"reasoning":"<one line>"}
-```
-
-## Routes
-
-### "skill" - deterministic system, sensor, memory, or automation commands
-Use when the user gives a clear, actionable command that maps to one of these skills:
-
-| skill_name | When to use |
-|---|---|
-| timer_alarm | Set timer, countdown, alarm, reminder |
-| weather_query | Current weather, forecast, rain/snow check |
-| device_status | Available sensors, device status, local temperature/readings |
-| home_assistant_lights | List, read, or control Home Assistant lights/lamps, 灯/灯光/台灯, turn on/off lights |
-| embedded_volume_control | Read or set alia-embedded microphone capture or speaker playback volume |
-| memory_query | "Do you remember...", "What did I say last time?" |
-| rule_management | Create/edit/delete automation rules |
-
-Do not extract action parameters here. Skills are cognitive context only; downstream tool calling will produce strict tool arguments.
-For lights, lamps, 灯, 灯光, 台灯, 开灯, 关灯, or Home Assistant light requests, choose home_assistant_lights rather than device_status.
-
-### "minor_llm" - all other messages
-Route everything that is not a skill command to the minor LLM. This is the only general-purpose model available.
-
-## Decision priority
-
-1. If the message is a clear supported system command, choose "skill".
-2. Everything else chooses "minor_llm"."#;
+When in doubt between "minor_llm" and "major_llm", always choose "major_llm"."#;
 
 /// System prompt given to the minor LLM when both tiers are available.
 const MINOR_LLM_SYSTEM_PROMPT_TEMPLATE: &str = r#"You are {assistant_name}, a friendly and concise smart home AI assistant running on the minor model. You handle simple conversations: greetings, casual chat, quick factual answers, and short confirmations.
@@ -238,11 +183,7 @@ fn classification_prompt_for_mode(mode: LlmMode, assistant_name: &str) -> Option
             CLASSIFICATION_PROMPT_BOTH_TEMPLATE,
             assistant_name,
         )),
-        LlmMode::MinorOnly => Some(render_assistant_prompt(
-            CLASSIFICATION_PROMPT_MINOR_ONLY_TEMPLATE,
-            assistant_name,
-        )),
-        LlmMode::MajorOnly => None,
+        LlmMode::MinorOnly | LlmMode::MajorOnly => None,
     }
 }
 
@@ -309,14 +250,8 @@ impl MultiLayerRouter {
         input: &RouterInput,
     ) -> anyhow::Result<Classification> {
         let mode = config.llm_mode();
-        let Some(prompt) = classification_prompt_for_mode(mode, &input.assistant_name) else {
-            return Ok(Classification {
-                route: "major_llm".to_string(),
-                skill_name: None,
-                confidence: Some(1.0),
-                reasoning: Some("major-only mode, skipping classification".to_string()),
-            });
-        };
+        let prompt = classification_prompt_for_mode(mode, &input.assistant_name)
+            .ok_or_else(|| anyhow::anyhow!("classification requires both LLM tiers"))?;
 
         let context_window = input.conversation_context.len().min(4);
         let messages = vec![
@@ -343,7 +278,6 @@ impl MultiLayerRouter {
 
         tracing::debug!(
             route = %classification.route,
-            skill = ?classification.skill_name,
             confidence = ?classification.confidence,
             reasoning = ?classification.reasoning,
             "router classification result"
@@ -396,16 +330,6 @@ impl MultiLayerRouter {
         assistant_name: &str,
     ) -> RouteDecision {
         match classification.route.trim().to_ascii_lowercase().as_str() {
-            "skill" => {
-                let Some(skill_name) = classification
-                    .skill_name
-                    .map(|name| name.trim().to_string())
-                    .filter(|name| !name.is_empty())
-                else {
-                    return Self::fallback_decision(mode, assistant_name);
-                };
-                RouteDecision::Skill { skill_name }
-            }
             "minor_llm" => {
                 let prompt = minor_llm_system_prompt(mode, assistant_name);
                 let escalation_prompt = match mode {
@@ -535,6 +459,10 @@ impl RouterStrategy for MultiLayerRouter {
             .ok_or_else(|| anyhow::anyhow!("router not initialized"))?;
         let mode = state.config.llm_mode();
 
+        if !matches!(mode, LlmMode::BothEnabled) {
+            return Ok(Self::fallback_decision(mode, &input.assistant_name));
+        }
+
         let Some(minor_llm) = state.minor_llm else {
             return Ok(Self::fallback_decision(mode, &input.assistant_name));
         };
@@ -609,45 +537,93 @@ pub fn parse_tool_selection_response(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
+    struct CountingLlm {
+        chat_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModuleLifecycle for CountingLlm {
+        fn name(&self) -> &'static str {
+            "counting_llm"
+        }
+    }
+
+    #[async_trait]
+    impl LlmAdapter for CountingLlm {
+        async fn chat(&self, _messages: &[ChatMessage]) -> anyhow::Result<String> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(r#"{"route":"minor_llm"}"#.to_string())
+        }
+
+        async fn chat_stream(
+            &self,
+            _messages: &[ChatMessage],
+        ) -> anyhow::Result<
+            std::pin::Pin<Box<dyn futures::Stream<Item = anyhow::Result<String>> + Send>>,
+        > {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+    }
+
     #[test]
-    fn both_mode_classification_prompt_preserves_route_boundaries() {
+    fn both_mode_classification_prompt_only_selects_llm_tiers() {
         let prompt = classification_prompt_for_mode(LlmMode::BothEnabled, "玲珑").unwrap();
 
         assert!(prompt.contains("玲珑"));
         assert!(!prompt.contains("Alia"));
         assert!(prompt.contains("Respond with a single JSON object"));
         assert!(prompt.contains("No markdown fences"));
-        assert!(prompt.contains(r#""skill""#));
         assert!(prompt.contains(r#""minor_llm""#));
         assert!(prompt.contains(r#""major_llm""#));
-        assert!(prompt.contains("timer_alarm"));
-        assert!(prompt.contains("home_assistant_lights"));
-        assert!(!prompt.contains("smart_light_control"));
-        assert!(prompt.contains("Do not extract action parameters here"));
-        assert!(prompt.contains("choose home_assistant_lights rather than device_status"));
+        assert!(!prompt.contains(r#"### "skill""#));
+        assert!(!prompt.contains("timer_alarm"));
+        assert!(prompt.contains("Skill routing has already been handled upstream"));
         assert!(prompt.contains("When in doubt between \"minor_llm\" and \"major_llm\""));
         assert!(prompt.contains("always choose \"major_llm\""));
     }
 
     #[test]
-    fn minor_only_classification_prompt_removes_major_route() {
-        let prompt = classification_prompt_for_mode(LlmMode::MinorOnly, "玲珑").unwrap();
-
-        assert!(prompt.contains("玲珑"));
-        assert!(!prompt.contains("Alia"));
-        assert!(prompt.contains(r#""skill""#));
-        assert!(prompt.contains(r#""minor_llm""#));
-        assert!(prompt.contains("home_assistant_lights"));
-        assert!(!prompt.contains("### \"major_llm\""));
-        assert!(prompt.contains("This is the only general-purpose model available"));
-        assert!(prompt.contains("Everything else chooses \"minor_llm\""));
+    fn single_tier_modes_skip_classification_prompt() {
+        assert!(classification_prompt_for_mode(LlmMode::MinorOnly, "玲珑").is_none());
+        assert!(classification_prompt_for_mode(LlmMode::MajorOnly, "玲珑").is_none());
     }
 
-    #[test]
-    fn major_only_mode_skips_classification_prompt() {
-        assert!(classification_prompt_for_mode(LlmMode::MajorOnly, "玲珑").is_none());
+    #[tokio::test]
+    async fn minor_only_route_does_not_call_classifier() {
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let router = MultiLayerRouter {
+            state: Arc::new(RwLock::new(Some(RouterState {
+                config: RouterConfig {
+                    timeout_sec: 1,
+                    minor_llm_enabled: true,
+                    major_llm_enabled: false,
+                },
+                minor_llm: Some(Arc::new(CountingLlm {
+                    chat_calls: chat_calls.clone(),
+                })),
+            }))),
+        };
+        let input = RouterInput {
+            text: "需要复杂推理的问题".to_string(),
+            user_id: uuid::Uuid::nil(),
+            conversation_context: Vec::new(),
+            assistant_name: "玲珑".to_string(),
+        };
+
+        let decision = router.route(&input).await.unwrap();
+
+        assert!(matches!(
+            decision,
+            RouteDecision::MinorLlm {
+                escalation_prompt: None,
+                ..
+            }
+        ));
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

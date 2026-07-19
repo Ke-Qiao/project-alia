@@ -292,6 +292,9 @@ const en: Dictionary = {
   'settings.privacy.styleLearning': 'Your assistant is still learning your preferences.',
   'skills.title': 'Skills',
   'skills.match': 'Match intent',
+  'skills.adminOnlyToggle': 'Only administrators can enable or disable skills.',
+  'skills.catalogPendingWarning':
+    'The change was saved, but the active skill catalog is still refreshing. The previous runtime catalog remains in use for now.',
   'tools.title': 'Tools',
   'tools.description':
     'Tool definitions are exposed by the server registry. Manual execution uses the same HTTP contract as other clients.',
@@ -673,6 +676,8 @@ const zh: Dictionary = {
   'settings.privacy.styleLearning': '助手还在学习你的偏好。',
   'skills.title': '技能',
   'skills.match': '意图匹配',
+  'skills.adminOnlyToggle': '只有管理员可以启用或停用技能。',
+  'skills.catalogPendingWarning': '更改已保存，但活动技能目录仍在刷新。目前继续使用之前的运行时目录。',
   'tools.title': '工具',
   'tools.description': '工具定义由服务器注册表提供。手动执行使用和其他客户端相同的 HTTP 协议。',
   'tools.execute': '执行',
@@ -1063,6 +1068,9 @@ const ja: Dictionary = {
   'settings.privacy.styleLearning': 'アシスタントはまだあなたの好みを学習しています。',
   'skills.title': 'スキル',
   'skills.match': '意図マッチ',
+  'skills.adminOnlyToggle': 'スキルを有効または無効にできるのは管理者のみです。',
+  'skills.catalogPendingWarning':
+    '変更は保存されましたが、アクティブなスキルカタログは更新中です。現在は以前のランタイムカタログを引き続き使用しています。',
   'tools.title': 'ツール',
   'tools.description':
     'ツール定義はサーバーのレジストリから提供されます。手動実行は他のクライアントと同じ HTTP 契約を使います。',

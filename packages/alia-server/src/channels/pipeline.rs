@@ -1,8 +1,9 @@
 //! Channel → AI Pipeline integration.
 //!
-//! Subscribes to `ServerEvent::ChannelInput` on the EventBus, routes each
-//! inbound `ChannelEvent` through: Router → Cache/Skill/LLM → ChannelResponse,
-//! then delivers the response back to the originating channel.
+//! Subscribes to `ServerEvent::ChannelInput` on the EventBus, matches the active
+//! skill catalog before cache lookup, then routes unmatched turns through the
+//! configured LLM-tier router and delivers the response to the originating
+//! channel.
 //!
 //! When the originating channel has `capabilities().streaming == true` and the
 //! route decision is an LLM call, the pipeline uses `chat_stream` and delivers
@@ -32,8 +33,9 @@ use crate::module::ModuleRegistry;
 use crate::providers::adapter::{
     AudioEncoding, CACHE_METADATA_SCHEMA, CacheEntry, CachedResponse, ChatMessage,
     ConversationEventEntry, DEFAULT_ASSISTANT_NAME, DEFAULT_CACHE_SCOPE, LlmAdapter,
-    MemoryContextPack, RetrievalOpts, RouteDecision, RouterInput, SemanticCacheCandidate,
-    ToolDefinition, ToolResult, TtsRequest, sanitize_assistant_name,
+    MemoryContextPack, ResolvedSkillMatch, RetrievalOpts, RouteDecision, RouterInput,
+    SemanticCacheCandidate, SkillRoutingSnapshot, ToolDefinition, ToolResult, TtsRequest,
+    sanitize_assistant_name,
 };
 use crate::providers::sensor::SensorRegistry;
 use crate::settings::values::{
@@ -161,6 +163,46 @@ pub struct CacheContext {
     pub skill_cacheable: Option<bool>,
     pub response_was_fallback: bool,
     pub route: &'static str,
+}
+
+#[derive(Debug, Clone)]
+struct SkillCacheIdentity {
+    skill_name: String,
+    catalog_revision: u64,
+}
+
+#[derive(Debug)]
+struct PipelineRouteSelection {
+    decision: RouteDecision,
+    resolved_skill: Option<ResolvedSkillMatch>,
+    skill_catalog_revision: Option<u64>,
+}
+
+async fn select_pipeline_route<F, Fut>(
+    skill_routing: Option<&SkillRoutingSnapshot>,
+    router_fallback: F,
+) -> anyhow::Result<Option<PipelineRouteSelection>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<RouteDecision>>>,
+{
+    if let Some(resolved_skill) = skill_routing.and_then(|snapshot| snapshot.matched.as_ref()) {
+        return Ok(Some(PipelineRouteSelection {
+            decision: RouteDecision::Skill {
+                skill_name: resolved_skill.matched.name.clone(),
+            },
+            resolved_skill: Some(resolved_skill.clone()),
+            skill_catalog_revision: skill_routing.map(|snapshot| snapshot.catalog_revision),
+        }));
+    }
+
+    Ok(router_fallback()
+        .await?
+        .map(|decision| PipelineRouteSelection {
+            decision,
+            resolved_skill: None,
+            skill_catalog_revision: skill_routing.map(|snapshot| snapshot.catalog_revision),
+        }))
 }
 
 #[derive(Debug, Clone)]
@@ -1435,11 +1477,95 @@ async fn process_text(
     observe_user_affect_for_turn(modules, &mut trace, channel_id, user_id, text, debug_output)
         .await;
 
+    // Match skills before consulting caches so a catalog mutation immediately
+    // changes which cache entries are eligible for this turn. A provider
+    // failure degrades to the general cache/router path instead of failing the
+    // conversation.
+    let skill_routing_attempt = cancellable_stage(turn, "skills", async {
+        Ok::<_, anyhow::Error>(modules.skills.match_and_resolve(text).await)
+    })
+    .await?;
+    let skill_routing = match skill_routing_attempt {
+        Some(Ok(snapshot)) => {
+            if let Some(resolved) = snapshot.matched.as_ref() {
+                trace
+                    .record(
+                        modules,
+                        "skill_matched",
+                        "skills",
+                        Some(resolved.matched.name.clone()),
+                        serde_json::json!({
+                            "skill_name": resolved.matched.name,
+                            "confidence": resolved.matched.confidence,
+                            "catalog_revision": snapshot.catalog_revision,
+                        }),
+                    )
+                    .await;
+            }
+            Some(snapshot)
+        }
+        Some(Err(error)) => {
+            tracing::warn!(error = ?error, "skill routing failed, falling back to general routing");
+            trace
+                .record(
+                    modules,
+                    "skill_routing_failed",
+                    "skills",
+                    Some("Skill provider unavailable; using general routing".to_string()),
+                    serde_json::json!({
+                        "code": "skill_provider_unavailable",
+                    }),
+                )
+                .await;
+            None
+        }
+        None => {
+            if let Some(turn) = turn {
+                persist_interrupted_input_context(
+                    modules,
+                    session_id,
+                    uid,
+                    user_id,
+                    text,
+                    channel_id,
+                    turn,
+                    debug_output,
+                )
+                .await;
+            }
+            trace
+                .record(
+                    modules,
+                    "turn_interrupted",
+                    "pipeline",
+                    Some("Turn interrupted during skill routing".to_string()),
+                    serde_json::json!({
+                        "stage": "skills",
+                    }),
+                )
+                .await;
+            return Ok(TextResult {
+                session_id,
+                turn_id: trace.turn_id,
+                text: String::new(),
+                streamed: false,
+                audio_streamed: false,
+                interrupted: true,
+                pending_persistence: None,
+                expression_plan: None,
+                expression_input: None,
+                tts_trace: Some(TtsTraceContext::from_agent_trace(modules, &trace)),
+            });
+        }
+    };
+
     // 2. Check exact cache first (never streamed). Only entries with explicit
     // safe-direct metadata can bypass the LLM.
     if cache_config.enabled && cache_config.exact_match_enabled && !memory_context_used {
         if let Some(cached) = modules.cache.get(Some(uid), text).await? {
-            if cached_response_is_safe_direct(&cached) {
+            if cached_response_is_safe_direct(&cached)
+                && cache_matches_skill_routing(&cached.metadata, skill_routing.as_ref())
+            {
                 let cache_metadata = cached.metadata.clone();
                 let response_text = cached.response_text;
                 tracing::debug!(query = text, "pipeline cache hit");
@@ -1580,7 +1706,7 @@ async fn process_text(
         let semantic_candidates = semantic_cache_candidates(modules, uid, text, debug_output).await;
         if let Some(candidate) = semantic_candidates
             .iter()
-            .find(|candidate| semantic_candidate_is_safe_direct(candidate))
+            .find(|candidate| semantic_candidate_is_safe_direct(candidate, skill_routing.as_ref()))
         {
             let cache_metadata = candidate.metadata.clone();
             let response_text = candidate.response_text.clone();
@@ -1687,9 +1813,11 @@ async fn process_text(
             });
         }
 
-        if let Some((prompt, candidate_count)) =
-            semantic_cache_reference_prompt(&semantic_candidates, debug_output)
-        {
+        if let Some((prompt, candidate_count)) = semantic_cache_reference_prompt(
+            &semantic_candidates,
+            skill_routing.as_ref(),
+            debug_output,
+        ) {
             trace
                 .record(
                     modules,
@@ -1705,65 +1833,76 @@ async fn process_text(
         }
     }
 
-    // 3. Route the input
-    debug_component_text(
-        debug_output,
-        "router",
-        "call",
-        text,
-        Some((channel_id, user_id)),
-    );
-    let route_input = RouterInput {
-        text: text.to_string(),
-        user_id: uid,
-        conversation_context: history.clone(),
-        assistant_name: runtime_context.assistant_name.clone(),
-    };
-    let decision =
-        match cancellable_stage(turn, "router", modules.router.route(&route_input)).await? {
-            Some(decision) => decision,
-            None => {
-                if let Some(turn) = turn {
-                    persist_interrupted_input_context(
-                        modules,
-                        session_id,
-                        uid,
-                        user_id,
-                        text,
-                        channel_id,
-                        turn,
-                        debug_output,
-                    )
-                    .await;
-                }
-                trace
-                    .record(
-                        modules,
-                        "turn_interrupted",
-                        "pipeline",
-                        Some("Turn interrupted during router stage".to_string()),
-                        serde_json::json!({
-                            "stage": "router",
-                        }),
-                    )
-                    .await;
-                return Ok(TextResult {
-                    session_id,
-                    turn_id: trace.turn_id,
-                    text: String::new(),
-                    streamed: false,
-                    audio_streamed: false,
-                    interrupted: true,
-                    pending_persistence: None,
-                    expression_plan: None,
-                    expression_input: None,
-                    tts_trace: Some(TtsTraceContext::from_agent_trace(modules, &trace)),
-                });
-            }
+    // 3. A provider-resolved skill takes precedence. Only unmatched turns are
+    // delegated to the LLM tier router.
+    let route_selection = select_pipeline_route(skill_routing.as_ref(), || async {
+        let route_input = RouterInput {
+            text: text.to_string(),
+            user_id: uid,
+            conversation_context: history.clone(),
+            assistant_name: runtime_context.assistant_name.clone(),
         };
+        debug_component_text(
+            debug_output,
+            "router",
+            "call",
+            text,
+            Some((channel_id, user_id)),
+        );
+        cancellable_stage(turn, "router", modules.router.route(&route_input)).await
+    })
+    .await?;
+    let Some(PipelineRouteSelection {
+        decision,
+        resolved_skill: routed_skill,
+        skill_catalog_revision,
+    }) = route_selection
+    else {
+        if let Some(turn) = turn {
+            persist_interrupted_input_context(
+                modules,
+                session_id,
+                uid,
+                user_id,
+                text,
+                channel_id,
+                turn,
+                debug_output,
+            )
+            .await;
+        }
+        trace
+            .record(
+                modules,
+                "turn_interrupted",
+                "pipeline",
+                Some("Turn interrupted during router stage".to_string()),
+                serde_json::json!({
+                    "stage": "router",
+                }),
+            )
+            .await;
+        return Ok(TextResult {
+            session_id,
+            turn_id: trace.turn_id,
+            text: String::new(),
+            streamed: false,
+            audio_streamed: false,
+            interrupted: true,
+            pending_persistence: None,
+            expression_plan: None,
+            expression_input: None,
+            tts_trace: Some(TtsTraceContext::from_agent_trace(modules, &trace)),
+        });
+    };
+    let route_source = if routed_skill.is_some() {
+        "skills"
+    } else {
+        "router"
+    };
     debug_component_route(
         debug_output,
-        "router",
+        route_source,
         "result",
         route_decision_name(&decision),
         Some((channel_id, user_id)),
@@ -1772,15 +1911,16 @@ async fn process_text(
         .record(
             modules,
             "route_decision",
-            "router",
+            route_source,
             Some(route_decision_name(&decision).to_string()),
             serde_json::json!({
                 "route": route_decision_name(&decision),
+                "source": route_source,
             }),
         )
         .await;
 
-    let (outcome, skill_cacheable, route_for_cache) = match decision {
+    let (outcome, skill_cacheable, route_for_cache, skill_cache_identity) = match decision {
         // Cache hit from router — never streamed
         RouteDecision::CacheHit { response } => {
             debug_component_text(
@@ -1799,6 +1939,7 @@ async fn process_text(
                 },
                 None,
                 "router_cache",
+                None,
             )
         }
 
@@ -1806,11 +1947,33 @@ async fn process_text(
         // Skills extend what the LLM knows how to do well; the LLM decides
         // which tools to call (if any) based on the skill's system prompt.
         RouteDecision::Skill { skill_name } => {
-            let skill_match = crate::providers::adapter::SkillMatch {
-                name: skill_name,
-                confidence: 1.0,
+            let (skill_match, resolution, catalog_revision) = if let Some(resolved) = routed_skill
+                .as_ref()
+                .filter(|resolved| resolved.matched.name == skill_name)
+            {
+                (
+                    resolved.matched.clone(),
+                    resolved.resolution.clone(),
+                    skill_catalog_revision.unwrap_or_default(),
+                )
+            } else {
+                // Compatibility path for custom RouterStrategy
+                // implementations that still return RouteDecision::Skill.
+                let matched = crate::providers::adapter::SkillMatch {
+                    name: skill_name,
+                    confidence: 1.0,
+                };
+                let resolution = modules.skills.resolve(&matched).await?;
+                (
+                    matched,
+                    resolution,
+                    skill_catalog_revision.unwrap_or_default(),
+                )
             };
-            let resolution = modules.skills.resolve(&skill_match).await?;
+            let skill_cache_identity = SkillCacheIdentity {
+                skill_name: resolution.skill_name.clone(),
+                catalog_revision,
+            };
             trace
                 .record(
                     modules,
@@ -1819,6 +1982,8 @@ async fn process_text(
                     Some(resolution.skill_name.clone()),
                     serde_json::json!({
                         "active_skills": [resolution.skill_name.clone()],
+                        "matched_confidence": skill_match.confidence,
+                        "catalog_revision": catalog_revision,
                         "cacheable": resolution.cacheable,
                         "preferred_tools": resolution.preferred_tools.clone(),
                     }),
@@ -1902,7 +2067,12 @@ async fn process_text(
                 sentence_speech_context,
             )
             .await?;
-            (outcome, Some(skill_cacheable), "skill")
+            (
+                outcome,
+                Some(skill_cacheable),
+                "skill",
+                Some(skill_cache_identity),
+            )
         }
 
         // LLM call — stream when the channel supports it
@@ -2051,9 +2221,9 @@ async fn process_text(
                     sentence_speech_context,
                 )
                 .await?;
-                (major_outcome, None, "major_llm_escalated")
+                (major_outcome, None, "major_llm_escalated", None)
             } else {
-                (minor_outcome, None, "minor_llm")
+                (minor_outcome, None, "minor_llm", None)
             }
         }
         RouteDecision::MajorLlm { system_prompt } => {
@@ -2115,7 +2285,7 @@ async fn process_text(
                 sentence_speech_context,
             )
             .await?;
-            (outcome, None, "major_llm")
+            (outcome, None, "major_llm", None)
         }
     };
 
@@ -2186,8 +2356,9 @@ async fn process_text(
         response_was_fallback,
         route: route_for_cache,
     };
-    let cache_write =
+    let mut cache_write =
         cache_write_for_response(cache_config, cache_policy, text, &response, cache_context);
+    stamp_skill_cache_identity(&mut cache_write, skill_cache_identity.as_ref());
     match &cache_write {
         Some(write) => {
             trace
@@ -3396,6 +3567,53 @@ pub fn cached_response_is_safe_direct(cached: &CachedResponse) -> bool {
         && metadata.get("status").and_then(serde_json::Value::as_str) == Some(CACHE_STATUS_ACTIVE)
 }
 
+fn cache_matches_skill_routing(
+    metadata: &serde_json::Value,
+    skill_routing: Option<&SkillRoutingSnapshot>,
+) -> bool {
+    let cached_route_is_skill =
+        metadata.get("route").and_then(serde_json::Value::as_str) == Some("skill");
+
+    let Some(resolved) = skill_routing.and_then(|snapshot| snapshot.matched.as_ref()) else {
+        // Without an active match (including provider failure), a prior skill
+        // response must never bypass general routing.
+        return !cached_route_is_skill;
+    };
+    let catalog_revision = skill_routing
+        .map(|snapshot| snapshot.catalog_revision)
+        .unwrap_or_default();
+
+    cached_route_is_skill
+        && metadata
+            .get("skill_name")
+            .and_then(serde_json::Value::as_str)
+            == Some(resolved.resolution.skill_name.as_str())
+        && metadata
+            .get("skill_catalog_revision")
+            .and_then(serde_json::Value::as_u64)
+            == Some(catalog_revision)
+}
+
+fn stamp_skill_cache_identity(
+    cache_write: &mut Option<CacheWrite>,
+    identity: Option<&SkillCacheIdentity>,
+) {
+    let (Some(cache_write), Some(identity)) = (cache_write.as_mut(), identity) else {
+        return;
+    };
+    let Some(metadata) = cache_write.metadata.as_object_mut() else {
+        return;
+    };
+    metadata.insert(
+        "skill_name".to_string(),
+        serde_json::Value::String(identity.skill_name.clone()),
+    );
+    metadata.insert(
+        "skill_catalog_revision".to_string(),
+        serde_json::Value::from(identity.catalog_revision),
+    );
+}
+
 pub fn cache_write_for_response(
     cache_config: &CacheSection,
     cache_policy: &CachePolicyResourceSection,
@@ -3534,11 +3752,12 @@ async fn semantic_cache_candidates(
 
 fn semantic_cache_reference_prompt(
     candidates: &[SemanticCacheCandidate],
+    skill_routing: Option<&SkillRoutingSnapshot>,
     debug_output: bool,
 ) -> Option<(String, usize)> {
     let candidates = candidates
         .iter()
-        .filter(|candidate| semantic_candidate_is_safe_reference(candidate))
+        .filter(|candidate| semantic_candidate_is_safe_reference(candidate, skill_routing))
         .collect::<Vec<_>>();
     if candidates.is_empty() {
         return None;
@@ -3578,15 +3797,23 @@ fn semantic_cache_reference_prompt(
     ))
 }
 
-fn semantic_candidate_is_safe_direct(candidate: &SemanticCacheCandidate) -> bool {
-    semantic_candidate_is_safe_reference(candidate)
+fn semantic_candidate_is_safe_direct(
+    candidate: &SemanticCacheCandidate,
+    skill_routing: Option<&SkillRoutingSnapshot>,
+) -> bool {
+    semantic_candidate_is_safe_reference(candidate, skill_routing)
 }
 
-fn semantic_candidate_is_safe_reference(candidate: &SemanticCacheCandidate) -> bool {
-    cached_response_is_safe_direct(&CachedResponse {
+fn semantic_candidate_is_safe_reference(
+    candidate: &SemanticCacheCandidate,
+    skill_routing: Option<&SkillRoutingSnapshot>,
+) -> bool {
+    let cached = CachedResponse {
         response_text: candidate.response_text.clone(),
         metadata: candidate.metadata.clone(),
-    })
+    };
+    cached_response_is_safe_direct(&cached)
+        && cache_matches_skill_routing(&cached.metadata, skill_routing)
 }
 
 fn stt_transcript_context_prompt() -> String {
@@ -4262,7 +4489,167 @@ fn system_message(content: String) -> ChatMessage {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    fn safe_cache_metadata(route: &str) -> serde_json::Value {
+        serde_json::json!({
+            "schema": CACHE_METADATA_SCHEMA,
+            "policy": "private_exact",
+            "status": CACHE_STATUS_ACTIVE,
+            "safe_direct_return": true,
+            "memory_independent": true,
+            "tool_free": true,
+            "dynamic_free": true,
+            "route": route,
+        })
+    }
+
+    fn matched_skill_snapshot(skill_name: &str, catalog_revision: u64) -> SkillRoutingSnapshot {
+        SkillRoutingSnapshot {
+            catalog_revision,
+            matched: Some(crate::providers::adapter::ResolvedSkillMatch {
+                matched: crate::providers::adapter::SkillMatch {
+                    name: skill_name.to_string(),
+                    confidence: 0.9,
+                },
+                resolution: crate::providers::adapter::SkillResolution {
+                    skill_name: skill_name.to_string(),
+                    system_prompt: Some("skill prompt".to_string()),
+                    preferred_tools: Vec::new(),
+                    cacheable: true,
+                },
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn matched_skill_bypasses_router_and_carries_snapshot_resolution() {
+        let snapshot = matched_skill_snapshot("weather_query", 7);
+        let expected = snapshot.matched.as_ref().unwrap().clone();
+        let router_calls = AtomicUsize::new(0);
+
+        let selected = select_pipeline_route(Some(&snapshot), || async {
+            router_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(RouteDecision::MajorLlm {
+                system_prompt: Some("router fallback".to_string()),
+            }))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(router_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(selected.skill_catalog_revision, Some(7));
+        assert!(matches!(
+            selected.decision,
+            RouteDecision::Skill { ref skill_name } if skill_name == "weather_query"
+        ));
+        let resolved = selected
+            .resolved_skill
+            .expect("matched route must retain the resolved snapshot");
+        assert_eq!(resolved.matched.name, expected.matched.name);
+        assert_eq!(resolved.matched.confidence, expected.matched.confidence);
+        assert_eq!(
+            resolved.resolution.skill_name,
+            expected.resolution.skill_name
+        );
+        assert_eq!(
+            resolved.resolution.system_prompt,
+            expected.resolution.system_prompt
+        );
+        assert_eq!(
+            resolved.resolution.preferred_tools,
+            expected.resolution.preferred_tools
+        );
+        assert_eq!(resolved.resolution.cacheable, expected.resolution.cacheable);
+    }
+
+    #[tokio::test]
+    async fn missing_skill_calls_router_once() {
+        let snapshot = SkillRoutingSnapshot {
+            catalog_revision: 8,
+            matched: None,
+        };
+        let router_calls = AtomicUsize::new(0);
+
+        let selected = select_pipeline_route(Some(&snapshot), || async {
+            router_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(RouteDecision::MajorLlm {
+                system_prompt: Some("router fallback".to_string()),
+            }))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(router_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(selected.skill_catalog_revision, Some(8));
+        assert!(selected.resolved_skill.is_none());
+        assert!(matches!(selected.decision, RouteDecision::MajorLlm { .. }));
+    }
+
+    #[test]
+    fn matched_skill_only_accepts_cache_for_same_skill_and_catalog_revision() {
+        let snapshot = matched_skill_snapshot("weather_query", 7);
+        let general = safe_cache_metadata("major_llm");
+        assert!(!cache_matches_skill_routing(&general, Some(&snapshot)));
+
+        let mut current_skill = safe_cache_metadata("skill");
+        current_skill["skill_name"] = serde_json::json!("weather_query");
+        current_skill["skill_catalog_revision"] = serde_json::json!(7);
+        assert!(cache_matches_skill_routing(&current_skill, Some(&snapshot)));
+
+        current_skill["skill_catalog_revision"] = serde_json::json!(6);
+        assert!(!cache_matches_skill_routing(
+            &current_skill,
+            Some(&snapshot)
+        ));
+        current_skill["skill_catalog_revision"] = serde_json::json!(7);
+        current_skill["skill_name"] = serde_json::json!("device_status");
+        assert!(!cache_matches_skill_routing(
+            &current_skill,
+            Some(&snapshot)
+        ));
+    }
+
+    #[test]
+    fn unmatched_or_failed_skill_routing_rejects_prior_skill_cache() {
+        let unmatched = SkillRoutingSnapshot {
+            catalog_revision: 8,
+            matched: None,
+        };
+        let general = safe_cache_metadata("minor_llm");
+        let skill = safe_cache_metadata("skill");
+
+        assert!(cache_matches_skill_routing(&general, Some(&unmatched)));
+        assert!(!cache_matches_skill_routing(&skill, Some(&unmatched)));
+        assert!(cache_matches_skill_routing(&general, None));
+        assert!(!cache_matches_skill_routing(&skill, None));
+    }
+
+    #[test]
+    fn skill_cache_write_is_stamped_with_catalog_identity() {
+        let mut cache_write = Some(CacheWrite {
+            scope: DEFAULT_CACHE_SCOPE.to_string(),
+            metadata: safe_cache_metadata("skill"),
+            ttl_seconds: 60,
+            store_embedding: false,
+        });
+        let identity = SkillCacheIdentity {
+            skill_name: "weather_query".to_string(),
+            catalog_revision: 9,
+        };
+
+        stamp_skill_cache_identity(&mut cache_write, Some(&identity));
+
+        let metadata = &cache_write
+            .expect("cache write should remain present")
+            .metadata;
+        assert_eq!(metadata["skill_name"], "weather_query");
+        assert_eq!(metadata["skill_catalog_revision"], 9);
+    }
 
     #[test]
     fn tts_prompt_for_chinese_requires_speakable_plain_text() {

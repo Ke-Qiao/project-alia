@@ -12,11 +12,11 @@ codebase. Completed or no-longer-accurate items have been removed.
   plugins still need a dispatcher executor that can call their runtime process
   and register through `register_tool_executor`.
 
-- [ ] Reload the active skill catalog after skill API mutations.
-  `packages/alia-server/src/api/skills.rs` persists create/update/delete
-  changes, and `SkillProvider::reload` exists, but the API does not call it.
-  Frontend edits can still require a restart before routing and prompt assembly
-  see the updated skills.
+- [x] Route the active skill catalog through the live Pipeline and refresh it
+  after skill API mutations. Skill matching now runs before cache and LLM-tier
+  routing, catalog publishes are atomic and revisioned, committed mutations
+  return an explicit active/pending status, and isolated PostgreSQL HTTP tests
+  cover create/update/disable/re-enable/delete, rollback, and restart behavior.
 
 - [ ] Reintroduce device control and notification tools only with real
   executors.

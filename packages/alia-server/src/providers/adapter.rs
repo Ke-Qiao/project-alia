@@ -1594,6 +1594,22 @@ pub struct SkillResolution {
     pub cacheable: bool,
 }
 
+/// A skill match resolved against the same provider catalog snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedSkillMatch {
+    pub matched: SkillMatch,
+    pub resolution: SkillResolution,
+}
+
+/// Result of routing an intent against the active skill catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillRoutingSnapshot {
+    /// Monotonic provider-owned catalog revision. Providers without revision
+    /// tracking use `0` through the default `match_and_resolve` implementation.
+    pub catalog_revision: u64,
+    pub matched: Option<ResolvedSkillMatch>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillInfo {
     pub name: String,
@@ -1608,6 +1624,29 @@ pub trait SkillProvider: ModuleLifecycle {
     async fn match_skill(&self, intent: &str) -> anyhow::Result<Option<SkillMatch>>;
     /// Resolve a matched skill into LLM-facing context and preferred tools.
     async fn resolve(&self, skill: &SkillMatch) -> anyhow::Result<SkillResolution>;
+    /// Match and resolve against one logical catalog snapshot.
+    ///
+    /// The default preserves compatibility with providers that implement the
+    /// original two-step API. Providers with a reloadable in-memory catalog
+    /// should override this method so matching and resolution share one read
+    /// snapshot and return their current catalog revision.
+    async fn match_and_resolve(&self, intent: &str) -> anyhow::Result<SkillRoutingSnapshot> {
+        let matched = match self.match_skill(intent).await? {
+            Some(matched) => {
+                let resolution = self.resolve(&matched).await?;
+                Some(ResolvedSkillMatch {
+                    matched,
+                    resolution,
+                })
+            }
+            None => None,
+        };
+
+        Ok(SkillRoutingSnapshot {
+            catalog_revision: 0,
+            matched,
+        })
+    }
     /// List all available skills.
     async fn list_skills(&self) -> anyhow::Result<Vec<SkillInfo>>;
     /// Reload the active skill catalog from the provider's persistence layer.

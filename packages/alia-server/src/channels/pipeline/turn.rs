@@ -247,4 +247,28 @@ mod tests {
         assert!(first.token.is_cancelled());
         assert_eq!(first.interruption().reason, "superseded_by_new_voice_turn");
     }
+
+    #[tokio::test]
+    async fn cancellable_skill_stage_records_interruption_stage() {
+        let registry = VoiceTurnRegistry::default();
+        let turn = registry
+            .begin(
+                "embedded".to_string(),
+                "embedded-user".to_string(),
+                interrupt_config(),
+            )
+            .await;
+        turn.token.cancel();
+
+        let result = cancellable_stage(
+            Some(&turn),
+            "skills",
+            std::future::pending::<anyhow::Result<()>>(),
+        )
+        .await
+        .unwrap();
+
+        assert!(result.is_none());
+        assert_eq!(turn.interruption().stage, "skills");
+    }
 }

@@ -11,6 +11,7 @@
     "dev:backend": "pnpm db && concurrently -k -n server,embedded -c green,yellow \"pnpm run server\" \"cargo run -p alia-embedded\"",
     "dev": "pnpm db && concurrently -k -n server,embedded,frontend -c green,yellow,magenta \"pnpm run server\" \"cargo run -p alia-embedded\" \"pnpm frontend:web\"",
     "test": "cargo test -p alia-server -p alia-proto -p alia-transport --all-features",
+    "test:postgres": "cargo test -p alia-server --all-features --test skills --test auth postgres_ -- --ignored --test-threads=1",
     "test:server": "cargo test -p alia-server --all-features",
     "test:embedded": "cargo test -p alia-embedded",
     "test:embedded:vision": "cargo test -p alia-embedded --features vision-opencv",

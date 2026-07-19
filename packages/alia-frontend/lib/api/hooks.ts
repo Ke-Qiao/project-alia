@@ -34,12 +34,14 @@ import type {
   SettingsResponse,
   SettingsUpdateResponse,
   Skill,
+  SkillMutationResponse,
   ToolConfirmation,
   ToolConfirmationStatus,
   ToolDefinition,
   ToolResult,
   RejectToolConfirmationResponse,
   UpdateConversationRequest,
+  UpdateSkillRequest,
 } from '@/lib/api/types';
 import { useSession } from '@/lib/session/provider';
 import useSWR from 'swr';
@@ -303,6 +305,22 @@ export function useSkills() {
 
 export function useMatchSkill() {
   return useApiMutation<{ intent: string }, MatchSkillResponse>('/api/v1/skills/match');
+}
+
+export function useUpdateSkill() {
+  const session = useSession();
+  return useSWRMutation(
+    keyFor(session.effectiveBaseUrl, session.accessToken, '__skill_update__'),
+    (
+      [baseUrl, token],
+      { arg }: MutationArg<{ name: string; updates: UpdateSkillRequest }>
+    ) =>
+      apiRequest<SkillMutationResponse>(
+        baseUrl,
+        `/api/v1/skills/${encodeURIComponent(arg.name)}`,
+        { method: 'PUT', body: arg.updates, token }
+      )
+  );
 }
 
 export function useTools() {

@@ -4,19 +4,20 @@ use axum::routing::post;
 use axum::{Json, Router};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{Duration, Utc};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set, TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::auth::{EMAIL_IDENTITY_PROVIDER, hash_password, verify_password};
+use crate::auth::{EMAIL_IDENTITY_PROVIDER, hash_password, lock_user_accounts, verify_password};
 use crate::entity::{refresh_token, user, user_identity_link};
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
 const ROLE_ADMIN: &str = "admin";
-const ROLE_USER: &str = "user";
 const STATUS_ACTIVE: &str = "active";
 
 #[derive(Deserialize, ToSchema)]
@@ -113,27 +114,38 @@ fn request_user_agent(headers: &HeaderMap) -> Option<String> {
         .map(|value| value.chars().take(512).collect())
 }
 
+fn prepare_refresh_token(
+    state: &AppState,
+    user_id: Uuid,
+    headers: &HeaderMap,
+) -> (String, refresh_token::ActiveModel) {
+    let refresh = random_refresh_token();
+    let token_hash = hash_refresh_token(&refresh);
+    let now = Utc::now();
+    let expires_at = now + Duration::days(state.config.auth.refresh_expiry_days as i64);
+
+    (
+        refresh,
+        refresh_token::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            user_id: Set(user_id),
+            token_hash: Set(token_hash),
+            user_agent: Set(request_user_agent(headers)),
+            ip_address: Set(None),
+            issued_at: Set(now.into()),
+            expires_at: Set(expires_at.into()),
+            revoked_at: Set(None),
+        },
+    )
+}
+
 async fn issue_refresh_token(
     state: &AppState,
     user_id: Uuid,
     headers: &HeaderMap,
 ) -> Result<String> {
-    let refresh = random_refresh_token();
-    let now = Utc::now();
-    let expires_at = now + Duration::days(state.config.auth.refresh_expiry_days as i64);
-
-    refresh_token::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        user_id: Set(user_id),
-        token_hash: Set(hash_refresh_token(&refresh)),
-        user_agent: Set(request_user_agent(headers)),
-        ip_address: Set(None),
-        issued_at: Set(now.into()),
-        expires_at: Set(expires_at.into()),
-        revoked_at: Set(None),
-    }
-    .insert(&state.db)
-    .await?;
+    let (refresh, active) = prepare_refresh_token(state, user_id, headers);
+    active.insert(&state.db).await?;
 
     Ok(refresh)
 }
@@ -213,7 +225,8 @@ pub async fn login(
     request_body = RegisterRequest,
     responses(
         (status = 200, description = "Registration successful", body = AuthResponse),
-        (status = 400, description = "Validation error")
+        (status = 400, description = "Validation error"),
+        (status = 409, description = "Initial administrator already exists; registration is closed")
     )
 )]
 pub async fn register(
@@ -225,39 +238,51 @@ pub async fn register(
     let name = validate_name(&req.name)?;
     validate_password(&req.password)?;
 
-    if user::Entity::find()
-        .filter(user::Column::Email.eq(&email))
-        .one(&state.db)
-        .await?
-        .is_some()
-    {
-        return Err(AppError::Validation("email already registered".into()));
+    // Registration is only the first-run owner bootstrap. This fast path
+    // avoids hashing a password once setup has already completed; the locked
+    // check below remains the authority for concurrent first requests.
+    if user::Entity::find().count(&state.db).await? > 0 {
+        return Err(AppError::RegistrationClosed);
     }
 
-    let existing_users = user::Entity::find().count(&state.db).await?;
-    let role = if existing_users == 0 {
-        ROLE_ADMIN
-    } else {
-        ROLE_USER
-    };
     let now = Utc::now();
     let user_id = Uuid::new_v4();
     let password_hash = hash_password(&req.password)
         .await
         .map_err(AppError::Internal)?;
+    // Prepare all response token material before the bootstrap transaction.
+    // If access-token encoding fails, no ownership rows have been written.
+    let access_token = state
+        .jwt_keys
+        .encode(
+            user_id,
+            &email,
+            &name,
+            ROLE_ADMIN,
+            state.config.auth.jwt_expiry_hours,
+        )
+        .map_err(AppError::Internal)?;
+    let (refresh_token, refresh_active) = prepare_refresh_token(&state, user_id, &headers);
+
+    let transaction = state.db.begin().await?;
+    lock_user_accounts(&transaction).await?;
+    if user::Entity::find().count(&transaction).await? > 0 {
+        transaction.rollback().await?;
+        return Err(AppError::RegistrationClosed);
+    }
 
     let new_user = user::ActiveModel {
         id: Set(user_id),
         email: Set(email.clone()),
         name: Set(name),
         password_hash: Set(password_hash),
-        role: Set(role.to_string()),
+        role: Set(ROLE_ADMIN.to_string()),
         status: Set(STATUS_ACTIVE.to_string()),
         last_login_at: Set(Some(now.into())),
         created_at: Set(now.into()),
         updated_at: Set(now.into()),
     }
-    .insert(&state.db)
+    .insert(&transaction)
     .await?;
 
     user_identity_link::ActiveModel {
@@ -272,12 +297,21 @@ pub async fn register(
         created_at: Set(now.into()),
         updated_at: Set(now.into()),
     }
-    .insert(&state.db)
+    .insert(&transaction)
     .await?;
 
-    Ok(Json(
-        issue_auth_response(&state, &new_user, &headers).await?,
-    ))
+    // Refresh-token persistence participates in the same transaction as the
+    // owner and identity link, so registration cannot close without returning
+    // a usable token pair.
+    refresh_active.insert(&transaction).await?;
+
+    transaction.commit().await?;
+
+    Ok(Json(AuthResponse {
+        access_token,
+        refresh_token,
+        user: user_info(&new_user),
+    }))
 }
 
 #[utoipa::path(

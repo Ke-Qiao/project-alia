@@ -34,6 +34,10 @@ use crate::api;
         // Skills
         api::skills::list_skills,
         api::skills::get_skill,
+        api::skills::create_skill,
+        api::skills::update_skill,
+        api::skills::delete_skill,
+        api::skills::match_skill,
     ),
     components(schemas(
         // Health
@@ -57,6 +61,13 @@ use crate::api;
         api::sensors::IngestRequest,
         // Skills
         api::skills::SkillResponse,
+        api::skills::CatalogStatus,
+        api::skills::SkillMutationResponse,
+        api::skills::DeleteSkillResponse,
+        api::skills::MatchSkillResponse,
+        api::skills::CreateSkillRequest,
+        api::skills::UpdateSkillRequest,
+        api::skills::MatchRequest,
     )),
     tags(
         (name = "health", description = "Health check"),
@@ -93,6 +104,49 @@ impl utoipa::Modify for SecurityAddon {
                     .bearer_format("JWT")
                     .build(),
             ),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_mutation_and_match_contracts_are_registered() {
+        let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI should serialize");
+
+        for pointer in [
+            "/paths/~1api~1v1~1skills/post",
+            "/paths/~1api~1v1~1skills~1{name}/put",
+            "/paths/~1api~1v1~1skills~1{name}/delete",
+            "/paths/~1api~1v1~1skills~1match/post",
+            "/paths/~1api~1v1~1skills/post/responses/202",
+            "/paths/~1api~1v1~1skills~1{name}/put/responses/202",
+            "/paths/~1api~1v1~1skills~1{name}/delete/responses/202",
+            "/paths/~1api~1v1~1skills/post/responses/403",
+            "/paths/~1api~1v1~1skills~1{name}/put/responses/403",
+            "/paths/~1api~1v1~1skills~1{name}/delete/responses/403",
+            "/components/schemas/SkillMutationResponse",
+            "/components/schemas/DeleteSkillResponse",
+            "/components/schemas/MatchSkillResponse",
+        ] {
+            assert!(
+                document.pointer(pointer).is_some(),
+                "OpenAPI contract is missing {pointer}"
+            );
+        }
+    }
+
+    #[test]
+    fn registration_closed_contract_is_registered() {
+        let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI should serialize");
+
+        assert!(
+            document
+                .pointer("/paths/~1api~1v1~1auth~1register/post/responses/409")
+                .is_some(),
+            "OpenAPI contract is missing the closed-registration response"
         );
     }
 }

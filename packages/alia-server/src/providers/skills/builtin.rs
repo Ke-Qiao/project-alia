@@ -12,26 +12,32 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
-    TransactionTrait,
+    AccessMode, ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
+    IsolationLevel, QueryFilter, QueryOrder, Set, TransactionTrait,
 };
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::markdown;
 use crate::entity::{registry_artifact, registry_dependency, skill, skill_preferred_tool, tool};
 use crate::module::lifecycle::{ModuleContext, ModuleHealth, ModuleLifecycle};
 use crate::providers::adapter::{
-    PluginSkillDefinition, SkillInfo, SkillMatch, SkillProvider, SkillResolution,
+    PluginSkillDefinition, ResolvedSkillMatch, SkillInfo, SkillMatch, SkillProvider,
+    SkillResolution, SkillRoutingSnapshot,
 };
 use crate::registry::{ArtifactRef, ArtifactRegistry, KIND_SKILL};
 
 const OBSOLETE_BUILTIN_SKILLS: &[&str] =
     &["smart_light_control", "smart_ac_control", "smart_appliance"];
+const RELOAD_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+const RELOAD_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 
 /// A loaded skill with its metadata for in-memory matching.
 ///
@@ -53,11 +59,37 @@ pub struct LoadedSkill {
     pub priority: i32,
 }
 
+struct SkillCatalog {
+    revision: u64,
+    skills: HashMap<String, LoadedSkill>,
+}
+
+impl Default for SkillCatalog {
+    fn default() -> Self {
+        Self {
+            // Runtime caches may outlive a server process. Starting from wall
+            // clock time avoids reusing low revisions after ordinary restarts
+            // while subsequent publishes remain process-local and monotonic.
+            revision: Utc::now().timestamp_micros().max(0) as u64,
+            skills: HashMap::new(),
+        }
+    }
+}
+
 /// DB-backed skills provider
+#[derive(Clone)]
 pub struct BuiltinSkills {
     db: Option<DatabaseConnection>,
-    /// In-memory skill index (loaded from DB)
-    skills: Arc<RwLock<HashMap<String, LoadedSkill>>>,
+    /// Last-known-good in-memory catalog and its monotonic revision.
+    catalog: Arc<RwLock<SkillCatalog>>,
+    /// Serializes the complete DB snapshot -> publish reload cycle.
+    reload_lock: Arc<Mutex<()>>,
+    /// Internal reload failure detail. Health responses only expose a sanitized
+    /// degraded message; the detailed cause is emitted through tracing.
+    last_reload_error: Arc<RwLock<Option<String>>>,
+    retry_running: Arc<AtomicBool>,
+    retry_pending: Arc<AtomicBool>,
+    cancel_token: Option<CancellationToken>,
     /// Minimum confidence threshold for matching
     min_confidence: f32,
     /// Optional directory for markdown skill files
@@ -76,7 +108,12 @@ impl BuiltinSkills {
     pub fn new() -> Self {
         Self {
             db: None,
-            skills: Arc::new(RwLock::new(HashMap::new())),
+            catalog: Arc::new(RwLock::new(SkillCatalog::default())),
+            reload_lock: Arc::new(Mutex::new(())),
+            last_reload_error: Arc::new(RwLock::new(None)),
+            retry_running: Arc::new(AtomicBool::new(false)),
+            retry_pending: Arc::new(AtomicBool::new(false)),
+            cancel_token: None,
             min_confidence: 0.3,
             skills_dir: None,
             artifacts: None,
@@ -95,29 +132,40 @@ impl BuiltinSkills {
             .ok_or_else(|| anyhow::anyhow!("BuiltinSkills not initialized"))
     }
 
-    /// Load all enabled skills from DB into memory
-    async fn load_skills(&self) -> anyhow::Result<()> {
-        let db = self.db()?;
-
+    /// Build a complete enabled-skill catalog without touching live state.
+    async fn build_catalog(
+        &self,
+        db: &impl ConnectionTrait,
+    ) -> anyhow::Result<HashMap<String, LoadedSkill>> {
         let rows = skill::Entity::find()
             .filter(skill::Column::Enabled.eq(true))
             .order_by_desc(skill::Column::Priority)
             .all(db)
             .await?;
-
-        let mut skills = self.skills.write().await;
-        skills.clear();
+        let mut skills = HashMap::with_capacity(rows.len());
 
         for row in rows {
+            let mut seen = HashSet::new();
             let keywords = row
                 .intent_patterns
                 .as_array()
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
+                        .filter_map(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|pattern| !pattern.is_empty())
+                        .map(str::to_lowercase)
+                        .filter(|pattern| seen.insert(pattern.clone()))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+
+            if keywords.is_empty() {
+                tracing::warn!(
+                    skill = %row.name,
+                    "enabled skill has no valid intent patterns and cannot be matched"
+                );
+            }
 
             let preferred_tools = preferred_tool_names_for_skill(db, row.id).await?;
 
@@ -139,8 +187,101 @@ impl BuiltinSkills {
             );
         }
 
-        tracing::info!(count = skills.len(), "loaded skills from database");
-        Ok(())
+        Ok(skills)
+    }
+
+    /// Reload and atomically publish one consistent database snapshot.
+    async fn reload_catalog(&self) -> anyhow::Result<()> {
+        let _reload_guard = self.reload_lock.lock().await;
+        let db = self.db()?;
+
+        let result: anyhow::Result<()> = async {
+            let tx = db
+                .begin_with_config(
+                    Some(IsolationLevel::RepeatableRead),
+                    Some(AccessMode::ReadOnly),
+                )
+                .await?;
+            let candidate = self.build_catalog(&tx).await?;
+            tx.commit().await?;
+
+            let mut catalog = self.catalog.write().await;
+            let revision = catalog.revision.saturating_add(1);
+            *catalog = SkillCatalog {
+                revision,
+                skills: candidate,
+            };
+            let count = catalog.skills.len();
+            drop(catalog);
+
+            self.retry_pending.store(false, Ordering::Release);
+            *self.last_reload_error.write().await = None;
+            tracing::info!(count, revision, "loaded skills from database");
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = &result {
+            *self.last_reload_error.write().await = Some(error.to_string());
+        }
+
+        result
+    }
+
+    fn schedule_reload_retry(&self) {
+        self.retry_pending.store(true, Ordering::Release);
+        let Some(cancel_token) = self.cancel_token.clone() else {
+            return;
+        };
+
+        if self
+            .retry_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let provider = self.clone();
+        tokio::spawn(async move {
+            let mut delay = RELOAD_RETRY_INITIAL_DELAY;
+
+            loop {
+                tokio::select! {
+                    _ = cancel_token.cancelled() => break,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+
+                if !provider.retry_pending.load(Ordering::Acquire) {
+                    break;
+                }
+
+                let reload_result = tokio::select! {
+                    _ = cancel_token.cancelled() => break,
+                    result = provider.reload_catalog() => result,
+                };
+
+                match reload_result {
+                    Ok(()) => {
+                        tracing::info!("skill catalog reload retry succeeded");
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            retry_delay_secs = delay.as_secs(),
+                            "skill catalog reload retry failed"
+                        );
+                        delay = delay.saturating_mul(2).min(RELOAD_RETRY_MAX_DELAY);
+                    }
+                }
+            }
+
+            provider.retry_running.store(false, Ordering::Release);
+            if provider.retry_pending.load(Ordering::Acquire) && !cancel_token.is_cancelled() {
+                provider.schedule_reload_retry();
+            }
+        });
     }
 
     /// Ensure default built-in skills are present.
@@ -152,6 +293,9 @@ impl BuiltinSkills {
         skill::Entity::insert_many(defaults)
             .on_conflict(
                 sea_orm::sea_query::OnConflict::column(skill::Column::Name)
+                    // Builtin definition fields are code-owned and receive
+                    // shipped upgrades. `enabled` is a user-owned runtime
+                    // override and must survive module/server restarts.
                     .update_columns([
                         skill::Column::DisplayName,
                         skill::Column::Description,
@@ -159,7 +303,6 @@ impl BuiltinSkills {
                         skill::Column::IntentPatterns,
                         skill::Column::PromptTemplate,
                         skill::Column::Cacheable,
-                        skill::Column::Enabled,
                         skill::Column::Priority,
                         skill::Column::Source,
                         skill::Column::UpdatedAt,
@@ -216,14 +359,17 @@ impl BuiltinSkills {
     /// Calculate match score between intent and skill keywords
     pub fn calculate_match_score(intent: &str, skill: &LoadedSkill) -> f32 {
         let intent_lower = intent.to_lowercase();
-        let mut matched_keywords = 0;
-        let mut total_weight = 0.0;
+        let mut matched_keywords = 0usize;
+        let mut longest_match = 0usize;
 
         for keyword in &skill.keywords {
-            if intent_lower.contains(keyword) {
+            let keyword = keyword.trim();
+            let keyword_lower = keyword.to_lowercase();
+            if !keyword_lower.is_empty()
+                && Self::intent_contains_trigger(&intent_lower, &keyword_lower)
+            {
                 matched_keywords += 1;
-                // Longer keywords get higher weight (CJK chars count more)
-                total_weight += keyword.chars().count() as f32 / 10.0;
+                longest_match = longest_match.max(keyword_lower.chars().count());
             }
         }
 
@@ -231,15 +377,96 @@ impl BuiltinSkills {
             return 0.0;
         }
 
-        let count_score = matched_keywords as f32 / skill.keywords.len().max(1) as f32;
-        let weight_score = total_weight.min(1.0);
+        // Any valid trigger clears the configured 0.3 threshold. Longer and
+        // multiple matches monotonically improve ranking without penalizing a
+        // skill for having a richer trigger catalog.
+        let length_bonus = (longest_match.min(12) as f32) * 0.025;
+        let additional_match_bonus = ((matched_keywords - 1).min(5) as f32) * 0.08;
+        (0.35 + length_bonus + additional_match_bonus).min(1.0)
+    }
 
-        (count_score * 0.6 + weight_score * 0.4).min(1.0)
+    fn intent_contains_trigger(intent: &str, trigger: &str) -> bool {
+        if !trigger.is_ascii() {
+            return intent.contains(trigger);
+        }
+
+        intent.match_indices(trigger).any(|(start, _)| {
+            let end = start + trigger.len();
+            let before_is_word = intent[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_');
+            let after_is_word = intent[end..]
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_');
+            !before_is_word && !after_is_word
+        })
+    }
+
+    fn match_in_catalog(
+        &self,
+        intent: &str,
+        skills: &HashMap<String, LoadedSkill>,
+    ) -> Option<SkillMatch> {
+        let mut best: Option<(SkillMatch, i32)> = None;
+
+        for (name, skill) in skills {
+            let score = Self::calculate_match_score(intent, skill);
+            if score < self.min_confidence {
+                continue;
+            }
+
+            let dominates = match &best {
+                Some((best_match, best_priority)) => {
+                    score > best_match.confidence
+                        || (score == best_match.confidence && skill.priority > *best_priority)
+                        || (score == best_match.confidence
+                            && skill.priority == *best_priority
+                            && name < &best_match.name)
+                }
+                None => true,
+            };
+
+            if dominates {
+                best = Some((
+                    SkillMatch {
+                        name: name.clone(),
+                        confidence: score,
+                    },
+                    skill.priority,
+                ));
+            }
+        }
+
+        best.map(|(matched, _)| matched)
+    }
+
+    fn resolve_in_catalog(
+        skills: &HashMap<String, LoadedSkill>,
+        matched: &SkillMatch,
+    ) -> anyhow::Result<SkillResolution> {
+        let loaded = skills
+            .get(&matched.name)
+            .ok_or_else(|| anyhow::anyhow!("Skill '{}' not found", matched.name))?;
+
+        Ok(SkillResolution {
+            skill_name: matched.name.clone(),
+            system_prompt: loaded.prompt_template.clone(),
+            preferred_tools: loaded.preferred_tools.clone(),
+            cacheable: loaded.cacheable,
+        })
     }
 
     /// Reload skills from DB into memory
     pub async fn reload(&self) -> anyhow::Result<()> {
-        self.load_skills().await
+        match self.reload_catalog().await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.schedule_reload_retry();
+                Err(error)
+            }
+        }
     }
 
     /// Sync markdown skill files into DB (upsert by name).
@@ -336,7 +563,7 @@ impl BuiltinSkills {
         self.artifacts()?
             .upsert_artifact(&ArtifactRef::skill(result.name.clone()), &result.source)
             .await?;
-        self.load_skills().await?;
+        BuiltinSkills::reload(self).await?;
         Ok(result)
     }
 
@@ -347,7 +574,7 @@ impl BuiltinSkills {
         self.artifacts()?
             .upsert_artifact(&ArtifactRef::skill(result.name.clone()), &result.source)
             .await?;
-        self.load_skills().await?;
+        BuiltinSkills::reload(self).await?;
         Ok(result)
     }
 
@@ -363,7 +590,7 @@ impl BuiltinSkills {
             .await?;
         let result = skill::Entity::delete_by_id(id).exec(db).await?;
         self.artifacts()?.delete_artifact(&artifact).await?;
-        self.load_skills().await?;
+        BuiltinSkills::reload(self).await?;
         Ok(result.rows_affected > 0)
     }
 
@@ -386,6 +613,7 @@ impl ModuleLifecycle for BuiltinSkills {
     async fn init(&mut self, ctx: &ModuleContext) -> anyhow::Result<()> {
         self.db = Some(ctx.db.clone());
         self.artifacts = Some(ctx.artifacts.clone());
+        self.cancel_token = Some(ctx.cancel_token.clone());
         self.skills_dir = ctx
             .config
             .resources
@@ -405,82 +633,84 @@ impl ModuleLifecycle for BuiltinSkills {
             tracing::warn!(error = %e, "failed to ensure builtin skill preferred tools");
         }
 
-        self.load_skills().await?;
+        self.reload_catalog().await?;
         Ok(())
     }
 
     async fn health_check(&self) -> ModuleHealth {
-        if self.db.is_some() {
-            ModuleHealth::Healthy
-        } else {
-            ModuleHealth::Unhealthy("Database not initialized".into())
+        if self.db.is_none() {
+            return ModuleHealth::Unhealthy("Database not initialized".into());
         }
+
+        if self.last_reload_error.read().await.is_some() {
+            let revision = self.catalog.read().await.revision;
+            return ModuleHealth::Degraded(format!(
+                "skill catalog reload failed; serving last-known-good revision {revision}"
+            ));
+        }
+
+        ModuleHealth::Healthy
     }
 }
 
 #[async_trait]
 impl SkillProvider for BuiltinSkills {
     async fn match_skill(&self, intent: &str) -> anyhow::Result<Option<SkillMatch>> {
-        let skills = self.skills.read().await;
-
-        // Find best matching skill, using priority to break ties
-        let mut best: Option<(&str, f32, i32)> = None; // (name, score, priority)
-
-        for (name, skill) in skills.iter() {
-            let score = Self::calculate_match_score(intent, skill);
-            if score >= self.min_confidence {
-                let dominated = match best {
-                    Some((_, best_score, best_prio)) => {
-                        score > best_score || (score == best_score && skill.priority > best_prio)
-                    }
-                    None => true,
-                };
-                if dominated {
-                    best = Some((name, score, skill.priority));
-                }
-            }
+        let catalog = self.catalog.read().await;
+        let matched = self.match_in_catalog(intent, &catalog.skills);
+        if let Some(matched) = &matched {
+            tracing::debug!(
+                skill = %matched.name,
+                confidence = matched.confidence,
+                intent_chars = intent.chars().count(),
+                catalog_revision = catalog.revision,
+                "matched skill"
+            );
+        } else {
+            tracing::debug!(
+                intent_chars = intent.chars().count(),
+                catalog_revision = catalog.revision,
+                "no skill matched"
+            );
         }
-
-        match best {
-            Some((name, confidence, _)) => {
-                tracing::debug!(skill = %name, confidence, intent = %intent, "matched skill");
-                Ok(Some(SkillMatch {
-                    name: name.to_string(),
-                    confidence,
-                }))
-            }
-            None => {
-                tracing::debug!(intent = %intent, "no skill matched");
-                Ok(None)
-            }
-        }
+        Ok(matched)
     }
 
     async fn resolve(&self, skill: &SkillMatch) -> anyhow::Result<SkillResolution> {
-        let skills = self.skills.read().await;
+        let catalog = self.catalog.read().await;
+        Self::resolve_in_catalog(&catalog.skills, skill)
+    }
 
-        let loaded = match skills.get(&skill.name) {
-            Some(s) => s,
-            None => {
-                anyhow::bail!("Skill '{}' not found", skill.name);
-            }
-        };
+    async fn match_and_resolve(&self, intent: &str) -> anyhow::Result<SkillRoutingSnapshot> {
+        let catalog = self.catalog.read().await;
+        let matched = self
+            .match_in_catalog(intent, &catalog.skills)
+            .map(|matched| {
+                let resolution = Self::resolve_in_catalog(&catalog.skills, &matched)?;
+                Ok::<ResolvedSkillMatch, anyhow::Error>(ResolvedSkillMatch {
+                    matched,
+                    resolution,
+                })
+            })
+            .transpose()?;
 
-        Ok(SkillResolution {
-            skill_name: skill.name.clone(),
-            system_prompt: loaded.prompt_template.clone(),
-            preferred_tools: loaded.preferred_tools.clone(),
-            cacheable: loaded.cacheable,
+        Ok(SkillRoutingSnapshot {
+            catalog_revision: catalog.revision,
+            matched,
         })
     }
 
     async fn list_skills(&self) -> anyhow::Result<Vec<SkillInfo>> {
-        let skills = self.skills.read().await;
-        Ok(skills.values().map(|s| s.info.clone()).collect())
+        let catalog = self.catalog.read().await;
+        Ok(catalog
+            .skills
+            .values()
+            .map(|skill| skill.info.clone())
+            .collect())
     }
 
     async fn reload(&self) -> anyhow::Result<()> {
-        self.load_skills().await
+        BuiltinSkills::reload(self).await
     }
 
     async fn register_plugin_skill(
@@ -490,14 +720,14 @@ impl SkillProvider for BuiltinSkills {
     ) -> anyhow::Result<()> {
         let db = self.db()?;
         let now = Utc::now();
-        let tool_ids = resolve_tool_ids(db, self.artifacts()?, &def.preferred_tools).await?;
-
+        let intent_patterns = markdown::normalize_intent_patterns(&def.intent_patterns)?;
         let intent_patterns = serde_json::Value::Array(
-            def.intent_patterns
-                .iter()
-                .map(|s| serde_json::json!(s))
+            intent_patterns
+                .into_iter()
+                .map(serde_json::Value::String)
                 .collect(),
         );
+        let tool_ids = resolve_tool_ids(db, self.artifacts()?, &def.preferred_tools).await?;
 
         // Upsert by name
         let existing = skill::Entity::find()
@@ -551,7 +781,7 @@ impl SkillProvider for BuiltinSkills {
             .await?;
 
         tracing::info!(plugin = %plugin_name, skill = %def.name, "registered plugin skill");
-        self.load_skills().await?;
+        BuiltinSkills::reload(self).await?;
         Ok(())
     }
 
@@ -584,7 +814,7 @@ impl SkillProvider for BuiltinSkills {
                 count = removed,
                 "unregistered plugin skills"
             );
-            self.load_skills().await?;
+            BuiltinSkills::reload(self).await?;
         }
 
         Ok(removed)
@@ -592,7 +822,7 @@ impl SkillProvider for BuiltinSkills {
 }
 
 async fn preferred_tool_names_for_skill(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     skill_id: Uuid,
 ) -> anyhow::Result<Vec<String>> {
     let bindings = skill_preferred_tool::Entity::find()
@@ -817,16 +1047,14 @@ pub fn builtin_skill_seeds() -> Vec<skill::ActiveModel> {
             description: Set(Some("查询智能设备的当前状态".into())),
             category: Set("information".into()),
             intent_patterns: Set(serde_json::json!([
-                "设备",
-                "状态",
-                "查看",
-                "检查",
+                "设备状态",
+                "查看设备",
+                "检查设备",
                 "多少度",
                 "开着",
-                "device",
-                "status",
-                "check",
-                "state"
+                "device status",
+                "device state",
+                "check device"
             ])),
             source: Set("builtin".to_string()),
             prompt_template: Set(Some(
@@ -847,7 +1075,7 @@ pub fn builtin_skill_seeds() -> Vec<skill::ActiveModel> {
             category: Set("device".into()),
             intent_patterns: Set(serde_json::json!([
                 "home assistant",
-                "ha",
+                "home assistant light",
                 "灯",
                 "灯光",
                 "台灯",
@@ -856,8 +1084,6 @@ pub fn builtin_skill_seeds() -> Vec<skill::ActiveModel> {
                 "关灯",
                 "打开灯",
                 "关闭灯",
-                "打开",
-                "关闭",
                 "照明",
                 "有哪些灯",
                 "列出灯",
@@ -898,19 +1124,15 @@ pub fn builtin_skill_seeds() -> Vec<skill::ActiveModel> {
                 "揚聲器",
                 "喇叭",
                 "音量",
-                "声音",
-                "聲音",
-                "语音",
-                "語音",
                 "输入音量",
                 "輸入音量",
                 "播放音量",
-                "调大",
-                "調大",
-                "调小",
-                "調小",
-                "调整",
-                "調整",
+                "声音调大",
+                "聲音調大",
+                "声音调小",
+                "聲音調小",
+                "调整音量",
+                "調整音量",
                 "microphone",
                 "mic",
                 "speaker",
@@ -972,14 +1194,10 @@ pub fn builtin_skill_seeds() -> Vec<skill::ActiveModel> {
             intent_patterns: Set(serde_json::json!([
                 "规则",
                 "自动化",
-                "自动",
-                "每天",
-                "当",
                 "rule",
                 "automation",
                 "automate",
                 "schedule",
-                "如果",
                 "触发",
                 "条件"
             ])),
@@ -994,4 +1212,103 @@ pub fn builtin_skill_seeds() -> Vec<skill::ActiveModel> {
             updated_at: Set(now),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn weather_skill() -> LoadedSkill {
+        LoadedSkill {
+            info: SkillInfo {
+                name: "weather_query".into(),
+                display_name: "天气查询".into(),
+                description: "查询天气".into(),
+                category: "information".into(),
+            },
+            keywords: vec!["天气".into()],
+            preferred_tools: vec!["sensor_read".into()],
+            prompt_template: Some("Use live weather data.".into()),
+            cacheable: true,
+            priority: 8,
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reload_preserves_last_known_good_catalog_and_revision() {
+        let mut provider = BuiltinSkills::new();
+        provider.db = Some(DatabaseConnection::Disconnected);
+
+        const LAST_GOOD_REVISION: u64 = 42;
+        {
+            let mut catalog = provider.catalog.write().await;
+            catalog.revision = LAST_GOOD_REVISION;
+            catalog
+                .skills
+                .insert("weather_query".into(), weather_skill());
+        }
+
+        let before = provider
+            .match_and_resolve("今天天气如何")
+            .await
+            .expect("last-known-good catalog should be routable");
+        let error = provider
+            .reload()
+            .await
+            .expect_err("disconnected database should fail reload");
+        assert!(error.to_string().contains("Disconnected"));
+
+        let after = provider
+            .match_and_resolve("今天天气如何")
+            .await
+            .expect("failed reload must retain last-known-good catalog");
+        assert_eq!(before.catalog_revision, LAST_GOOD_REVISION);
+        assert_eq!(after.catalog_revision, LAST_GOOD_REVISION);
+
+        let before_match = before.matched.expect("weather should match before reload");
+        let after_match = after
+            .matched
+            .expect("weather should still match after reload");
+        assert_eq!(after_match.matched.name, before_match.matched.name);
+        assert_eq!(
+            after_match.resolution.skill_name,
+            before_match.resolution.skill_name
+        );
+        assert_eq!(
+            after_match.resolution.system_prompt,
+            before_match.resolution.system_prompt
+        );
+        assert_eq!(
+            after_match.resolution.preferred_tools,
+            before_match.resolution.preferred_tools
+        );
+
+        assert!(matches!(
+            provider.health_check().await,
+            ModuleHealth::Degraded(message)
+                if message.contains("serving last-known-good revision 42")
+        ));
+    }
+
+    #[test]
+    fn ascii_triggers_require_word_boundaries() {
+        for (trigger, false_positive, positive) in [
+            ("mic", "dynamic volume", "set mic volume"),
+            ("light", "a delightful answer", "turn on light"),
+            ("rain", "training plan", "rain tomorrow"),
+        ] {
+            let mut skill = weather_skill();
+            skill.keywords = vec![trigger.into()];
+
+            assert_eq!(
+                BuiltinSkills::calculate_match_score(false_positive, &skill),
+                0.0,
+                "{trigger} must not match inside another ASCII word"
+            );
+            assert!(
+                BuiltinSkills::calculate_match_score(positive, &skill) > 0.3,
+                "{trigger} should match as a standalone ASCII word"
+            );
+        }
+    }
 }

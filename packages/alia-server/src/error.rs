@@ -18,6 +18,9 @@ pub enum AppError {
     #[error("validation error: {0}")]
     Validation(String),
 
+    #[error("registration is closed")]
+    RegistrationClosed,
+
     #[error("rate limited")]
     RateLimited,
 
@@ -62,6 +65,11 @@ impl IntoResponse for AppError {
             ),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, "NOT_FOUND", msg.clone()),
             Self::Validation(msg) => (StatusCode::BAD_REQUEST, "VALIDATION_ERROR", msg.clone()),
+            Self::RegistrationClosed => (
+                StatusCode::CONFLICT,
+                "AUTH_REGISTRATION_CLOSED",
+                "initial administrator already exists; registration is closed".into(),
+            ),
             Self::RateLimited => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "RATE_LIMITED",

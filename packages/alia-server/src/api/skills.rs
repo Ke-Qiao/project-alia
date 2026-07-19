@@ -1,4 +1,5 @@
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -8,12 +9,16 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
 use crate::entity::{skill, skill_preferred_tool, tool};
 use crate::error::{AppError, Result};
+use crate::providers::SkillProvider;
+use crate::providers::skills::markdown::normalize_intent_patterns_json;
 use crate::registry::{ArtifactRef, ArtifactRegistry};
 use crate::state::AppState;
 
@@ -39,10 +44,7 @@ pub struct SkillResponse {
     pub updated_at: String,
 }
 
-async fn skill_response(
-    db: &sea_orm::DatabaseConnection,
-    m: skill::Model,
-) -> Result<SkillResponse> {
+async fn skill_response(db: &impl ConnectionTrait, m: skill::Model) -> Result<SkillResponse> {
     let preferred_tools = preferred_tool_names_for_skill(db, m.id).await?;
     Ok(SkillResponse {
         id: m.id,
@@ -62,9 +64,39 @@ async fn skill_response(
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogStatus {
+    Active,
+    Pending,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct SkillMutationResponse {
+    pub persisted: bool,
+    pub catalog_status: CatalogStatus,
+    pub skill: SkillResponse,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DeleteSkillResponse {
+    pub persisted: bool,
+    pub catalog_status: CatalogStatus,
+    pub success: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct MatchSkillResponse {
+    pub matched: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
+}
+
 // ========== Request types ==========
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateSkillRequest {
     pub name: String,
@@ -171,16 +203,62 @@ async fn replace_skill_preferred_tools(
     Ok(())
 }
 
-async fn reload_active_skills(state: &AppState) -> Result<()> {
-    state
-        .modules
-        .skills
-        .reload()
+const CATALOG_RELOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn reload_active_skills(
+    skills: Arc<dyn SkillProvider>,
+    operation: &'static str,
+    skill_name: String,
+) -> (StatusCode, CatalogStatus) {
+    reload_active_skills_with_timeout(skills, operation, skill_name, CATALOG_RELOAD_WAIT_TIMEOUT)
         .await
-        .map_err(AppError::Internal)
 }
 
-#[derive(Deserialize)]
+async fn reload_active_skills_with_timeout(
+    skills: Arc<dyn SkillProvider>,
+    operation: &'static str,
+    skill_name: String,
+    wait_timeout: Duration,
+) -> (StatusCode, CatalogStatus) {
+    let task_skill_name = skill_name.clone();
+    let reload_task = tokio::spawn(async move {
+        match skills.reload().await {
+            Ok(()) => (StatusCode::OK, CatalogStatus::Active),
+            Err(error) => {
+                tracing::error!(
+                    operation,
+                    skill = %task_skill_name,
+                    error = ?error,
+                    "skill mutation persisted but active catalog reload is pending"
+                );
+                (StatusCode::ACCEPTED, CatalogStatus::Pending)
+            }
+        }
+    });
+
+    match tokio::time::timeout(wait_timeout, reload_task).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_join_error)) => {
+            tracing::error!(
+                operation,
+                skill = %skill_name,
+                "skill catalog reload task failed; mutation remains persisted"
+            );
+            (StatusCode::ACCEPTED, CatalogStatus::Pending)
+        }
+        Err(_elapsed) => {
+            tracing::warn!(
+                operation,
+                skill = %skill_name,
+                wait_timeout_ms = wait_timeout.as_millis() as u64,
+                "skill catalog reload continues in background; mutation remains persisted"
+            );
+            (StatusCode::ACCEPTED, CatalogStatus::Pending)
+        }
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateSkillRequest {
     pub display_name: Option<String>,
@@ -194,7 +272,7 @@ pub struct UpdateSkillRequest {
     pub priority: Option<i32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 pub struct MatchRequest {
     pub intent: String,
 }
@@ -254,33 +332,64 @@ async fn get_skill(
     Ok(Json(skill_response(&state.db, s).await?))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/skills",
+    tag = "skills",
+    security(("bearer" = [])),
+    request_body = CreateSkillRequest,
+    responses(
+        (status = 200, description = "Skill persisted and active catalog reloaded", body = SkillMutationResponse),
+        (status = 202, description = "Skill persisted; active catalog reload is pending", body = SkillMutationResponse),
+        (status = 400, description = "Invalid skill definition"),
+        (status = 403, description = "Administrator role required")
+    )
+)]
 async fn create_skill(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Json(body): Json<CreateSkillRequest>,
-) -> Result<Json<SkillResponse>> {
-    // Validate intent_patterns is an array
-    if !body.intent_patterns.is_array() {
-        return Err(crate::error::AppError::Validation(
-            "intent_patterns must be a JSON array of strings".into(),
-        ));
+) -> Result<(StatusCode, Json<SkillMutationResponse>)> {
+    if !auth.is_admin() {
+        return Err(AppError::Forbidden);
     }
+
+    let (status, response) = create_skill_with_provider(
+        &state.db,
+        state.artifacts.as_ref(),
+        state.modules.skills.clone(),
+        body,
+    )
+    .await?;
+    Ok((status, Json(response)))
+}
+
+pub(crate) async fn create_skill_with_provider(
+    db: &sea_orm::DatabaseConnection,
+    artifacts: &ArtifactRegistry,
+    skills: Arc<dyn SkillProvider>,
+    body: CreateSkillRequest,
+) -> Result<(StatusCode, SkillMutationResponse)> {
+    let intent_patterns = normalize_intent_patterns_json(&body.intent_patterns)
+        .map_err(|error| crate::error::AppError::Validation(error.to_string()))?;
+    let intent_patterns = serde_json::Value::Array(
+        intent_patterns
+            .into_iter()
+            .map(serde_json::Value::String)
+            .collect(),
+    );
 
     let now = Utc::now();
     let skill_id = Uuid::new_v4();
     let skill_name = body.name;
-    let tx = state
-        .db
-        .begin()
-        .await
-        .map_err(crate::error::AppError::Database)?;
+    let tx = db.begin().await.map_err(crate::error::AppError::Database)?;
     let model = skill::ActiveModel {
         id: Set(skill_id),
         name: Set(skill_name.clone()),
         display_name: Set(body.display_name),
         description: Set(body.description),
         category: Set(body.category),
-        intent_patterns: Set(body.intent_patterns),
+        intent_patterns: Set(intent_patterns),
         source: Set("api".to_string()),
         prompt_template: Set(body.prompt_template),
         cacheable: Set(body.cacheable),
@@ -294,37 +403,75 @@ async fn create_skill(
         .insert(&tx)
         .await
         .map_err(crate::error::AppError::Database)?;
-    state
-        .artifacts
+    artifacts
         .upsert_artifact_in(&tx, &ArtifactRef::skill(skill_name.clone()), "api")
         .await
         .map_err(crate::error::AppError::Internal)?;
-    replace_skill_preferred_tools(
-        &state.artifacts,
-        &tx,
-        skill_id,
-        &skill_name,
-        &body.preferred_tools,
-    )
-    .await?;
+    replace_skill_preferred_tools(artifacts, &tx, skill_id, &skill_name, &body.preferred_tools)
+        .await?;
+    let skill = skill_response(&tx, result).await?;
     tx.commit()
         .await
         .map_err(crate::error::AppError::Database)?;
 
-    reload_active_skills(&state).await?;
+    let (status, catalog_status) = reload_active_skills(skills, "create", skill_name).await;
 
-    Ok(Json(skill_response(&state.db, result).await?))
+    Ok((
+        status,
+        SkillMutationResponse {
+            persisted: true,
+            catalog_status,
+            skill,
+        },
+    ))
 }
 
+#[utoipa::path(
+    put,
+    path = "/api/v1/skills/{name}",
+    tag = "skills",
+    security(("bearer" = [])),
+    params(("name" = String, Path, description = "Skill name")),
+    request_body = UpdateSkillRequest,
+    responses(
+        (status = 200, description = "Skill persisted and active catalog reloaded", body = SkillMutationResponse),
+        (status = 202, description = "Skill persisted; active catalog reload is pending", body = SkillMutationResponse),
+        (status = 400, description = "Invalid skill definition"),
+        (status = 403, description = "Administrator role required"),
+        (status = 404, description = "Skill not found")
+    )
+)]
 async fn update_skill(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(name): Path<String>,
     Json(body): Json<UpdateSkillRequest>,
-) -> Result<Json<SkillResponse>> {
+) -> Result<(StatusCode, Json<SkillMutationResponse>)> {
+    if !auth.is_admin() {
+        return Err(AppError::Forbidden);
+    }
+
+    let (status, response) = update_skill_with_provider(
+        &state.db,
+        state.artifacts.as_ref(),
+        state.modules.skills.clone(),
+        &name,
+        body,
+    )
+    .await?;
+    Ok((status, Json(response)))
+}
+
+pub(crate) async fn update_skill_with_provider(
+    db: &sea_orm::DatabaseConnection,
+    artifacts: &ArtifactRegistry,
+    skills: Arc<dyn SkillProvider>,
+    name: &str,
+    body: UpdateSkillRequest,
+) -> Result<(StatusCode, SkillMutationResponse)> {
     let existing = skill::Entity::find()
-        .filter(skill::Column::Name.eq(&name))
-        .one(&state.db)
+        .filter(skill::Column::Name.eq(name))
+        .one(db)
         .await
         .map_err(crate::error::AppError::Database)?
         .ok_or_else(|| crate::error::AppError::NotFound(format!("Skill '{}' not found", name)))?;
@@ -332,6 +479,20 @@ async fn update_skill(
     let skill_id = existing.id;
     let mut active: skill::ActiveModel = existing.into();
     let preferred_tools_update = body.preferred_tools;
+    let intent_patterns_update = body
+        .intent_patterns
+        .as_ref()
+        .map(normalize_intent_patterns_json)
+        .transpose()
+        .map_err(|error| crate::error::AppError::Validation(error.to_string()))?
+        .map(|patterns| {
+            serde_json::Value::Array(
+                patterns
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            )
+        });
 
     if let Some(display_name) = body.display_name {
         active.display_name = Set(display_name);
@@ -342,12 +503,7 @@ async fn update_skill(
     if let Some(category) = body.category {
         active.category = Set(category);
     }
-    if let Some(intent_patterns) = body.intent_patterns {
-        if !intent_patterns.is_array() {
-            return Err(crate::error::AppError::Validation(
-                "intent_patterns must be a JSON array of strings".into(),
-            ));
-        }
+    if let Some(intent_patterns) = intent_patterns_update {
         active.intent_patterns = Set(intent_patterns);
     }
     if let Some(prompt_template) = body.prompt_template {
@@ -365,51 +521,82 @@ async fn update_skill(
 
     active.updated_at = Set(Utc::now());
 
-    let tx = state
-        .db
-        .begin()
-        .await
-        .map_err(crate::error::AppError::Database)?;
+    let tx = db.begin().await.map_err(crate::error::AppError::Database)?;
     let result = active
         .update(&tx)
         .await
         .map_err(crate::error::AppError::Database)?;
-    state
-        .artifacts
-        .upsert_artifact_in(&tx, &ArtifactRef::skill(name.clone()), &result.source)
+    artifacts
+        .upsert_artifact_in(&tx, &ArtifactRef::skill(name.to_string()), &result.source)
         .await
         .map_err(crate::error::AppError::Internal)?;
     if let Some(preferred_tools) = preferred_tools_update {
-        replace_skill_preferred_tools(&state.artifacts, &tx, skill_id, &name, &preferred_tools)
-            .await?;
+        replace_skill_preferred_tools(artifacts, &tx, skill_id, name, &preferred_tools).await?;
     }
+    let skill = skill_response(&tx, result).await?;
     tx.commit()
         .await
         .map_err(crate::error::AppError::Database)?;
 
-    reload_active_skills(&state).await?;
+    let (status, catalog_status) = reload_active_skills(skills, "update", name.to_string()).await;
 
-    Ok(Json(skill_response(&state.db, result).await?))
+    Ok((
+        status,
+        SkillMutationResponse {
+            persisted: true,
+            catalog_status,
+            skill,
+        },
+    ))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/api/v1/skills/{name}",
+    tag = "skills",
+    security(("bearer" = [])),
+    params(("name" = String, Path, description = "Skill name")),
+    responses(
+        (status = 200, description = "Skill deleted and active catalog reloaded", body = DeleteSkillResponse),
+        (status = 202, description = "Skill deleted; active catalog reload is pending", body = DeleteSkillResponse),
+        (status = 403, description = "Administrator role required"),
+        (status = 404, description = "Skill not found")
+    )
+)]
 async fn delete_skill(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(name): Path<String>,
-) -> Result<Json<serde_json::Value>> {
-    let tx = state
-        .db
-        .begin()
-        .await
-        .map_err(crate::error::AppError::Database)?;
-    let artifact = ArtifactRef::skill(name.clone());
-    state
-        .artifacts
+) -> Result<(StatusCode, Json<DeleteSkillResponse>)> {
+    if !auth.is_admin() {
+        return Err(AppError::Forbidden);
+    }
+
+    let (status, response) = delete_skill_with_provider(
+        &state.db,
+        state.artifacts.as_ref(),
+        state.modules.skills.clone(),
+        &name,
+    )
+    .await?;
+
+    Ok((status, Json(response)))
+}
+
+pub(crate) async fn delete_skill_with_provider(
+    db: &sea_orm::DatabaseConnection,
+    artifacts: &ArtifactRegistry,
+    skills: Arc<dyn SkillProvider>,
+    name: &str,
+) -> Result<(StatusCode, DeleteSkillResponse)> {
+    let tx = db.begin().await.map_err(crate::error::AppError::Database)?;
+    let artifact = ArtifactRef::skill(name.to_string());
+    artifacts
         .ensure_no_external_dependents_in(&tx, std::slice::from_ref(&artifact))
         .await
         .map_err(crate::error::AppError::Internal)?;
     let result = skill::Entity::delete_many()
-        .filter(skill::Column::Name.eq(&name))
+        .filter(skill::Column::Name.eq(name))
         .exec(&tx)
         .await
         .map_err(crate::error::AppError::Database)?;
@@ -420,8 +607,7 @@ async fn delete_skill(
             name
         )));
     }
-    state
-        .artifacts
+    artifacts
         .delete_artifact_in(&tx, &artifact)
         .await
         .map_err(crate::error::AppError::Internal)?;
@@ -429,16 +615,31 @@ async fn delete_skill(
         .await
         .map_err(crate::error::AppError::Database)?;
 
-    reload_active_skills(&state).await?;
+    let (status, catalog_status) = reload_active_skills(skills, "delete", name.to_string()).await;
 
-    Ok(Json(serde_json::json!({"success": true})))
+    Ok((
+        status,
+        DeleteSkillResponse {
+            persisted: true,
+            catalog_status,
+            success: true,
+        },
+    ))
 }
 
+#[utoipa::path(
+    post,
+    path = "/api/v1/skills/match",
+    tag = "skills",
+    security(("bearer" = [])),
+    request_body = MatchRequest,
+    responses((status = 200, description = "Best matching skill, if any", body = MatchSkillResponse))
+)]
 async fn match_skill(
     State(state): State<AppState>,
     _auth: AuthUser,
     Json(body): Json<MatchRequest>,
-) -> Result<Json<serde_json::Value>> {
+) -> Result<Json<MatchSkillResponse>> {
     let result = state
         .modules
         .skills
@@ -447,14 +648,16 @@ async fn match_skill(
         .map_err(crate::error::AppError::Internal)?;
 
     match result {
-        Some(m) => Ok(Json(serde_json::json!({
-            "matched": true,
-            "skill": m.name,
-            "confidence": m.confidence,
-        }))),
-        None => Ok(Json(serde_json::json!({
-            "matched": false,
-        }))),
+        Some(m) => Ok(Json(MatchSkillResponse {
+            matched: true,
+            skill: Some(m.name),
+            confidence: Some(m.confidence),
+        })),
+        None => Ok(Json(MatchSkillResponse {
+            matched: false,
+            skill: None,
+            confidence: None,
+        })),
     }
 }
 
@@ -472,6 +675,90 @@ pub fn routes() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+
+    use crate::module::lifecycle::{ModuleHealth, ModuleLifecycle};
+    use crate::providers::adapter::{
+        PluginSkillDefinition, SkillInfo, SkillMatch, SkillProvider, SkillResolution,
+    };
+
+    #[derive(Default)]
+    struct RecordingSkillProvider {
+        reloads: AtomicUsize,
+        fail_reload: bool,
+        reload_started: Option<Arc<Notify>>,
+        reload_release: Option<Arc<Notify>>,
+        reload_completed: Option<Arc<Notify>>,
+    }
+
+    impl RecordingSkillProvider {
+        fn reload_count(&self) -> usize {
+            self.reloads.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl ModuleLifecycle for RecordingSkillProvider {
+        fn name(&self) -> &'static str {
+            "recording_skills"
+        }
+
+        async fn health_check(&self) -> ModuleHealth {
+            ModuleHealth::Healthy
+        }
+    }
+
+    #[async_trait]
+    impl SkillProvider for RecordingSkillProvider {
+        async fn match_skill(&self, _intent: &str) -> anyhow::Result<Option<SkillMatch>> {
+            Ok(None)
+        }
+
+        async fn resolve(&self, skill: &SkillMatch) -> anyhow::Result<SkillResolution> {
+            Ok(SkillResolution {
+                skill_name: skill.name.clone(),
+                system_prompt: None,
+                preferred_tools: Vec::new(),
+                cacheable: false,
+            })
+        }
+
+        async fn list_skills(&self) -> anyhow::Result<Vec<SkillInfo>> {
+            Ok(Vec::new())
+        }
+
+        async fn reload(&self) -> anyhow::Result<()> {
+            self.reloads.fetch_add(1, Ordering::SeqCst);
+            if let Some(started) = &self.reload_started {
+                started.notify_one();
+            }
+            if let Some(release) = &self.reload_release {
+                release.notified().await;
+            }
+            if self.fail_reload {
+                anyhow::bail!("reload failed");
+            }
+            if let Some(completed) = &self.reload_completed {
+                completed.notify_one();
+            }
+            Ok(())
+        }
+
+        async fn register_plugin_skill(
+            &self,
+            _plugin_name: &str,
+            _skill: PluginSkillDefinition,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn unregister_plugin_skills(&self, _plugin_name: &str) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+    }
 
     #[test]
     fn create_skill_request_accepts_preferred_tools() {
@@ -515,5 +802,101 @@ mod tests {
 
         let err = result.err().expect("legacy tools field should be rejected");
         assert!(err.to_string().contains("unknown field `tools`"));
+    }
+
+    #[tokio::test]
+    async fn skill_mutation_reload_helper_reloads_active_skill_catalog() {
+        let skills = Arc::new(RecordingSkillProvider::default());
+
+        let (status, catalog_status) =
+            reload_active_skills(skills.clone(), "test", "weather".to_string()).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(catalog_status, CatalogStatus::Active);
+        assert_eq!(skills.reload_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn skill_mutation_reload_helper_reports_persisted_pending_on_reload_failure() {
+        let skills = Arc::new(RecordingSkillProvider {
+            reloads: AtomicUsize::new(0),
+            fail_reload: true,
+            reload_started: None,
+            reload_release: None,
+            reload_completed: None,
+        });
+
+        let (status, catalog_status) =
+            reload_active_skills(skills.clone(), "test", "weather".to_string()).await;
+
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(catalog_status, CatalogStatus::Pending);
+        assert_eq!(skills.reload_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn skill_catalog_reload_continues_after_waiting_caller_is_aborted() {
+        let reload_started = Arc::new(Notify::new());
+        let reload_release = Arc::new(Notify::new());
+        let reload_completed = Arc::new(Notify::new());
+        let skills = Arc::new(RecordingSkillProvider {
+            reloads: AtomicUsize::new(0),
+            fail_reload: false,
+            reload_started: Some(reload_started.clone()),
+            reload_release: Some(reload_release.clone()),
+            reload_completed: Some(reload_completed.clone()),
+        });
+
+        let waiting_caller = tokio::spawn(reload_active_skills(
+            skills.clone(),
+            "test",
+            "weather".to_string(),
+        ));
+        tokio::time::timeout(Duration::from_secs(1), reload_started.notified())
+            .await
+            .expect("reload task should start");
+
+        waiting_caller.abort();
+        assert!(
+            waiting_caller
+                .await
+                .expect_err("waiting caller should be aborted")
+                .is_cancelled()
+        );
+
+        reload_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), reload_completed.notified())
+            .await
+            .expect("owned reload task should complete after caller cancellation");
+        assert_eq!(skills.reload_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn skill_catalog_reload_timeout_returns_pending_without_aborting_task() {
+        let reload_release = Arc::new(Notify::new());
+        let reload_completed = Arc::new(Notify::new());
+        let skills = Arc::new(RecordingSkillProvider {
+            reloads: AtomicUsize::new(0),
+            fail_reload: false,
+            reload_started: None,
+            reload_release: Some(reload_release.clone()),
+            reload_completed: Some(reload_completed.clone()),
+        });
+
+        let (status, catalog_status) = reload_active_skills_with_timeout(
+            skills.clone(),
+            "test",
+            "weather".to_string(),
+            Duration::from_millis(10),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(catalog_status, CatalogStatus::Pending);
+        reload_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), reload_completed.notified())
+            .await
+            .expect("timed-out reload task should continue in the background");
+        assert_eq!(skills.reload_count(), 1);
     }
 }

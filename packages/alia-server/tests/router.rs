@@ -20,34 +20,16 @@ fn test_strip_code_fences_with_json_tag() {
 
 #[test]
 fn test_strip_code_fences_without_tag() {
-    let input = "```\n{\"route\": \"skill\"}\n```";
-    assert_eq!(strip_code_fences(input), "{\"route\": \"skill\"}");
+    let input = "```\n{\"route\": \"minor_llm\"}\n```";
+    assert_eq!(strip_code_fences(input), "{\"route\": \"minor_llm\"}");
 }
 
 #[test]
-fn test_to_decision_skill() {
+fn test_to_decision_legacy_skill_output_falls_back() {
     let classification = Classification {
         route: "skill".to_string(),
-        skill_name: Some("timer_alarm".to_string()),
         confidence: Some(0.95),
-        reasoning: Some("deterministic command".to_string()),
-    };
-
-    match MultiLayerRouter::to_decision(classification, LlmMode::BothEnabled, TEST_ASSISTANT_NAME) {
-        RouteDecision::Skill { skill_name } => {
-            assert_eq!(skill_name, "timer_alarm");
-        }
-        other => panic!("expected Skill, got {other:?}"),
-    }
-}
-
-#[test]
-fn test_to_decision_skill_without_name_falls_back() {
-    let classification = Classification {
-        route: "skill".to_string(),
-        skill_name: None,
-        confidence: Some(0.4),
-        reasoning: None,
+        reasoning: Some("legacy classifier output".to_string()),
     };
 
     assert!(matches!(
@@ -60,7 +42,6 @@ fn test_to_decision_skill_without_name_falls_back() {
 fn test_to_decision_minor_llm_both_mode() {
     let classification = Classification {
         route: "minor_llm".to_string(),
-        skill_name: None,
         confidence: Some(0.8),
         reasoning: None,
     };
@@ -87,7 +68,6 @@ fn test_to_decision_minor_llm_both_mode() {
 fn test_to_decision_minor_llm_solo_mode() {
     let classification = Classification {
         route: "minor_llm".to_string(),
-        skill_name: None,
         confidence: Some(0.8),
         reasoning: None,
     };
@@ -111,7 +91,6 @@ fn test_to_decision_minor_llm_solo_mode() {
 fn test_to_decision_major_llm_both_mode() {
     let classification = Classification {
         route: "major_llm".to_string(),
-        skill_name: None,
         confidence: Some(0.9),
         reasoning: None,
     };
@@ -130,7 +109,6 @@ fn test_to_decision_major_llm_both_mode() {
 fn test_to_decision_major_llm_solo_mode() {
     let classification = Classification {
         route: "major_llm".to_string(),
-        skill_name: None,
         confidence: Some(0.9),
         reasoning: None,
     };
@@ -149,7 +127,6 @@ fn test_to_decision_major_llm_solo_mode() {
 fn test_to_decision_unknown_falls_back() {
     let classification = Classification {
         route: "unknown_thing".to_string(),
-        skill_name: None,
         confidence: None,
         reasoning: None,
     };

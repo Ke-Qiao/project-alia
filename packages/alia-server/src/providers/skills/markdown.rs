@@ -18,6 +18,7 @@
 //! Prompt template content here...
 //! ```
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -53,6 +54,52 @@ pub struct ParsedSkillFile {
     pub prompt_template: Option<String>,
 }
 
+/// Validate and normalize intent patterns shared by API, plugin, and markdown
+/// skill definitions.
+///
+/// Patterns are trimmed and de-duplicated case-insensitively while preserving
+/// the spelling of the first occurrence.
+pub(crate) fn normalize_intent_patterns(patterns: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut normalized = Vec::with_capacity(patterns.len());
+    let mut seen = HashSet::new();
+
+    for pattern in patterns {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            anyhow::bail!("intent_patterns must contain only non-empty strings");
+        }
+
+        if seen.insert(pattern.to_lowercase()) {
+            normalized.push(pattern.to_string());
+        }
+    }
+
+    if normalized.is_empty() {
+        anyhow::bail!("intent_patterns must contain at least one non-empty string");
+    }
+
+    Ok(normalized)
+}
+
+/// Validate a JSON skill intent-pattern array and return normalized strings.
+pub(crate) fn normalize_intent_patterns_json(
+    value: &serde_json::Value,
+) -> anyhow::Result<Vec<String>> {
+    let values = value
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("intent_patterns must be a non-empty array of strings"))?;
+    let mut patterns = Vec::with_capacity(values.len());
+
+    for value in values {
+        let pattern = value.as_str().ok_or_else(|| {
+            anyhow::anyhow!("intent_patterns must be a non-empty array of strings")
+        })?;
+        patterns.push(pattern.to_string());
+    }
+
+    normalize_intent_patterns(&patterns)
+}
+
 /// Parse a single markdown skill file with TOML frontmatter.
 ///
 /// The file must start with `+++`, followed by TOML content, then a closing `+++`.
@@ -72,7 +119,8 @@ pub fn parse_skill_file(content: &str) -> anyhow::Result<ParsedSkillFile> {
     let toml_str = &after_first[..end_pos];
     let body = after_first[end_pos + 3..].trim();
 
-    let frontmatter: SkillFrontmatter = toml::from_str(toml_str)?;
+    let mut frontmatter: SkillFrontmatter = toml::from_str(toml_str)?;
+    frontmatter.intent_patterns = normalize_intent_patterns(&frontmatter.intent_patterns)?;
 
     let prompt_template = if body.is_empty() {
         None
