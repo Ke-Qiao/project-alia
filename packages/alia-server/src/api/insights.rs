@@ -183,9 +183,10 @@ pub struct SetConditionsRequest {
 
 async fn set_conditions(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Json(body): Json<SetConditionsRequest>,
 ) -> Result<Json<serde_json::Value>> {
+    auth.require_admin()?;
     state
         .modules
         .insights

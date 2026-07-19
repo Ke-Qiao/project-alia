@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alia_server::config::ServerConfig;
-use alia_server::settings::SettingsRegistry;
+use alia_server::settings::registry::{REDACTED_SECRET_VALUE, SettingSchema, SettingsRegistry};
 use serde_json::json;
 
 #[tokio::test]
@@ -272,4 +273,68 @@ async fn core_services_are_not_exposed_as_replaceable_module_slots() {
             "{key} should be a fixed core service, not a configurable slot"
         );
     }
+}
+
+#[tokio::test]
+async fn settings_api_views_redact_secrets_and_placeholder_updates_preserve_them() {
+    let settings = SettingsRegistry::new();
+    let secret_key = "core.providers.llm.example.api_key";
+    settings
+        .register(
+            secret_key,
+            json!("private-provider-key"),
+            SettingSchema {
+                label: "Provider key".to_string(),
+                description: None,
+                value_type: "secret".to_string(),
+                default: Some(json!("private-default-key")),
+                options: None,
+                requires_restart: false,
+                secret: true,
+            },
+        )
+        .await;
+
+    let response = settings.list_redacted("core.providers").await;
+    assert_eq!(
+        response.get(secret_key).map(|entry| &entry.value),
+        Some(&json!(REDACTED_SECRET_VALUE))
+    );
+    assert_eq!(
+        response
+            .get(secret_key)
+            .and_then(|entry| entry.schema.as_ref())
+            .and_then(|schema| schema.default.as_ref()),
+        None
+    );
+    assert!(
+        ["private-provider-key", "private-default-key"]
+            .into_iter()
+            .all(|secret| !serde_json::to_string(&response).unwrap().contains(secret))
+    );
+
+    for placeholder in [
+        json!(REDACTED_SECRET_VALUE),
+        json!(""),
+        serde_json::Value::Null,
+    ] {
+        let updates = BTreeMap::from([(secret_key.to_string(), placeholder)]);
+        let (filtered, ignored) = settings.filter_secret_placeholders(&updates).await;
+        assert!(filtered.is_empty());
+        assert_eq!(ignored, vec![secret_key.to_string()]);
+        settings.batch_update(&filtered).await;
+        assert_eq!(
+            settings.get(secret_key).await,
+            Some(json!("private-provider-key"))
+        );
+    }
+
+    let replacement = BTreeMap::from([(secret_key.to_string(), json!("replacement-key"))]);
+    let (filtered, ignored) = settings.filter_secret_placeholders(&replacement).await;
+    assert!(ignored.is_empty());
+    assert_eq!(settings.batch_update(&filtered).await, vec![secret_key]);
+    assert_eq!(
+        settings.get(secret_key).await,
+        Some(json!("replacement-key"))
+    );
 }

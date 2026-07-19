@@ -56,9 +56,10 @@ async fn list_channels(
 
 async fn restart_channel(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(channel_id): Path<String>,
 ) -> Result<Json<RestartChannelResponse>> {
+    auth.require_admin()?;
     let config = state
         .config
         .channels

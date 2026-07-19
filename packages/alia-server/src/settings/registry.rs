@@ -7,6 +7,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
+/// Stable placeholder returned by the HTTP settings API for configured
+/// secrets. Clients may display it, but must never persist it as a new value.
+pub const REDACTED_SECRET_VALUE: &str = "********";
+
 // ── Setting value types ────────────────────────────────────────────────
 
 /// A single setting value with metadata.
@@ -40,6 +44,44 @@ pub struct SettingSchema {
     /// Whether the value should be masked in UI (passwords, keys)
     #[serde(default)]
     pub secret: bool,
+}
+
+impl SettingEntry {
+    fn is_secret(&self) -> bool {
+        self.schema
+            .as_ref()
+            .is_some_and(|schema| schema.secret || schema.value_type.eq_ignore_ascii_case("secret"))
+    }
+
+    fn redacted_for_api(mut self) -> Self {
+        if self.is_secret() {
+            if let Some(schema) = &mut self.schema {
+                schema.default = None;
+            }
+            let configured = match &self.value {
+                serde_json::Value::Null => false,
+                serde_json::Value::String(value) => !value.trim().is_empty(),
+                _ => true,
+            };
+            self.value = serde_json::Value::String(if configured {
+                REDACTED_SECRET_VALUE.to_string()
+            } else {
+                String::new()
+            });
+        }
+        self
+    }
+}
+
+fn is_unchanged_secret_placeholder(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(value) => {
+            let value = value.trim();
+            value.is_empty() || value == REDACTED_SECRET_VALUE
+        }
+        _ => false,
+    }
 }
 
 // ── Settings Registry ──────────────────────────────────────────────────
@@ -116,6 +158,24 @@ impl SettingsRegistry {
         self.inner.read().await.entries.clone()
     }
 
+    /// List settings for an API response without exposing secret values.
+    pub async fn list_redacted(&self, prefix: &str) -> BTreeMap<String, SettingEntry> {
+        self.list(prefix)
+            .await
+            .into_iter()
+            .map(|(key, entry)| (key, entry.redacted_for_api()))
+            .collect()
+    }
+
+    /// Get all settings for an API response without exposing secret values.
+    pub async fn all_redacted(&self) -> BTreeMap<String, SettingEntry> {
+        self.all()
+            .await
+            .into_iter()
+            .map(|(key, entry)| (key, entry.redacted_for_api()))
+            .collect()
+    }
+
     /// List registered namespaces (unique first-level prefixes).
     pub async fn namespaces(&self) -> Vec<String> {
         let inner = self.inner.read().await;
@@ -183,6 +243,31 @@ impl SettingsRegistry {
         }
 
         changed
+    }
+
+    /// Drop secret placeholders from an API update before they can overwrite
+    /// the stored credential. Returns the safe update map and ignored keys.
+    pub async fn filter_secret_placeholders(
+        &self,
+        updates: &BTreeMap<String, serde_json::Value>,
+    ) -> (BTreeMap<String, serde_json::Value>, Vec<String>) {
+        let inner = self.inner.read().await;
+        let mut filtered = BTreeMap::new();
+        let mut ignored = Vec::new();
+
+        for (key, value) in updates {
+            let protected_placeholder = inner
+                .entries
+                .get(key)
+                .is_some_and(|entry| entry.is_secret() && is_unchanged_secret_placeholder(value));
+            if protected_placeholder {
+                ignored.push(key.clone());
+            } else {
+                filtered.insert(key.clone(), value.clone());
+            }
+        }
+
+        (filtered, ignored)
     }
 
     /// Remove a setting by key.

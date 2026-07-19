@@ -167,6 +167,7 @@ export type SettingsResponse = Record<string, SettingEntry>;
 export type SettingsUpdateResponse = {
   success: boolean;
   changed: string[];
+  ignored_secret_values: string[];
   applied: string[];
   requires_restart: string[];
   ignored_runtime: string[];

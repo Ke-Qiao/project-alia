@@ -92,9 +92,10 @@ async fn get_plugin_storage(
 
 async fn export_plugin_storage(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(name): Path<String>,
 ) -> Result<Json<PluginStorageExport>> {
+    auth.require_admin()?;
     validate_plugin_name(&name).map_err(|error| AppError::Validation(error.to_string()))?;
     let records = state
         .plugin_storage
@@ -110,10 +111,11 @@ async fn export_plugin_storage(
 
 async fn purge_plugin_storage(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(name): Path<String>,
     Query(query): Query<StoragePurgeQuery>,
 ) -> Result<Json<PluginStoragePurgeResponse>> {
+    auth.require_admin()?;
     validate_plugin_name(&name).map_err(|error| AppError::Validation(error.to_string()))?;
     let deleted_records = state
         .plugin_storage

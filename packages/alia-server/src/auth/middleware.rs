@@ -22,6 +22,19 @@ impl AuthUser {
     pub fn is_admin(&self) -> bool {
         self.role == "admin"
     }
+
+    /// Require the current database-backed user to be an administrator.
+    ///
+    /// `AuthUser` is refreshed from the users table by the extractor, so this
+    /// check does not trust a stale role embedded in the access token.
+    #[allow(clippy::result_large_err)]
+    pub fn require_admin(&self) -> Result<(), AppError> {
+        if self.is_admin() {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden)
+        }
+    }
 }
 
 impl FromRequestParts<AppState> for AuthUser {
@@ -68,4 +81,27 @@ pub async fn require_auth(request: Request, next: Next) -> Response {
     // The actual auth check happens in FromRequestParts for AuthUser
     // This middleware can be used for additional logic like rate limiting
     next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(role: &str) -> AuthUser {
+        AuthUser {
+            id: Uuid::new_v4(),
+            email: "user@example.invalid".to_string(),
+            name: "Test User".to_string(),
+            role: role.to_string(),
+        }
+    }
+
+    #[test]
+    fn require_admin_accepts_only_admin_role() {
+        assert!(user("admin").require_admin().is_ok());
+        assert!(matches!(
+            user("user").require_admin(),
+            Err(AppError::Forbidden)
+        ));
+    }
 }

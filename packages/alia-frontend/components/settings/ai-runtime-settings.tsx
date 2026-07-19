@@ -1017,6 +1017,9 @@ function SettingTextField({
           secureTextEntry={secret}
           keyboardType={typeof entry.value === 'number' ? 'numeric' : 'default'}
           placeholder={secret ? 'Paste a new key' : undefined}
+          onFocus={() => {
+            if (secret && drafts[settingKey] === undefined) onDraftChange(settingKey, '');
+          }}
           onChangeText={(value) => onDraftChange(settingKey, value)}
         />
         <View className="flex-row flex-wrap gap-2">
@@ -1169,6 +1172,7 @@ function ApplySummary({ result }: { result: SettingsUpdateResponse }) {
       <StatBadges
         items={[
           { label: 'Changed', value: result.changed.length },
+          { label: 'Secret unchanged', value: result.ignored_secret_values.length },
           { label: 'Live', value: result.applied.length },
           { label: 'Restart', value: result.requires_restart.length },
           { label: 'Errors', value: result.errors.length },
@@ -1177,6 +1181,7 @@ function ApplySummary({ result }: { result: SettingsUpdateResponse }) {
       <FriendlyRecord
         value={{
           applied: result.applied,
+          ignored_secret_values: result.ignored_secret_values,
           requires_restart: result.requires_restart,
           ignored_runtime: result.ignored_runtime,
           errors: result.errors,

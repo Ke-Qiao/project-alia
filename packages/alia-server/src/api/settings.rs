@@ -20,6 +20,7 @@ struct ListQuery {
 struct SettingsUpdateResponse {
     success: bool,
     changed: Vec<String>,
+    ignored_secret_values: Vec<String>,
     applied: Vec<String>,
     requires_restart: Vec<String>,
     ignored_runtime: Vec<String>,
@@ -29,12 +30,13 @@ struct SettingsUpdateResponse {
 
 async fn get_settings(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<serde_json::Value>> {
+    auth.require_admin()?;
     let entries = match query.prefix.as_deref() {
-        Some(prefix) => state.settings.list(prefix).await,
-        None => state.settings.all().await,
+        Some(prefix) => state.settings.list_redacted(prefix).await,
+        None => state.settings.all_redacted().await,
     };
 
     Ok(Json(serde_json::to_value(entries).unwrap_or_default()))
@@ -42,9 +44,11 @@ async fn get_settings(
 
 async fn update_settings(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Json(body): Json<BTreeMap<String, serde_json::Value>>,
 ) -> Result<Json<serde_json::Value>> {
+    auth.require_admin()?;
+    let (body, ignored_secret_values) = state.settings.filter_secret_placeholders(&body).await;
     let changed = state.settings.batch_update(&body).await;
 
     let mut requires_restart = Vec::new();
@@ -102,6 +106,7 @@ async fn update_settings(
         serde_json::to_value(SettingsUpdateResponse {
             success: errors.is_empty(),
             changed,
+            ignored_secret_values,
             applied,
             requires_restart,
             ignored_runtime,

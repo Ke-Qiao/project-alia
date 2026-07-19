@@ -7,6 +7,7 @@ import { AiRuntimeSettings } from '@/components/settings/ai-runtime-settings';
 import {
   findSettingsSection,
   settingsSectionDescription,
+  settingsSectionRequiresAdmin,
   settingsSectionTitle,
   type SettingsLink,
   type SettingsSection,
@@ -49,8 +50,13 @@ const LOCALE_OPTIONS: Locale[] = ['zh', 'en', 'ja'];
 export default function SettingsSectionScreen() {
   const { section: sectionId } = useLocalSearchParams<{ section?: string }>();
   const section = findSettingsSection(sectionId);
+  const session = useSession();
 
   if (!section) {
+    return <Redirect href={'/settings' as Href} />;
+  }
+
+  if (settingsSectionRequiresAdmin(section) && session.user?.role !== 'admin') {
     return <Redirect href={'/settings' as Href} />;
   }
 
@@ -529,6 +535,9 @@ function SettingEditorCard({
               value={secret && !draft ? '********' : currentText}
               secureTextEntry={secret}
               keyboardType={typeof row.value === 'number' ? 'numeric' : 'default'}
+              onFocus={() => {
+                if (secret && draft === undefined) onDraftChange('');
+              }}
               onChangeText={onDraftChange}
             />
           </Field>
@@ -555,6 +564,7 @@ function SettingsApplySummary({ result }: { result: SettingsUpdateResponse }) {
       <StatBadges
         items={[
           { label: 'Changed', value: result.changed.length },
+          { label: 'Secret unchanged', value: result.ignored_secret_values.length },
           { label: 'Applied', value: result.applied.length },
           { label: 'Restart needed', value: result.requires_restart.length },
           { label: 'Errors', value: result.errors.length },
@@ -563,6 +573,7 @@ function SettingsApplySummary({ result }: { result: SettingsUpdateResponse }) {
       <FriendlyRecord
         value={{
           changed: result.changed,
+          ignored_secret_values: result.ignored_secret_values,
           requires_restart: result.requires_restart,
           ignored_runtime: result.ignored_runtime,
           errors: result.errors,

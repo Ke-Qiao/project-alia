@@ -273,9 +273,15 @@ export function findSettingsSection(id: string | string[] | undefined) {
   return SETTINGS_SECTIONS.find((section) => section.id === normalized);
 }
 
-export function groupSettingsSections() {
+export function settingsSectionRequiresAdmin(section: SettingsSection) {
+  return section.kind === 'ai-runtime' || section.kind === 'config';
+}
+
+export function groupSettingsSections(includeAdminSections = true) {
   const groups: Array<{ title: string; sections: SettingsSection[] }> = [];
-  for (const section of SETTINGS_SECTIONS) {
+  for (const section of SETTINGS_SECTIONS.filter(
+    (item) => includeAdminSections || !settingsSectionRequiresAdmin(item)
+  )) {
     const group = groups.find((item) => item.title === section.group);
     if (group) {
       group.sections.push(section);

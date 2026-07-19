@@ -13,13 +13,15 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Icon } from '@/components/ui/icon';
 import { Text } from '@/components/ui/text';
 import { useTranslation } from '@/lib/session/use-translation';
+import { useSession } from '@/lib/session/provider';
 import { Link } from 'expo-router';
 import { ChevronRight } from 'lucide-react-native';
 import { View } from 'react-native';
 
 export default function SettingsScreen() {
   const tr = useTranslation();
-  const groups = groupSettingsSections();
+  const session = useSession();
+  const groups = groupSettingsSections(session.user?.role === 'admin');
 
   return (
     <Page title={tr('settings.title')} description={tr('settings.description')}>

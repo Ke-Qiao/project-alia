@@ -114,3 +114,6 @@ dirs = "6"
 # Network
 network-interface.workspace = true
 mdns-sd.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

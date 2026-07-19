@@ -126,9 +126,10 @@ async fn get_device_status(
 
 async fn bind_device(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Json(body): Json<BindDeviceRequest>,
 ) -> Result<Json<DeviceInfo>> {
+    auth.require_admin()?;
     let channel = resolve_embedded_channel(&state, body.channel_id.as_deref()).await?;
     let response = channel
         .execute_action(ChannelAction {
@@ -168,9 +169,10 @@ async fn bind_device(
 
 async fn unbind_device(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Json(body): Json<UnbindDeviceRequest>,
 ) -> Result<Json<serde_json::Value>> {
+    auth.require_admin()?;
     let channel = resolve_embedded_channel(&state, body.channel_id.as_deref()).await?;
     let response = channel
         .execute_action(ChannelAction {
@@ -185,9 +187,10 @@ async fn unbind_device(
 
 async fn get_device_settings(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(query): Query<DeviceQuery>,
 ) -> Result<Json<serde_json::Value>> {
+    auth.require_admin()?;
     let channel = resolve_embedded_channel(&state, query.channel_id.as_deref()).await?;
     let response = channel
         .execute_action(ChannelAction {
@@ -200,10 +203,11 @@ async fn get_device_settings(
 
 async fn update_device_settings(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(query): Query<DeviceQuery>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>> {
+    auth.require_admin()?;
     let channel = resolve_embedded_channel(&state, query.channel_id.as_deref()).await?;
     let response = channel
         .execute_action(ChannelAction {
@@ -216,9 +220,10 @@ async fn update_device_settings(
 
 async fn list_direct_responses(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(query): Query<DeviceQuery>,
 ) -> Result<Json<serde_json::Value>> {
+    auth.require_admin()?;
     let channel = resolve_embedded_channel(&state, query.channel_id.as_deref()).await?;
     let response = channel
         .execute_action(ChannelAction {
@@ -231,10 +236,11 @@ async fn list_direct_responses(
 
 async fn upsert_direct_response(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(query): Query<DeviceQuery>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>> {
+    auth.require_admin()?;
     let channel = resolve_embedded_channel(&state, query.channel_id.as_deref()).await?;
     let response = channel
         .execute_action(ChannelAction {
@@ -247,10 +253,11 @@ async fn upsert_direct_response(
 
 async fn delete_direct_response(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Query(query): Query<DeviceQuery>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>> {
+    auth.require_admin()?;
     let channel = resolve_embedded_channel(&state, query.channel_id.as_deref()).await?;
     let response = channel
         .execute_action(ChannelAction {
