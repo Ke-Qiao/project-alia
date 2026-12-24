@@ -367,3 +367,6 @@ async fn p4_06_online_update_pins_inflight_then_rebuilds_for_the_next_turn() {
     }
     with_live(1, 4096, false, exercise).await;
 }
+
+#[path = "realtime/autoflow.rs"]
+mod autoflow;

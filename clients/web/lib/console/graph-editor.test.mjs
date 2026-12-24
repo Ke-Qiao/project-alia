@@ -132,3 +132,24 @@ test('nested groups preserve boundary edges and cannot partially overlap an exis
   inside.groups[1].members.push('region');
   assert.deepEqual(membersOf(inside, ['region']), ['first', 'second'], 'an invalid recursive draft must remain inspectable');
 });
+
+test('P5-07 branch selection and P5-08 partial restoration reveal only changed bindings', () => {
+  const draft = example();
+  const node = draft.graph.nodes[1];
+  node.auto = true;
+  node.preferred = 'B';
+  node.candidates = ['A', 'B'];
+  const split = structuredClone(draft);
+  split.graph.nodes[1].text_only = { profile: 'A' };
+  const changes = diff(draft, split);
+  assert.equal(changes.length, 1);
+  assert.ok(changes[0].includes('纯文字 固定 A'));
+  const restored = structuredClone(split);
+  restored.graph.nodes[1].text_only = { profile: null };
+  const history = revise(start(split), restored);
+  assert.ok(diff(split, restored)[0].includes('纯文字 自动'));
+  assert.deepEqual(revise(history, 'undo').current, split);
+  assert.deepEqual(restored.graph.edges, draft.graph.edges);
+  assert.deepEqual(restored.layout, draft.layout);
+  assert.equal(restored.graph.nodes[1].preferred, 'B');
+});

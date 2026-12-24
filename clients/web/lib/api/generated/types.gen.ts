@@ -44,6 +44,54 @@ export type AuthorizationStart = {
     browser_key: string;
 };
 
+export type AutoFlow = {
+    disabled?: Array<string>;
+    enabled?: Array<string>;
+    /**
+     * Additional verified manual Live transports, never HTTP chat clients.
+     */
+    live?: Array<LiveConfig>;
+    local_only?: boolean;
+    max_cost_micros?: number | null;
+    policies?: {
+        [key: string]: ProfilePolicy;
+    };
+    preference?: null | Preference;
+    preferred?: string | null;
+    simultaneous?: boolean;
+    /**
+     * Passive directory. Registration must not reconfigure a running voice worker.
+     */
+    synthesis?: {
+        [key: string]: string;
+    };
+    voice?: string | null;
+};
+
+export type AutoFlowChange = {
+    action: ChangeAction;
+    approved_destinations?: Array<string>;
+    deployment: DeploymentConfig;
+    digest?: string | null;
+    expected_version: number;
+    ids: Array<string>;
+};
+
+export type AutoFlowPreview = {
+    added: Array<string>;
+    after: string;
+    before: string;
+    can_apply: boolean;
+    cost: string;
+    destinations: Array<string>;
+    digest: string;
+    limited: Array<string>;
+    offers: {
+        [key: string]: ProbeOffer;
+    };
+    references: Array<string>;
+};
+
 export type BudgetSnapshot = {
     admitted_today: number;
     as_of: string;
@@ -93,6 +141,8 @@ export type CanonicalObservation = {
     valid_until: string;
 };
 
+export type ChangeAction = 'save' | 'enable' | 'prefer' | 'disable';
+
 export type CompanionErrorDetail = {
     code: 'COMPANION_POLICY_UNCONFIRMED';
     expected_revision: number;
@@ -130,6 +180,13 @@ export type CompanionPolicy = {
 };
 
 export type CompiledGraph = {
+    /**
+     * Published order only. Admission rechecks permissions and the complete
+     * request before using any of these deployments.
+     */
+    bindings?: {
+        [key: string]: NodeBinding;
+    };
     budget: number;
     digest: string;
     mode: string;
@@ -259,10 +316,12 @@ export type DeliveryRecord = {
 export type DeliveryStatus = 'pending' | 'sending' | 'observing' | 'submitted' | 'completed' | 'cancelled' | 'failed' | 'unknown';
 
 export type DeploymentConfig = {
+    autoflow?: AutoFlow;
     cache_review?: string | null;
     conversation: string;
     easy_turn?: EasyTurnSection;
     embedding?: string | null;
+    evidence?: Array<Evidence>;
     gpt_sovits?: GptSovitsProviderSection;
     insights?: string | null;
     live?: null | LiveConfig;
@@ -412,6 +471,27 @@ export type ErrorResponse = {
     error: ErrorDetail;
 };
 
+export type Evidence = {
+    combination: string;
+    credential_env: string;
+    endpoint: string;
+    /**
+     * Exclusive Unix timestamp in seconds.
+     */
+    expires_at: number;
+    gateway_revision: string;
+    mode: string;
+    model: string;
+    protocol: string;
+    /**
+     * Connection identity and account reference. Never store the credential value.
+     */
+    provider: string;
+    revision: string;
+    source: Source;
+    state: State;
+};
+
 export type ExecuteToolRequest = {
     /**
      * JSON object, at most 16 KiB when encoded. Tool schema is validated by the adapter.
@@ -487,9 +567,11 @@ export type GraphDefinition = {
 
 export type GraphEvent = {
     at: string;
+    deployment_id?: string | null;
     edges: Array<string>;
     elapsed_ms?: number | null;
     input_tokens?: number | null;
+    model?: string | null;
     output_tokens?: number | null;
     path?: string | null;
     phase: string;
@@ -500,12 +582,14 @@ export type GraphEvent = {
 
 export type GraphReplay = {
     completed?: number | null;
+    conversion_selections: Array<ReplaySelection>;
     dispatched?: number | null;
     events: Array<GraphEvent>;
     generation: string;
     graph: TraceGraph;
     model_requests?: number | null;
     presented_frames?: number | null;
+    selection?: null | ReplaySelection;
     submitted_frames?: number | null;
     version: number;
 };
@@ -534,12 +618,15 @@ export type GraphVersion = {
 
 export type GraphWorkspace = {
     active: GraphVersion;
+    can_simplify: boolean;
     catalog: Array<NodeSpec>;
     diagnostics: Array<Diagnostic>;
+    enabled_profiles: Array<string>;
     graph: GraphDefinition;
     history: Array<GraphVersion>;
     layout: Layout;
     live?: null | GraphVersion;
+    live_profiles: Array<string>;
     plan?: null | CompiledGraph;
     preview_digest?: string | null;
     profiles: Array<string>;
@@ -844,13 +931,24 @@ export type MotionDeliveryRecord = {
 };
 
 export type Node = {
+    auto?: boolean;
+    candidates?: Array<string>;
     id: string;
     kind: string;
+    preferred?: string | null;
     /**
-     * A deployment reference. Absent on a request model means conversation.
+     * An explicit profile is always fixed. Older nodes with neither a profile
+     * nor an automatic binding keep following the deployment's single default.
      */
     profile?: string | null;
     scope: Array<string>;
+    text_only?: null | TextBranch;
+};
+
+export type NodeBinding = {
+    candidates: Array<string>;
+    fixed: boolean;
+    preferred?: string | null;
 };
 
 export type NodeSpec = {
@@ -989,10 +1087,41 @@ export type PostureSample = {
 
 export type PostureStatus = 'fresh' | 'stale' | 'no_sample' | 'sensor_missing' | 'invalid_sample';
 
+export type Preference = 'cost' | 'latency';
+
 export type PreviewGraph = {
     expected_revision: number;
     expected_version: number;
     rollback_version?: number | null;
+};
+
+export type ProbeOffer = {
+    approval: string;
+    combination: string;
+    cost: string;
+    destination: string;
+    max_calls: number;
+    sample: string;
+};
+
+export type ProfilePolicy = {
+    context_tokens?: number | null;
+    /**
+     * Certified upper bound for a full request including its reserved output.
+     */
+    cost_micros?: number | null;
+    gateway_revision?: string;
+    inputs?: Array<string>;
+    latency_ms?: number | null;
+    /**
+     * A restricted profile cannot be promoted into another task by a graph.
+     */
+    purposes?: Array<string>;
+    /**
+     * Set by onboarding. Capability evidence must continue matching at admission.
+     */
+    require_evidence?: boolean;
+    revision?: string;
 };
 
 export type PublishDeployment = {
@@ -1049,6 +1178,17 @@ export type Replacement = {
      * The proposed boundary edges. Match to the source graph by edge ID.
      */
     mapping: Array<Edge>;
+};
+
+/**
+ * Owner-visible facts recorded at admission. Do not deserialize the candidate
+ * set, rejection map, permissions or endpoint addresses into a replay.
+ */
+export type ReplaySelection = {
+    node: string;
+    reason: string;
+    retries: number;
+    selected: string;
 };
 
 export type ResponseKey = {
@@ -1282,9 +1422,19 @@ export type SkillResponse = {
     updated_at: string;
 };
 
+export type Source = 'trusted_adapter' | 'synthetic' | 'declaration';
+
+export type State = 'confirmed' | 'declared' | 'unknown' | 'unsupported';
+
 export type SuppressedMemory = {
     memory_id: string;
     reason: string;
+};
+
+export type TextBranch = {
+    candidates?: Array<string>;
+    preferred?: string | null;
+    profile?: string | null;
 };
 
 export type TextChunkRecord = {
@@ -1411,6 +1561,13 @@ export type UserResponse = {
     role: string;
     status: string;
     updated_at: string;
+};
+
+export type VerifyAutoFlow = {
+    approval: string;
+    change: AutoFlowChange;
+    combination: string;
+    id: string;
 };
 
 export type WhisperCppProviderSection = {
@@ -2509,6 +2666,84 @@ export type PublishDeploymentResponses = {
 };
 
 export type PublishDeploymentResponse = PublishDeploymentResponses[keyof PublishDeploymentResponses];
+
+export type ApplyAutoflowData = {
+    body: AutoFlowChange;
+    path?: never;
+    query?: never;
+    url: '/api/v1/deployment/apply';
+};
+
+export type ApplyAutoflowErrors = {
+    400: ErrorResponse;
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    403: ErrorResponse;
+    409: ErrorResponse;
+    503: ErrorResponse;
+};
+
+export type ApplyAutoflowError = ApplyAutoflowErrors[keyof ApplyAutoflowErrors];
+
+export type ApplyAutoflowResponses = {
+    200: DeploymentStatus;
+};
+
+export type ApplyAutoflowResponse = ApplyAutoflowResponses[keyof ApplyAutoflowResponses];
+
+export type PreviewAutoflowData = {
+    body: AutoFlowChange;
+    path?: never;
+    query?: never;
+    url: '/api/v1/deployment/preview';
+};
+
+export type PreviewAutoflowErrors = {
+    400: ErrorResponse;
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    403: ErrorResponse;
+    409: ErrorResponse;
+    503: ErrorResponse;
+};
+
+export type PreviewAutoflowError = PreviewAutoflowErrors[keyof PreviewAutoflowErrors];
+
+export type PreviewAutoflowResponses = {
+    200: AutoFlowPreview;
+};
+
+export type PreviewAutoflowResponse = PreviewAutoflowResponses[keyof PreviewAutoflowResponses];
+
+export type VerifyAutoflowData = {
+    body: VerifyAutoFlow;
+    path?: never;
+    query?: never;
+    url: '/api/v1/deployment/verify';
+};
+
+export type VerifyAutoflowErrors = {
+    400: ErrorResponse;
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    403: ErrorResponse;
+    409: ErrorResponse;
+    503: ErrorResponse;
+};
+
+export type VerifyAutoflowError = VerifyAutoflowErrors[keyof VerifyAutoflowErrors];
+
+export type VerifyAutoflowResponses = {
+    200: AutoFlowPreview;
+};
+
+export type VerifyAutoflowResponse = VerifyAutoflowResponses[keyof VerifyAutoflowResponses];
 
 export type GetBoundDeviceData = {
     body?: never;

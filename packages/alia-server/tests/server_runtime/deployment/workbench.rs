@@ -69,7 +69,7 @@ combinations=["text","multimodal","office_documents"]
     f.config.deployment = ServerConfig::load(path).unwrap().deployment;
 }
 
-async fn publish(api: &str, token: &str, state: &Value, graph: &Value) -> Value {
+pub(super) async fn publish(api: &str, token: &str, state: &Value, graph: &Value) -> Value {
     let url = format!("{api}/graphs");
     let http = client();
     let saved = response(
@@ -502,4 +502,85 @@ async fn p5_03_06_web_publication_and_read_only_continuation() {
         }
         stop.cancel();serving.await.unwrap().unwrap();peer.abort();
     }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires clients/web/checks/autoflow.sh with a production Web build"]
+async fn p5_07_08_autoflow_pin_draft_journal_and_replay_in_chromium() {
+    with_fixture(|mut f| async move {
+        let (a, first, a_job) = endpoint().await;
+        let (b, second, b_job) = endpoint().await;
+        configure(&mut f, &a);
+        f.config.deployment.profiles.clear();
+        f.config.deployment.providers.clear();
+        f.config.deployment.conversation.clear();
+        autoflow_browser::catalog(
+            &mut f,
+            &[
+                ("first", &a, "A", &["audio"]),
+                ("second", &b, "B", &["image", "video_audio", "audio"]),
+            ],
+        );
+        let runtime = f.builder().build().await.unwrap();
+        let state = runtime.state().clone();
+        let (_, admin) = delivery::account(&state, "admin").await;
+        let api = format!("http://{}/api/v1", runtime.http_addr());
+        let stop = state.cancel_token.clone();
+        let _guard = stop.clone().drop_guard();
+        let serving = tokio::spawn(runtime.run());
+        let report = autoflow_browser::browser(&api, &admin, "graphs", json!({})).await;
+        assert_eq!(report["boundary"], 7);
+        assert_eq!(report["oldReason"], "fixed");
+        assert_eq!(report["references"], json!(["native/纯文字"]));
+        let saved = ServerConfig::load(&f.config.config_path)
+            .unwrap()
+            .deployment;
+        let published = saved.publication.unwrap();
+        assert_eq!(published.active.version, 6);
+        let bindings = &published.active.plan.bindings;
+        assert!(bindings["transcribe"].fixed);
+        assert!(!bindings["native"].fixed);
+        assert_eq!(bindings["native"].candidates, ["first-A", "second-B"]);
+        // A valid response is the positive control. The remaining accounting
+        // is exact, so a preview probe, extra conversion or replay would fail.
+        {
+            let calls = first.0.lock().unwrap();
+            assert_eq!(calls.len(), 4, "first, pinned, transcript and direct reply");
+            assert!(
+                calls
+                    .iter()
+                    .all(|(path, _)| path.ends_with("/models/A:generateContent"))
+            );
+            assert_eq!(
+                calls[0].1["contents"][0]["parts"][0]["text"],
+                "first graph turn"
+            );
+            assert_eq!(
+                calls[1].1["contents"][0]["parts"][0]["text"],
+                "fixed graph turn"
+            );
+            let transcript = &calls[2].1["contents"][0]["parts"];
+            assert_eq!(transcript.as_array().unwrap().len(), 1);
+            let reply = &calls[3].1["contents"][0]["parts"];
+            assert_eq!(reply.as_array().unwrap().len(), 2);
+            let raw = STANDARD.encode(&samples()[2].1);
+            assert!(transcript[0]["inlineData"]["data"] == raw);
+            assert!(reply[1]["inlineData"]["data"] == raw);
+            assert_eq!(reply[0]["text"], "journal graph turn");
+        }
+        {
+            let calls = second.0.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].0.ends_with("/models/B:generateContent"));
+            assert!(
+                calls[0].1["contents"][0]["parts"][1]["inlineData"]["data"] == STANDARD.encode(MP4)
+            );
+        }
+        eprintln!("P5-07/08 Chromium {report} A=text×2+transcribe×1+raw×1 B=video×1 extra=0");
+        stop.cancel();
+        serving.await.unwrap().unwrap();
+        a_job.abort();
+        b_job.abort();
+    })
+    .await;
 }

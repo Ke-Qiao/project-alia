@@ -74,6 +74,10 @@ pub(super) async fn process(
     turn.source_relationship_epoch = Some(input.epochs.relationship_epoch);
     let owner = input.owner.to_string();
     let result = async {
+        input.deployment.check_authority()?;
+        for converter in input.access.converters.values() {
+            converter.check_authority()?;
+        }
         let fresh = super::conversation::ConversationService::try_insert_source(
             &input.db,
             input.owner,
@@ -88,6 +92,7 @@ pub(super) async fn process(
         if !fresh {
             return Ok(());
         }
+        turn.converters = input.access.converters.clone();
         turn.deployment = Some(input.deployment);
         // Only this conversation may consume the authorized native parts.
         // Memory capture below has a separate binding and receives no media.

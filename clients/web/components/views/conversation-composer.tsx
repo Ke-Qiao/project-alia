@@ -170,7 +170,18 @@ export function ConversationComposer({ conversation, device, onSettled }: { conv
     } catch (error_) {
       if (signal.aborted) setError('上传已取消，已完成的附件可以继续使用。');
       else if (error_ instanceof ApiError && error_.status === 409) setError('请求正在处理或内容冲突，请先查看消息记录，重试将保留原编号。');
-      else if (files.length && error_ instanceof ApiError && invalidMediaStatus.has(error_.status)) {
+      else if (error_ instanceof ApiError && error_.status === 503 && error_.message === 'model deployment unavailable') setError('草稿已保留。请先在模型部署中启用支持本次输入的对话模型，再手动发送。');
+      else if (submitted && error_ instanceof ApiError && error_.status === 400 && error_.message.includes('No eligible model for this input')) {
+        // This explicit pre-admission rejection has no external effects. A
+        // newly enabled destination requires new receipts on the next click.
+        // Never do this for a timeout or an unknown outcome.
+        saveDraft({ entries: entries.map(entry => (entry.type === 'media'
+          ? { ...entry, mediaId: undefined, submitted: undefined }
+          : entry)) });
+        const action = files.length ? '请启用一个能同时接收全部原件和文字的模型' : '请启用支持文字对话的模型';
+        const missing = files.some(entry => !entry.file) ? '请重新添加标记的附件。' : '';
+        setError(`草稿已保留。${action}，再手动发送。${missing}不会自动重发。`);
+      } else if (files.length && error_ instanceof ApiError && invalidMediaStatus.has(error_.status)) {
         setError('请检查附件、范围和模型支持。MP4 需要画面和音轨，音频选段需要 PCM WAV。');
       } else if (files.length && error_ instanceof ApiError && error_.status === 404) setError('会话或附件已不可用，请检查会话并重新添加文件。');
       else setError(describeApiError(error_, aliaApiUrl));

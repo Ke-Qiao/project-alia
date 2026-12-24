@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+mod bindings;
 mod catalog;
 mod compiler;
 mod replacement;
@@ -13,9 +14,11 @@ mod replacement;
 mod tests;
 mod validation;
 
+pub(crate) use bindings::required_gap;
+pub use bindings::{check_required, references};
 pub use catalog::{catalog, default_graph, default_live, templates};
 pub use compiler::{MAX_REQUESTS, compile};
-pub use replacement::replacement;
+pub use replacement::{can_simplify, replacement};
 pub use validation::validate_draft;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, ToSchema)]
@@ -35,9 +38,36 @@ pub struct GraphDefinition {
 pub struct Node {
     pub id: String,
     pub kind: String,
-    /// A deployment reference. Absent on a request model means conversation.
+    /// An explicit profile is always fixed. Older nodes with neither a profile
+    /// nor an automatic binding keep following the deployment's single default.
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<String>,
+    /// Mutually exclusive with the media route, including required history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_only: Option<TextBranch>,
     pub scope: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TextBranch {
+    pub profile: Option<String>,
+    pub preferred: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeBinding {
+    pub fixed: bool,
+    pub preferred: Option<String>,
+    pub candidates: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, ToSchema)]
@@ -143,6 +173,10 @@ pub struct CompiledGraph {
     pub digest: String,
     pub mode: String,
     pub profile: String,
+    /// Published order only. Admission rechecks permissions and the complete
+    /// request before using any of these deployments.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<String, NodeBinding>,
     /// Host operation -> stable path within the graph, including nested groups.
     pub steps: BTreeMap<String, String>,
     pub scope: Vec<String>,

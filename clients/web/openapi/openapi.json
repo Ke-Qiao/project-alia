@@ -2385,6 +2385,261 @@
         ]
       }
     },
+    "/api/v1/deployment/apply": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "apply_autoflow",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutoFlowChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/deployment/preview": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "preview_autoflow",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutoFlowChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoFlowPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/deployment/verify": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "verify_autoflow",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyAutoFlow"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoFlowPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/device": {
       "get": {
         "tags": [
@@ -6997,6 +7252,203 @@
           }
         }
       },
+      "AutoFlow": {
+        "type": "object",
+        "properties": {
+          "disabled": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "enabled": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "live": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LiveConfig"
+            },
+            "description": "Additional verified manual Live transports, never HTTP chat clients.",
+            "default": []
+          },
+          "local_only": {
+            "type": "boolean",
+            "default": false
+          },
+          "max_cost_micros": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "default": null,
+            "minimum": 0
+          },
+          "policies": {
+            "type": "object",
+            "default": {},
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProfilePolicy"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "preference": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Preference"
+              }
+            ],
+            "default": null
+          },
+          "preferred": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "simultaneous": {
+            "type": "boolean",
+            "default": false
+          },
+          "synthesis": {
+            "type": "object",
+            "description": "Passive directory. Registration must not reconfigure a running voice worker.",
+            "default": {},
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "voice": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        },
+        "additionalProperties": false
+      },
+      "AutoFlowChange": {
+        "type": "object",
+        "required": [
+          "expected_version",
+          "deployment",
+          "action",
+          "ids"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ChangeAction"
+          },
+          "approved_destinations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "deployment": {
+            "$ref": "#/components/schemas/DeploymentConfig"
+          },
+          "digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "AutoFlowPreview": {
+        "type": "object",
+        "required": [
+          "digest",
+          "added",
+          "before",
+          "after",
+          "limited",
+          "destinations",
+          "cost",
+          "references",
+          "can_apply",
+          "offers"
+        ],
+        "properties": {
+          "added": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "after": {
+            "type": "string"
+          },
+          "before": {
+            "type": "string"
+          },
+          "can_apply": {
+            "type": "boolean"
+          },
+          "cost": {
+            "type": "string"
+          },
+          "destinations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "digest": {
+            "type": "string"
+          },
+          "limited": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "offers": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProbeOffer"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "references": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "BudgetSnapshot": {
         "type": "object",
         "required": [
@@ -7168,6 +7620,15 @@
         },
         "additionalProperties": false
       },
+      "ChangeAction": {
+        "type": "string",
+        "enum": [
+          "save",
+          "enable",
+          "prefer",
+          "disable"
+        ]
+      },
       "CompanionErrorDetail": {
         "oneOf": [
           {
@@ -7318,6 +7779,16 @@
           "budget"
         ],
         "properties": {
+          "bindings": {
+            "type": "object",
+            "description": "Published order only. Admission rechecks permissions and the complete\nrequest before using any of these deployments.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/NodeBinding"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "budget": {
             "type": "integer",
             "format": "int32",
@@ -7835,6 +8306,9 @@
           "profiles"
         ],
         "properties": {
+          "autoflow": {
+            "$ref": "#/components/schemas/AutoFlow"
+          },
           "cache_review": {
             "type": [
               "string",
@@ -7852,6 +8326,12 @@
               "string",
               "null"
             ]
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Evidence"
+            }
           },
           "gpt_sovits": {
             "$ref": "#/components/schemas/GptSovitsProviderSection"
@@ -8484,6 +8964,65 @@
           }
         }
       },
+      "Evidence": {
+        "type": "object",
+        "required": [
+          "provider",
+          "credential_env",
+          "endpoint",
+          "protocol",
+          "mode",
+          "model",
+          "revision",
+          "gateway_revision",
+          "combination",
+          "source",
+          "state",
+          "expires_at"
+        ],
+        "properties": {
+          "combination": {
+            "type": "string"
+          },
+          "credential_env": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Exclusive Unix timestamp in seconds."
+          },
+          "gateway_revision": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string",
+            "description": "Connection identity and account reference. Never store the credential value."
+          },
+          "revision": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/Source"
+          },
+          "state": {
+            "$ref": "#/components/schemas/State"
+          }
+        },
+        "additionalProperties": false
+      },
       "ExecuteToolRequest": {
         "type": "object",
         "required": [
@@ -8749,6 +9288,12 @@
             "type": "string",
             "format": "date-time"
           },
+          "deployment_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "edges": {
             "type": "array",
             "items": {
@@ -8770,6 +9315,12 @@
             ],
             "format": "int64",
             "minimum": 0
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "output_tokens": {
             "type": [
@@ -8814,6 +9365,7 @@
           "version",
           "generation",
           "graph",
+          "conversion_selections",
           "events"
         ],
         "properties": {
@@ -8823,6 +9375,12 @@
               "null"
             ],
             "format": "int64"
+          },
+          "conversion_selections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReplaySelection"
+            }
           },
           "dispatched": {
             "type": [
@@ -8857,6 +9415,16 @@
               "null"
             ],
             "format": "int64"
+          },
+          "selection": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReplaySelection"
+              }
+            ]
           },
           "submitted_frames": {
             "type": [
@@ -8946,11 +9514,17 @@
           "catalog",
           "templates",
           "profiles",
+          "live_profiles",
+          "enabled_profiles",
+          "can_simplify",
           "diagnostics"
         ],
         "properties": {
           "active": {
             "$ref": "#/components/schemas/GraphVersion"
+          },
+          "can_simplify": {
+            "type": "boolean"
           },
           "catalog": {
             "type": "array",
@@ -8962,6 +9536,12 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Diagnostic"
+            }
+          },
+          "enabled_profiles": {
+            "type": "array",
+            "items": {
+              "type": "string"
             }
           },
           "graph": {
@@ -8985,6 +9565,12 @@
                 "$ref": "#/components/schemas/GraphVersion"
               }
             ]
+          },
+          "live_profiles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "plan": {
             "oneOf": [
@@ -10232,24 +10818,75 @@
           "scope"
         ],
         "properties": {
+          "auto": {
+            "type": "boolean"
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "id": {
             "type": "string"
           },
           "kind": {
             "type": "string"
           },
+          "preferred": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "profile": {
             "type": [
               "string",
               "null"
             ],
-            "description": "A deployment reference. Absent on a request model means conversation."
+            "description": "An explicit profile is always fixed. Older nodes with neither a profile\nnor an automatic binding keep following the deployment's single default."
           },
           "scope": {
             "type": "array",
             "items": {
               "type": "string"
             }
+          },
+          "text_only": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextBranch",
+                "description": "Mutually exclusive with the media route, including required history."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "NodeBinding": {
+        "type": "object",
+        "required": [
+          "fixed",
+          "candidates"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "fixed": {
+            "type": "boolean"
+          },
+          "preferred": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "additionalProperties": false
@@ -10776,6 +11413,13 @@
           "invalid_sample"
         ]
       },
+      "Preference": {
+        "type": "string",
+        "enum": [
+          "cost",
+          "latency"
+        ]
+      },
       "PreviewGraph": {
         "type": "object",
         "required": [
@@ -10800,6 +11444,101 @@
             ],
             "format": "int64",
             "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProbeOffer": {
+        "type": "object",
+        "required": [
+          "destination",
+          "sample",
+          "combination",
+          "max_calls",
+          "cost",
+          "approval"
+        ],
+        "properties": {
+          "approval": {
+            "type": "string"
+          },
+          "combination": {
+            "type": "string"
+          },
+          "cost": {
+            "type": "string"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "max_calls": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "sample": {
+            "type": "string"
+          }
+        }
+      },
+      "ProfilePolicy": {
+        "type": "object",
+        "properties": {
+          "context_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "default": null,
+            "minimum": 0
+          },
+          "cost_micros": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Certified upper bound for a full request including its reserved output.",
+            "default": null,
+            "minimum": 0
+          },
+          "gateway_revision": {
+            "type": "string",
+            "default": ""
+          },
+          "inputs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "latency_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "default": null,
+            "minimum": 0
+          },
+          "purposes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "A restricted profile cannot be promoted into another task by a graph.",
+            "default": []
+          },
+          "require_evidence": {
+            "type": "boolean",
+            "description": "Set by onboarding. Capability evidence must continue matching at admission.",
+            "default": false
+          },
+          "revision": {
+            "type": "string",
+            "default": ""
           }
         },
         "additionalProperties": false
@@ -10996,6 +11735,32 @@
           }
         },
         "additionalProperties": false
+      },
+      "ReplaySelection": {
+        "type": "object",
+        "description": "Owner-visible facts recorded at admission. Do not deserialize the candidate\nset, rejection map, permissions or endpoint addresses into a replay.",
+        "required": [
+          "node",
+          "selected",
+          "reason",
+          "retries"
+        ],
+        "properties": {
+          "node": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "retries": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "selected": {
+            "type": "string"
+          }
+        }
       },
       "ResponseKey": {
         "type": "object",
@@ -11613,6 +12378,23 @@
           }
         }
       },
+      "Source": {
+        "type": "string",
+        "enum": [
+          "trusted_adapter",
+          "synthetic",
+          "declaration"
+        ]
+      },
+      "State": {
+        "type": "string",
+        "enum": [
+          "confirmed",
+          "declared",
+          "unknown",
+          "unsupported"
+        ]
+      },
       "SuppressedMemory": {
         "type": "object",
         "required": [
@@ -11627,6 +12409,30 @@
             "type": "string"
           }
         }
+      },
+      "TextBranch": {
+        "type": "object",
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "preferred": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "TextChunkRecord": {
         "type": "object",
@@ -12069,6 +12875,30 @@
             "type": "string"
           }
         }
+      },
+      "VerifyAutoFlow": {
+        "type": "object",
+        "required": [
+          "change",
+          "id",
+          "combination",
+          "approval"
+        ],
+        "properties": {
+          "approval": {
+            "type": "string"
+          },
+          "change": {
+            "$ref": "#/components/schemas/AutoFlowChange"
+          },
+          "combination": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "WhisperCppProviderSection": {
         "type": "object",

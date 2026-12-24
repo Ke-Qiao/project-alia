@@ -10,8 +10,16 @@ use rig_core::{
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 #[derive(Default)]
-pub(super) struct Speech(Mutex<Vec<String>>);
+pub(super) struct Speech(Mutex<Vec<String>>, Mutex<Vec<Option<String>>>);
 impl Speech {
+    pub(super) fn voices(&self) -> Vec<Option<String>> {
+        self.1.lock().unwrap().clone()
+    }
+
+    pub(super) fn texts(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+
     pub(super) fn calls(&self) -> usize {
         self.0.lock().unwrap().len()
     }
@@ -29,6 +37,7 @@ impl TtsAdapter for Speech {
         budget: ResponseAudioBudget,
     ) -> anyhow::Result<EncodedAudio> {
         self.0.lock().unwrap().push(request.text.clone());
+        self.1.lock().unwrap().push(request.voice_profile.clone());
         budget
             .copy_from_slice(&super::speech::wave(24_000, &[0; 200]))
             .await

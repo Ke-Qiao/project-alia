@@ -1,7 +1,7 @@
 //! A task leases one immutable deployment. Only publication replaces the shared pointer.
 //! No network traffic or remote weight changes are allowed during preparation.
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ops::Deref,
     path::PathBuf,
     sync::{Arc, RwLock},
@@ -18,6 +18,13 @@ use crate::{
     graph::{self, CompiledGraph, GraphDefinition, Layout},
     providers::llm::LlmService,
 };
+
+mod admission;
+pub mod evidence;
+mod onboarding;
+use admission::AdmissionState;
+pub use admission::{Decision, PartKind, SelectionError, TurnDemand};
+pub use onboarding::{AutoFlowChange, AutoFlowPreview, ChangeAction, VerifyAutoFlow};
 
 /// Everything needed to reopen one published graph without consulting the current catalog.
 /// On admission the plan is independently compiled and checked, never trusted from storage.
@@ -38,8 +45,27 @@ impl GraphVersion {
         config: &DeploymentConfig,
         plan: &CompiledGraph,
     ) -> Result<Option<String>> {
-        if plan.mode != "composite" {
+        if plan.mode != "composite" && !plan.steps.contains_key("journal") {
             return Ok(None);
+        }
+        if plan
+            .bindings
+            .values()
+            .any(|b| b.candidates.iter().any(|id| id != &plan.profile))
+        {
+            let mut targets = BTreeMap::new();
+            for (kind, binding) in &plan.bindings {
+                let mut entries = Vec::new();
+                for id in &binding.candidates {
+                    let p = config.llm_profile(id)?;
+                    entries.push((id, &p.provider, &p.model, &config.providers[&p.provider]));
+                }
+                targets.insert(kind, entries);
+            }
+            return Ok(Some(format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&targets)?)
+            )));
         }
         let profile = config.llm_profile(&plan.profile)?;
         let provider = config
@@ -94,21 +120,44 @@ impl GraphPublication {
         let stored = config.publication.as_ref();
         let (graph, layout) = stored
             .map(|p| (p.active.graph.clone(), p.active.layout.clone()))
-            .unwrap_or_else(|| (graph::default_graph(config), Layout::default()));
+            .unwrap_or_else(|| {
+                let mut entry = graph::default_graph(config);
+                if config.autoflow.empty() {
+                    // A pre-AutoFlow installation explicitly assigned this task.
+                    // Preserve it when its first graph version is materialized.
+                    for node in entry.nodes.iter_mut().filter(|n| n.kind == "native") {
+                        node.auto = false;
+                        node.profile = Some(config.conversation.clone());
+                    }
+                }
+                (entry, Layout::default())
+            });
         let active = GraphVersion::compile(config, graph, layout)?;
         ensure!(
             stored.is_none_or(|p| p.active.conversion_destination == active.conversion_destination),
             "composite destination changed; publish a non-converting graph first, then confirm the new destination"
         );
         ensure!(
-            active.plan.mode != "live" && active.plan.profile == config.conversation,
+            active.plan.mode != "live"
+                && (active.plan.profile == config.conversation
+                    || !config.autoflow.enabled.is_empty()),
             "deployment.conversation must match the published turn graph"
         );
         let live = if config.live.is_some() {
             let (definition, layout) = stored
                 .and_then(|p| p.live.as_ref())
                 .map(|record| (record.graph.clone(), record.layout.clone()))
-                .or_else(|| graph::default_live(config).map(|g| (g, Layout::default())))
+                .or_else(|| {
+                    graph::default_live(config).map(|mut g| {
+                        if config.autoflow.empty() {
+                            for node in g.nodes.iter_mut().filter(|n| n.kind == "live") {
+                                node.auto = false;
+                                node.profile = config.live.as_ref().map(|l| l.provider.clone());
+                            }
+                        }
+                        (g, Layout::default())
+                    })
+                })
                 .context("missing Live graph")?;
             let record = GraphVersion::compile(config, definition, layout)?;
             ensure!(record.plan.mode == "live", "expected a Live graph");
@@ -152,6 +201,7 @@ impl GraphPublication {
     }
 }
 
+#[derive(Clone)]
 pub struct ModelBinding {
     pub version: u64,
     pub generation: Uuid,
@@ -214,6 +264,8 @@ pub struct LiveBinding {
     pub generation: Uuid,
     pub endpoint: String,
     pub model: String,
+    pub provider: String,
+    pub audiovisual: bool,
     pub tools: bool,
     pub(crate) credential_env: String,
     pub(crate) credential_digest: [u8; 32],
@@ -229,30 +281,34 @@ impl LiveBinding {
         Ok(())
     }
 
-    fn prepare(config: &DeploymentConfig) -> Result<Option<Arc<Self>>> {
-        let Some(live) = &config.live else {
-            return Ok(None);
-        };
+    fn prepare(config: &DeploymentConfig, live: &crate::config::LiveConfig) -> Result<Arc<Self>> {
         let LlmProviderProfileRef::Gemini(provider) =
             config.llm_provider_profile(&live.provider)?
         else {
             anyhow::bail!("invalid live provider");
         };
-        Ok(Some(Arc::new(Self {
+        Ok(Arc::new(Self {
             version: config.version,
             generation: Uuid::new_v4(),
             endpoint: provider.base_url.trim_end_matches('/').into(),
             model: live.model.clone(),
             tools: live.tools,
+            provider: live.provider.clone(),
+            audiovisual: live.combination != "manual_voice_audio",
             credential_env: provider.credential_env.clone(),
             credential_digest: crate::providers::realtime::credential_digest(
                 &provider.credential_env,
             )?,
-        })))
+        }))
     }
 }
 
+#[derive(Clone)]
 pub struct DeploymentSnapshot {
+    pub models: BTreeMap<String, Arc<ModelBinding>>,
+    pub decision: Option<Decision>,
+    live_models: BTreeMap<String, Arc<LiveBinding>>,
+    admission: Arc<AdmissionState>,
     pub graph: Option<Arc<CompiledGraph>>,
     pub graph_definition: Option<Arc<GraphDefinition>>,
     pub live_graph: Option<Arc<CompiledGraph>>,
@@ -264,7 +320,7 @@ pub struct DeploymentSnapshot {
     pub maintenance: Option<Arc<ModelBinding>>,
     pub insights: Option<Arc<ModelBinding>>,
     pub cache_review: Option<Arc<ModelBinding>>,
-    descriptor: Option<DeploymentConfig>,
+    descriptor: Option<Arc<DeploymentConfig>>,
 }
 
 impl DeploymentSnapshot {
@@ -278,16 +334,30 @@ impl DeploymentSnapshot {
     fn prepare(
         config: &DeploymentConfig,
         mut overrides: HashMap<String, Arc<LlmService>>,
+        admission: Arc<AdmissionState>,
     ) -> Result<Self> {
         config.validate()?;
         let graphs = GraphPublication::compile(config)?;
-        ensure!(
-            config
-                .publication
+        if let Some(saved) = &config.publication {
+            // Older plans have no candidate table. Re-derive it from the same
+            // wiring only after validating every persisted field and digest.
+            let mut checked = graphs.clone();
+            if saved.active.plan.bindings.is_empty() {
+                checked.active.plan.bindings.clear();
+            }
+            if saved
+                .live
                 .as_ref()
-                .is_none_or(|saved| saved == &graphs),
-            "published graph or plan does not match its deployment"
-        );
+                .is_some_and(|g| g.plan.bindings.is_empty())
+                && let Some(live) = &mut checked.live
+            {
+                live.plan.bindings.clear();
+            }
+            ensure!(
+                saved == &checked,
+                "published graph or plan does not match its deployment"
+            );
+        }
         let mut instances = HashMap::<String, Arc<ModelBinding>>::new();
         let mut bind = |id: &str| -> Result<Arc<ModelBinding>> {
             if let Some(found) = instances.get(id) {
@@ -342,10 +412,32 @@ impl DeploymentSnapshot {
             instances.insert(id.into(), binding.clone());
             Ok(binding)
         };
+        let mut models = BTreeMap::new();
+        let conversation = bind(&graphs.active.plan.profile)?;
+        models.insert(conversation.profile.clone(), conversation.clone());
+        for node in graphs.active.plan.bindings.values() {
+            for id in &node.candidates {
+                if !models.contains_key(id) {
+                    models.insert(id.clone(), bind(id)?);
+                }
+            }
+        }
+        let mut live_models = BTreeMap::new();
+        for live in config.live.iter().chain(&config.autoflow.live) {
+            live_models.insert(live.provider.clone(), LiveBinding::prepare(config, live)?);
+        }
         let snapshot = Self {
             version: config.version,
-            live: LiveBinding::prepare(config)?,
-            conversation: bind(&graphs.active.plan.profile)?,
+            live: graphs
+                .live
+                .as_ref()
+                .and_then(|v| live_models.get(&v.plan.profile))
+                .cloned(),
+            models,
+            live_models,
+            admission,
+            decision: None,
+            conversation,
             graph: Some(Arc::new(graphs.active.plan)),
             graph_definition: Some(Arc::new(graphs.active.graph)),
             live_graph: graphs.live.as_ref().map(|v| Arc::new(v.plan.clone())),
@@ -358,7 +450,7 @@ impl DeploymentSnapshot {
             maintenance: config.maintenance.as_deref().map(&mut bind).transpose()?,
             insights: config.insights.as_deref().map(&mut bind).transpose()?,
             cache_review: config.cache_review.as_deref().map(&mut bind).transpose()?,
-            descriptor: Some(config.clone()),
+            descriptor: Some(Arc::new(config.clone())),
         };
         ensure!(
             overrides.is_empty(),
@@ -391,14 +483,44 @@ pub enum PublishError {
 }
 
 struct Active {
+    // A connection-only install has no executable graph or model endpoint.
+    directory: Option<DeploymentConfig>,
     snapshot: Option<Arc<DeploymentSnapshot>>,
     committed: Option<u64>,
     failure: Option<String>,
 }
 
 impl Active {
+    fn prepare(
+        config: &DeploymentConfig,
+        overrides: HashMap<String, Arc<LlmService>>,
+        admission: Arc<AdmissionState>,
+    ) -> Result<Self> {
+        if config.conversation.is_empty() {
+            config.validate()?;
+            ensure!(
+                overrides.is_empty(),
+                "a model override needs an enabled task"
+            );
+            return Ok(Self {
+                directory: Some(config.clone()),
+                committed: Some(config.version),
+                snapshot: None,
+                failure: None,
+            });
+        }
+        DeploymentSnapshot::prepare(config, overrides, admission).map(Self::new)
+    }
+
+    fn descriptor(&self) -> Option<&DeploymentConfig> {
+        self.directory
+            .as_ref()
+            .or_else(|| self.snapshot.as_ref()?.descriptor.as_deref())
+    }
+
     fn new(snapshot: DeploymentSnapshot) -> Self {
         Self {
+            directory: None,
             committed: Some(snapshot.version),
             snapshot: Some(Arc::new(snapshot)),
             failure: None,
@@ -412,7 +534,7 @@ impl Active {
             active_version: current.map(|s| s.version),
             generation: current.map(|s| s.conversation.generation),
             last_failure: self.failure.clone(),
-            deployment: current.and_then(|s| s.descriptor.clone()).map(|mut d| {
+            deployment: self.descriptor().cloned().map(|mut d| {
                 // The deployment API owns bindings only. Graphs have their own
                 // optimistic revision and must pass a fresh compilation preview.
                 d.publication = None;
@@ -428,6 +550,9 @@ impl Active {
 }
 
 pub struct DeploymentManager {
+    admission: Arc<AdmissionState>,
+    probes: evidence::ProbeRegistry,
+    verified: RwLock<Vec<evidence::Evidence>>,
     path: PathBuf,
     state: RwLock<Active>,
     pub(crate) publisher: Arc<tokio::sync::Mutex<()>>,
@@ -436,10 +561,16 @@ pub struct DeploymentManager {
 
 impl DeploymentManager {
     pub fn new(config: &ServerConfig, overrides: HashMap<String, Arc<LlmService>>) -> Result<Self> {
-        let snapshot = DeploymentSnapshot::prepare(&config.deployment, overrides)?;
+        let admission = Arc::new(AdmissionState::new(
+            config.profiles.voice.keys().cloned().collect(),
+        ));
+        let active = Active::prepare(&config.deployment, overrides, admission.clone())?;
         Ok(Self {
+            admission,
+            probes: Default::default(),
+            verified: Default::default(),
             path: config.config_path.clone(),
-            state: RwLock::new(Active::new(snapshot)),
+            state: RwLock::new(active),
             publisher: Arc::default(),
             preview_nonce: Uuid::new_v4(),
         })
@@ -478,21 +609,55 @@ impl DeploymentManager {
             return invalid("graph changes require a graph preview".into());
         }
         let current = self.snapshot().map_err(|_| PublishError::Unavailable)?;
-        if let Some(publication) = current
+        if let Some(record) = current.descriptor.as_ref() {
+            if candidate
+                .profiles
+                .keys()
+                .any(|id| !record.profiles.contains_key(id))
+            {
+                return invalid("new profiles require an onboarding preview".into());
+            }
+            if candidate.evidence != record.evidence
+                || record.autoflow.policies.iter().any(|(id, policy)| {
+                    policy.require_evidence
+                        && (candidate.autoflow.policies.get(id).is_none_or(|p| {
+                            // Administrators can set bounds, but changing the identity,
+                            // scope or evidence of an approved model needs a new preview.
+                            let mut allowed = policy.clone();
+                            allowed.cost_micros = p.cost_micros;
+                            allowed.latency_ms = p.latency_ms;
+                            allowed.context_tokens = p.context_tokens;
+                            p != &allowed
+                        }) || record.profiles.get(id) != candidate.profiles.get(id)
+                            || record.providers.get(&record.profiles[id].provider)
+                                != candidate.providers.get(&record.profiles[id].provider)
+                            || record.autoflow.disabled.contains(id)
+                                != candidate.autoflow.disabled.contains(id))
+                })
+            {
+                return invalid(
+                    "verified connections and capability evidence require an onboarding preview"
+                        .into(),
+                );
+            }
+        }
+        // Recompile the existing wiring and keep the inactive history.
+        // A deployment edit cannot restore a draft or its old credentials.
+        candidate.publication = current
             .descriptor
             .as_ref()
-            .and_then(|d| d.publication.as_ref())
-        {
-            // A binding edit must still compile the published wiring. Preserve
-            // inactive history as evidence, never reactivate its old credentials.
-            candidate.publication = Some(publication.clone());
-            let compiled = candidate
-                .validate()
-                .and_then(|()| GraphPublication::compile(&candidate));
-            match compiled {
-                Ok(graphs) => candidate.publication = Some(graphs),
-                Err(error) => return invalid(error.to_string()),
-            }
+            .and_then(|d| d.publication.clone());
+        let compiled = candidate
+            .validate()
+            .and_then(|_| GraphPublication::compile(&candidate))
+            .and_then(|graphs| {
+                graph::check_required(&candidate, &graphs.active.plan)?;
+                Ok(graphs)
+            });
+        match compiled {
+            Ok(graphs) if candidate.publication.is_some() => candidate.publication = Some(graphs),
+            Ok(_) => {}
+            Err(error) => return invalid(error.to_string()),
         }
         self.publish_using(
             expected,
@@ -516,7 +681,8 @@ impl DeploymentManager {
         let current = self.snapshot().map_err(|_| PublishError::Unavailable)?;
         let config = current
             .descriptor
-            .clone()
+            .as_deref()
+            .cloned()
             .ok_or(PublishError::Unavailable)?;
         let graphs = match &config.publication {
             Some(graphs) => graphs.clone(),
@@ -581,6 +747,8 @@ impl DeploymentManager {
         if candidate.publication.as_ref().and_then(selected) != selected(&compiled) {
             return Err(PublishError::Conflict);
         }
+        graph::check_required(&candidate, &compiled.active.plan)
+            .map_err(|e| PublishError::Invalid(e.to_string()))?;
         candidate.publication = Some(compiled);
         self.publish_using(
             current.version,
@@ -600,13 +768,13 @@ impl DeploymentManager {
         commit: impl FnOnce(&std::path::Path, u64, &DeploymentConfig) -> Result<()>,
         reload: impl FnOnce(&std::path::Path) -> Result<ServerConfig>,
     ) -> Result<DeploymentStatus, PublishError> {
-        let prepared = DeploymentSnapshot::prepare(&candidate, HashMap::new());
+        let prepared = Active::prepare(&candidate, HashMap::new(), self.admission.clone());
         let mut state = self.state.write().map_err(|_| PublishError::Unavailable)?;
         let ready = match prepared {
             Ok(value) => value,
             Err(error) => return state.reject(PublishError::Invalid(error.to_string())),
         };
-        let Some(active) = state.snapshot.as_ref().and_then(|s| s.descriptor.as_ref()) else {
+        let Some(active) = state.descriptor() else {
             return state.reject(PublishError::Unavailable);
         };
         if self.path.as_os_str().is_empty() {
@@ -646,7 +814,8 @@ impl DeploymentManager {
                 state.failure = None;
                 return Ok(state.status());
             }
-            *state = Active::new(ready);
+            self.admission.updated(active, &candidate);
+            *state = ready;
             if conflict {
                 return state.reject(PublishError::Conflict);
             }
@@ -664,19 +833,26 @@ impl DeploymentManager {
         if let Some(ref winner) = disk
             && winner.version > active.version
             && same_ports(active, winner)
-            && let Ok(recovered) = DeploymentSnapshot::prepare(winner, HashMap::new())
+            && let Ok(recovered) = Active::prepare(winner, HashMap::new(), self.admission.clone())
         {
-            *state = Active::new(recovered);
+            self.admission.updated(active, winner);
+            *state = recovered;
             return state.reject(PublishError::Conflict);
         }
         state.committed = disk.as_ref().map(|d| d.version);
+        state.directory = None;
         state.snapshot = None;
         state.reject(PublishError::Unavailable)
     }
 
     #[cfg(test)]
     pub(crate) fn injected(conversation: Arc<LlmService>) -> Self {
+        let admission = Arc::new(AdmissionState::new(Default::default()));
         let snapshot = DeploymentSnapshot {
+            decision: None,
+            models: BTreeMap::new(),
+            live_models: BTreeMap::new(),
+            admission: admission.clone(),
             graph: None,
             graph_definition: None,
             live_graph: None,
@@ -691,6 +867,9 @@ impl DeploymentManager {
             descriptor: None,
         };
         Self {
+            admission,
+            probes: Default::default(),
+            verified: Default::default(),
             path: PathBuf::new(),
             state: RwLock::new(Active::new(snapshot)),
             publisher: Arc::default(),
@@ -757,6 +936,200 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(self.0.parent().unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn p1_07_policy_limits_precedence_and_revocation_before_retry() {
+        use crate::config::{Preference, ProfilePolicy};
+        use tokio::time::Instant;
+        let install = Install::new();
+        let mut config = install.config().deployment;
+        let mut second = config.profiles["chat"].clone();
+        second.model = "second".into();
+        config.profiles.insert("b".into(), second);
+        config.autoflow.enabled = vec!["chat".into(), "b".into()];
+        for (id, cost, latency) in [("chat", 20, 10), ("b", 10, 20)] {
+            config.autoflow.policies.insert(
+                id.into(),
+                ProfilePolicy {
+                    cost_micros: Some(cost),
+                    latency_ms: Some(latency),
+                    ..Default::default()
+                },
+            );
+        }
+        let admission = Arc::new(AdmissionState::new(Default::default()));
+        let prepare = |c: &DeploymentConfig| {
+            Arc::new(DeploymentSnapshot::prepare(c, HashMap::new(), admission.clone()).unwrap())
+        };
+        let now = Instant::now();
+        let d = TurnDemand::default();
+        let select = |c: &DeploymentConfig| prepare(c).select_turn(&d, now).unwrap();
+        assert_eq!(select(&config).conversation.profile, "chat");
+        config.autoflow.preference = Some(Preference::Cost);
+        assert_eq!(select(&config).conversation.profile, "b");
+        config.autoflow.preference = Some(Preference::Latency);
+        assert_eq!(select(&config).conversation.profile, "chat");
+        config.autoflow.preferred = Some("b".into());
+        let held = select(&config);
+        assert_eq!(held.conversation.profile, "b");
+        let budget = u64::from(held.graph.as_ref().unwrap().budget);
+        let mut capped = TurnDemand {
+            max_cost_micros: Some(10 * budget),
+            ..d.clone()
+        };
+        let exact = held.select_turn(&capped, now).unwrap();
+        assert_eq!(exact.decision.as_ref().unwrap().excluded["chat"], "budget");
+        let mut private = config.clone();
+        private.autoflow.local_only = true;
+        private.embedding = Some("vector".into());
+        private.profiles.insert("vector".into(), serde_json::from_value(serde_json::json!({
+            "kind":"embedding", "provider":"remote", "model":"vector", "dimensions":32, "combinations":[]
+        })).unwrap());
+        private.providers.insert("remote".into(), serde_json::from_value(serde_json::json!({
+            "type":"openai", "base_url":"https://cloud.invalid/v1", "credential_env":"ALIA_MODEL_UNUSED_FIXTURE"
+        })).unwrap());
+        let blocked = prepare(&private).select_turn(&d, now).err().unwrap();
+        assert_eq!(blocked.excluded["b"], "local_only");
+        private.profiles.get_mut("vector").unwrap().provider = "local".into();
+        assert!(prepare(&private).select_turn(&d, now).is_ok());
+        assert_eq!(
+            prepare(&private)
+                .select_turn(&capped, now)
+                .err()
+                .unwrap()
+                .excluded["b"],
+            "budget_unknown"
+        );
+        capped.max_cost_micros = Some(10 * budget - 1);
+        assert!(held.select_turn(&capped, now).is_err());
+        assert!(
+            held.select_turn(
+                &TurnDemand {
+                    deadline: Some(now),
+                    ..d.clone()
+                },
+                now
+            )
+            .is_err()
+        );
+        let mut revoked = config.clone();
+        revoked.version += 1;
+        revoked.autoflow.enabled = vec!["chat".into()];
+        revoked.autoflow.preferred = None;
+        revoked.autoflow.disabled.push("b".into());
+        admission.updated(&config, &revoked);
+        assert!(held.check_authority().is_err());
+        assert!(held.select_again(&d, now).is_err());
+        assert_eq!(select(&revoked).conversation.profile, "chat");
+    }
+
+    #[test]
+    #[cfg(feature = "llm-gemini")]
+    fn p0_07_conversion_targets_extend_only_after_exact_consent() {
+        let install = Install::new();
+        let mut server = install.config();
+        let mut config: DeploymentConfig = serde_json::from_value(serde_json::json!({
+            "version":1,"conversation":"a","autoflow":{"enabled":["a"]},
+            "providers":{
+                "alpha":{"type":"gemini","base_url":"http://127.0.0.1:1","credential_env":""},
+                "beta":{"type":"gemini","base_url":"http://127.0.0.1:2","credential_env":""}
+            },
+            "profiles":{
+                "a":{"provider":"alpha","model":"A","combinations":["text","multimodal"]},
+                "b":{"provider":"beta","model":"B","combinations":["text"]}
+            }
+        }))
+        .unwrap();
+        let mut publication = GraphPublication::compile(&config).unwrap();
+        let mut graph = graph::templates(&config)["composite"].clone();
+        graph.confirmed = true;
+        publication.active =
+            GraphVersion::compile(&config, graph.clone(), Layout::default()).unwrap();
+        let original = publication.active.conversion_destination.clone();
+        config.publication = Some(publication);
+        server.deployment = config;
+        let manager = DeploymentManager::new(&server, HashMap::new()).unwrap();
+        let actor = Uuid::new_v4();
+        let mut change = AutoFlowChange {
+            expected_version: 1,
+            deployment: manager.status().unwrap().deployment.unwrap(),
+            action: ChangeAction::Enable,
+            ids: vec!["b".into()],
+            digest: None,
+            approved_destinations: vec![],
+        };
+        let preview = manager.preview_autoflow(actor, &change).unwrap();
+        assert!(preview.can_apply);
+        assert_eq!(preview.destinations, ["http://127.0.0.1:2"]);
+        assert!(preview.limited.iter().any(|v| v.contains("summarize")));
+        change.digest = Some(preview.digest);
+        assert!(matches!(
+            manager.apply_autoflow(actor, &change),
+            Err(PublishError::Invalid(_))
+        ));
+        assert_eq!(manager.snapshot().unwrap().version, 1);
+        // Exercise the same commit against a fresh isolated installation.
+        let mut document: toml::Value =
+            toml::from_str(&fs::read_to_string(&install.0).unwrap()).unwrap();
+        document["deployment"] = toml::Value::try_from(&server.deployment).unwrap();
+        fs::write(&install.0, toml::to_string(&document).unwrap()).unwrap();
+        change.approved_destinations = preview.destinations;
+        manager.apply_autoflow(actor, &change).unwrap();
+        let active = install.open().graph_state().unwrap().1.active;
+        assert_eq!(active.graph, graph);
+        assert_ne!(active.conversion_destination, original);
+        assert_eq!(active.plan.bindings["summarize"].candidates, ["a", "b"]);
+        assert_eq!(active.plan.bindings["transcribe"].candidates, ["a"]);
+    }
+
+    #[test]
+    fn p0_08_only_verified_optional_modes_reach_dispatch() {
+        let install = Install::new();
+        let mut config = install.config().deployment;
+        config
+            .autoflow
+            .policies
+            .entry("chat".into())
+            .or_default()
+            .require_evidence = true;
+        let text = evidence::record(
+            &config,
+            "chat",
+            "text",
+            evidence::Source::TrustedAdapter,
+            evidence::State::Confirmed,
+            chrono::Utc::now().timestamp() + 3600,
+        )
+        .unwrap();
+        config.evidence.push(text);
+        let prepared = Arc::new(
+            DeploymentSnapshot::prepare(
+                &config,
+                HashMap::new(),
+                Arc::new(AdmissionState::new(Default::default())),
+            )
+            .unwrap(),
+        );
+        let now = tokio::time::Instant::now();
+        let selected = prepared.select_turn(&TurnDemand::default(), now).unwrap();
+        assert!(!selected.conversation.supports_stream(false));
+        assert!(!selected.conversation.supports_tools(false));
+        assert!(
+            prepared
+                .select_turn(
+                    &TurnDemand {
+                        tools: true,
+                        ..Default::default()
+                    },
+                    now
+                )
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(
+            &prepared.conversation.client,
+            &selected.conversation.client
+        ));
     }
 
     #[test]

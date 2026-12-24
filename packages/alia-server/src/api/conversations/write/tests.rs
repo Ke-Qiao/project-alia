@@ -37,8 +37,7 @@ async fn p1_06_web_queue_expires_at_ingress_deadline_without_a_model_request() {
         tokio::time::sleep(Duration::from_secs(17)).await;
         let text = String::from("queued");
         let input = vec![InputPart::Text { text: text.clone() }];
-        let (access, digest) =
-            Access::authorize(&db, owner, session, &deployment.conversation, &input).await?;
+        let (access, digest) = Access::authorize(&db, owner, session, &deployment, &input).await?;
         let history = access.describe(input)?;
         let parts = access.resolve(&history, false).await?;
         enqueue(&queue, |reply| WebInput {

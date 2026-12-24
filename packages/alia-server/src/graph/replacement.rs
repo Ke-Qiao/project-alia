@@ -1,5 +1,6 @@
 //! Replacement is a pure edit proposal. Preserve the identity of every
 //! boundary edge, never synthesize a compensating conversion outside the cut.
+use super::bindings::{accepts, required_gap};
 use super::{
     CompiledGraph, Diagnostic, Edge, GraphDefinition, Group, Impact, Replacement, compile,
     templates,
@@ -15,48 +16,139 @@ fn impact(item: &str, status: &str, detail: &str) -> Impact {
     }
 }
 
-fn changes(native: bool, plan: &CompiledGraph, config: &DeploymentConfig) -> Vec<Impact> {
-    let profile = &plan.profile;
-    let binding = &config.profiles[profile];
-    let speech = plan.steps.contains_key("tts");
-    let budget = plan.budget;
-    let supports = |key: &str| binding.combinations.iter().any(|s| s == key);
-    // A single media part is the minimum useful request for this comparison.
-    // A tool result must fit on the same allowance as the first answer.
-    let tool_round = |raw: bool| {
-        plan.scope.iter().any(|name| name == "tools")
-            && binding.request.tool_choice.as_deref() != Some("none")
-            && supports(if raw {
-                "multimodal_tools"
-            } else {
-                "text_tools"
-            })
-            && budget >= if raw { 2 } else { 3 }
-    };
-    let tools = if tool_round(native) {
-        if supports("tool_images") {
-            "可申请工具，协议允许回填文字和图片。"
-        } else {
-            "可申请工具，协议只允许回填文字。"
+pub fn can_simplify(plan: &CompiledGraph, config: &DeploymentConfig) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    plan.bindings.get("summarize").is_some_and(|binding| {
+        binding
+            .candidates
+            .iter()
+            .any(|id| accepts(config, id, "mixed", now) && accepts(config, id, "video_audio", now))
+    })
+}
+
+fn destinations(plan: &CompiledGraph, config: &DeploymentConfig) -> String {
+    let mut routes = Vec::new();
+    for (kind, label) in [
+        ("describe_image", "图片描述"),
+        ("describe_video", "视频描述"),
+        ("transcribe", "语音转写"),
+        ("summarize", "派生文字归纳"),
+        ("native", "原件回答"),
+        ("native_text", "纯文字回答"),
+    ] {
+        if let Some(binding) = plan.bindings.get(kind) {
+            let ids = binding
+                .candidates
+                .iter()
+                .map(|id| format!("{id}（{}）", config.profiles[id].provider))
+                .collect::<Vec<_>>();
+            routes.push(format!("{label} → {}", ids.join("、")));
         }
+    }
+    if plan.steps.contains_key("journal") {
+        routes.push("日记只接收转写，保留在本轮内存".into());
+    }
+    if plan.steps.contains_key("tts")
+        && let Some(tts) = &config.tts
+    {
+        routes.push(format!("最终文字 → {tts}"));
+    }
+    routes.join("，")
+}
+
+fn changes(
+    before: &CompiledGraph,
+    after: &CompiledGraph,
+    config: &DeploymentConfig,
+) -> Vec<Impact> {
+    let native = after.steps.contains_key("native");
+    let diary = after.steps.contains_key("journal");
+    let budget = after.budget;
+    let now = chrono::Utc::now().timestamp();
+    let supported = |kind: &str, input: &str| {
+        after
+            .bindings
+            .get(kind)
+            .into_iter()
+            .flat_map(|b| &b.candidates)
+            .filter(|id| accepts(config, id, input, now))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mixed = supported("native", "mixed");
+    let video = supported(
+        if native { "native" } else { "describe_video" },
+        "video_audio",
+    );
+    let audio = supported(if native { "native" } else { "transcribe" }, "audio");
+    let image = supported(if native { "native" } else { "describe_image" }, "image");
+    let office = supported("native", "office");
+    let pdf = supported("native", "pdf");
+    let label = |ids: &[String]| {
+        if ids.is_empty() {
+            "受限，缺少合格部署".into()
+        } else {
+            ids.join("、")
+        }
+    };
+    // Count converter and final model calls against the same ceiling.
+    let tool_round = |plan: &CompiledGraph, images: bool| {
+        let raw = plan.steps.contains_key("native");
+        let service = if raw { "native" } else { "summarize" };
+        let combination = if raw {
+            "multimodal_tools"
+        } else {
+            "text_tools"
+        };
+        plan.scope.iter().any(|name| name == "tools")
+            && plan.budget >= if raw && !diary { 2 } else { 3 }
+            && plan.bindings[service].candidates.iter().any(|id| {
+                let profile = &config.profiles[id];
+                let supports = |name: &str| {
+                    profile.combinations.iter().any(|s| s == name)
+                        && (config
+                            .autoflow
+                            .policies
+                            .get(id)
+                            .is_none_or(|p| !p.require_evidence)
+                            || crate::deployment::evidence::confirmed(config, id, name, now))
+                };
+                profile.request.tool_choice.as_deref() != Some("none")
+                    && supports(combination)
+                    && (!images || supports("tool_images"))
+            })
+    };
+    let tools = if tool_round(after, true) {
+        "可申请工具，协议允许回填文字和图片。"
+    } else if tool_round(after, false) {
+        "可申请工具，协议只允许回填文字。"
     } else {
         "无法保证工具续轮，范围、组合声明或累计预算不支持。"
     };
-    let scope = if plan.scope.is_empty() {
+    let scope = if after.scope.is_empty() {
         "无".into()
     } else {
-        plan.scope.join("、")
+        after.scope.join("、")
     };
     let media = if native { "preserve" } else { "convert" };
     vec![
         impact(
             "原始部件",
-            media,
-            if native {
-                "原件直接进入模型，无独立描述或转写。"
+            if image.is_empty() || audio.is_empty() {
+                "loss"
             } else {
-                "仅对出现的图片、视频、语音逐件转换，归纳只见派生文字。"
+                media
             },
+            &format!(
+                "图片 → {}。语音 → {}。{}",
+                label(&image),
+                label(&audio),
+                if native {
+                    "回答直接接收原件。"
+                } else {
+                    "逐件转换，归纳只见派生文字。"
+                }
+            ),
         ),
         impact(
             "部件顺序",
@@ -64,46 +156,81 @@ fn changes(native: bool, plan: &CompiledGraph, config: &DeploymentConfig) -> Vec
             "保留原始序号与重复文字，不按坐标或完成时间重排。",
         ),
         impact(
-            "视频时序和音轨",
-            media,
-            if native {
-                "保留 MP4 与同步音轨，缺少音轨时拒绝。"
+            "图文与原声混排",
+            if native && mixed.is_empty() {
+                "loss"
             } else {
-                "描述步骤读取完整视频及音轨，归纳阶段不再接收时间序列。"
+                media
             },
+            &if native {
+                format!(
+                    "可整组接收 → {}。没有同一合格部署时拒绝整轮，不拆发。",
+                    label(&mixed)
+                )
+            } else {
+                "按已确认的转换分支处理，回答不再接收混排原件。".into()
+            },
+        ),
+        impact(
+            "视频时序和音轨",
+            if video.is_empty() { "loss" } else { media },
+            &format!(
+                "带声视频 → {}。{}",
+                label(&video),
+                if native {
+                    "保留视频原件和同步音轨。"
+                } else {
+                    "描述步骤读取完整视频及音轨，归纳只读描述。"
+                }
+            ),
         ),
         impact(
             "文档结构",
-            if native { "preserve" } else { "loss" },
-            if native && supports("office_documents") {
-                "已声明 PDF、DOCX 和 ODT 原件输入。"
-            } else if native {
-                "可发送 PDF 原件。当前部署未声明 DOCX 和 ODT 输入。"
+            if native && !office.is_empty() && !pdf.is_empty() {
+                "preserve"
             } else {
-                "复合图拒绝文档，不能将文档转写为文字。"
+                "loss"
+            },
+            &if native {
+                format!("PDF → {}。DOCX 和 ODT → {}。", label(&pdf), label(&office))
+            } else {
+                "复合图拒绝文档，不能将文档转写为文字。".into()
             },
         ),
-        impact(
-            "独立转写",
-            if native { "loss" } else { "convert" },
-            if native {
-                "不再产生单独的描述或转写，依赖它们的下游必须先断开。"
-            } else {
-                "语音转写为带来源的文字，仅用于本次归纳。"
-            },
-        ),
+        if diary {
+            impact(
+                "独立转写",
+                "preserve",
+                "转写到日记的连线和绑定保留，每段录音仍只转写一次。",
+            )
+        } else if native {
+            impact("独立转写", "loss", "不再产生单独的描述或转写。")
+        } else {
+            impact(
+                "独立转写",
+                "convert",
+                "语音转写为带来源的文字，仅用于本次归纳。",
+            )
+        },
         impact(
             "输入音色",
-            if native { "preserve" } else { "loss" },
-            if native {
-                "模型直接接收原声与环境声。"
+            if native && !audio.is_empty() {
+                "preserve"
             } else {
-                "归纳阶段没有原声音色，环境声不能由文字还原。"
+                "loss"
+            },
+            if native && !audio.is_empty() {
+                "回答模型直接接收原声与环境声。"
+            } else {
+                "回答阶段无法保留原始音色。不会自动改用转写。"
             },
         ),
         impact(
             "工具结果",
-            if tool_round(!native) && !tool_round(native) {
+            if [true, false]
+                .into_iter()
+                .any(|images| tool_round(before, images) && !tool_round(after, images))
+            {
                 "loss"
             } else {
                 "preserve"
@@ -115,7 +242,7 @@ fn changes(native: bool, plan: &CompiledGraph, config: &DeploymentConfig) -> Vec
         impact(
             "可中断性",
             "preserve",
-            if speech {
+            if after.steps.contains_key("tts") {
                 "保留显式 TTS 和交付门控，停止后禁止恢复旧输出。"
             } else {
                 "只交付最终文字，仍由宿主处理取消与撤权。"
@@ -125,12 +252,9 @@ fn changes(native: bool, plan: &CompiledGraph, config: &DeploymentConfig) -> Vec
             "外发对象",
             media,
             &format!(
-                "使用同一部署 {profile}。{}",
-                if native {
-                    "直接发送有序原件。"
-                } else {
-                    "每件原件独立发送，随后另发文字给归纳步骤。"
-                }
+                "当前候选为{}。替换后候选为{}。每个步骤只选一个合格目标。",
+                destinations(before, config),
+                destinations(after, config)
             ),
         ),
         impact(
@@ -138,7 +262,9 @@ fn changes(native: bool, plan: &CompiledGraph, config: &DeploymentConfig) -> Vec
             media,
             &format!(
                 "累计上限 {budget} 次。{}实际耗时以运行记录为准。",
-                if native {
+                if diary {
+                    "每段录音转写一次，主回答一次，共用预算。"
+                } else if native {
                     "无工具直答请求一次。"
                 } else {
                     "每个媒体部件一次转换，再请求一次归纳。"
@@ -214,7 +340,9 @@ pub fn replacement(
         Ok(plan) => plan,
         Err(diagnostics) => return blocked(diagnostics, vec![]),
     };
-    let native = target == "native";
+    let answer_only = target == "answer";
+    let native = target == "native" || answer_only;
+    let target = if answer_only { "native" } else { target };
     if selected.is_empty()
         || selected.len() > graph.nodes.len() + graph.groups.len()
         || !matches!(
@@ -249,10 +377,48 @@ pub fn replacement(
         .filter(|n| inside(&n.kind))
         .map(|n| n.id.clone())
         .collect::<BTreeSet<_>>();
-    let impacts = changes(native, &compiled, config);
+    let impacts = vec![];
     if chosen != expected {
         return blocked(selection_error(), impacts);
     }
+    let Some(source) = graph
+        .nodes
+        .iter()
+        .find(|n| n.kind == if native { "summarize" } else { "native" })
+    else {
+        return blocked(selection_error(), impacts);
+    };
+    if source.text_only.is_some() {
+        return blocked(
+            vec![Diagnostic::new(
+                "text_branch",
+                &source.id,
+                "text_only",
+                "保留纯文字分支",
+                "当前目标没有对应分支",
+                "请先检查独立文字分支，再明确合并绑定",
+            )],
+            impacts,
+        );
+    }
+    let has_diary = compiled.steps.contains_key("journal");
+    if has_diary && !answer_only {
+        return blocked(
+            vec![Diagnostic::new(
+                "required_transcript",
+                &compiled.steps["journal"],
+                "transcript",
+                "独立语音转写",
+                "日记仍在使用转写结果",
+                "保留这条连线，选择仅替换回答分支",
+            )],
+            impacts,
+        );
+    }
+    let transcript = graph
+        .nodes
+        .iter()
+        .find(|n| has_diary && n.kind == "transcribe");
     // A partially overlapping group has no unambiguous replacement parent.
     if let Some(group) = graph.groups.iter().find(|g| {
         let region = &expanded[&g.id];
@@ -271,16 +437,19 @@ pub fn replacement(
         );
     }
     let mut candidate = graph.clone();
+    let retained = |id: &str| transcript.is_some_and(|t| t.id == id);
     let removed = expanded
         .iter()
-        .filter(|(_, members)| members.is_subset(&chosen))
+        .filter(|(_, members)| members.is_subset(&chosen) && !members.iter().any(|id| retained(id)))
         .map(|(id, _)| id.clone())
         .collect::<BTreeSet<_>>();
-    candidate.nodes.retain(|n| !chosen.contains(&n.id));
+    candidate
+        .nodes
+        .retain(|n| retained(&n.id) || !chosen.contains(&n.id));
     candidate.groups.retain(|g| !removed.contains(&g.id));
     candidate
         .edges
-        .retain(|e| !chosen.contains(&e.from) || !chosen.contains(&e.to));
+        .retain(|e| retained(&e.to) || !chosen.contains(&e.from) || !chosen.contains(&e.to));
     // Do not give a new operation an old node or group ID. Editors key
     // positions and annotations by ID and must not silently copy them.
     let mut used = expanded
@@ -295,8 +464,11 @@ pub fn replacement(
         }
         let mut new = node.clone();
         new.id = fresh(&node.kind, &mut used);
-        if new.profile.is_some() {
-            new.profile = Some(compiled.profile.clone());
+        if new.auto {
+            new.profile.clone_from(&source.profile);
+            new.auto = source.auto;
+            new.candidates.clone_from(&source.candidates);
+            new.preferred.clone_from(&source.preferred);
         }
         renamed.insert(node.id.clone(), new.id.clone());
         candidate.nodes.push(new);
@@ -316,12 +488,24 @@ pub fn replacement(
     for group in &mut candidate.groups {
         if group.members.iter().any(|m| removed.contains(m)) {
             group.members.retain(|m| !removed.contains(m));
-            group.members.push(parent_member.clone());
+            if !has_diary
+                || expanded[&group.id].contains(&source.id)
+                    && group
+                        .members
+                        .iter()
+                        .all(|m| !expanded[m].contains(&source.id))
+            {
+                group.members.push(parent_member.clone());
+            }
         }
     }
     let mut mapping = Vec::new();
     for edge in &mut candidate.edges {
-        if chosen.contains(&edge.from) && edge.out == "text" {
+        if retained(&edge.to) {
+            edge.from.clone_from(&graph.entry);
+        } else if retained(&edge.from) {
+            // The journal is an external consumer. Its edge is unchanged.
+        } else if chosen.contains(&edge.from) && edge.out == "text" {
             edge.from = last.clone();
         } else if chosen.contains(&edge.to) {
             edge.to = match edge.input.as_str() {
@@ -334,7 +518,7 @@ pub fn replacement(
         }
         mapping.push(edge.clone());
     }
-    if mapping.len() != 4 {
+    if mapping.len() != if has_diary { 7 } else { 4 } {
         return blocked(selection_error(), impacts);
     }
     for edge in &templates[target].edges {
@@ -347,9 +531,14 @@ pub fn replacement(
             });
         }
     }
-    candidate.confirmed = !native && graph.confirmed;
-    if let Err(diagnostics) = compile(&candidate, config) {
-        return blocked(diagnostics, impacts);
+    candidate.confirmed = (!native || has_diary) && graph.confirmed;
+    let after = match compile(&candidate, config) {
+        Ok(plan) => plan,
+        Err(diagnostics) => return blocked(diagnostics, impacts),
+    };
+    let impacts = changes(&compiled, &after, config);
+    if let Some(diagnostic) = required_gap(config, &after) {
+        return blocked(vec![diagnostic], impacts);
     }
     Replacement {
         graph: Some(candidate),

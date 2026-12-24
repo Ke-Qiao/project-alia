@@ -53,6 +53,8 @@ pub struct GraphEvent {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     source_ordinal: Option<u64>,
+    deployment_id: Option<String>,
+    model: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -60,12 +62,24 @@ pub struct GraphReplay {
     version: u64,
     generation: Uuid,
     graph: TraceGraph,
+    selection: Option<ReplaySelection>,
+    conversion_selections: Vec<ReplaySelection>,
     events: Vec<GraphEvent>,
     presented_frames: Option<i64>,
     submitted_frames: Option<i64>,
     model_requests: Option<i64>,
     dispatched: Option<i64>,
     completed: Option<i64>,
+}
+
+/// Owner-visible facts recorded at admission. Do not deserialize the candidate
+/// set, rejection map, permissions or endpoint addresses into a replay.
+#[derive(Deserialize, Serialize, ToSchema)]
+pub struct ReplaySelection {
+    node: String,
+    selected: String,
+    reason: String,
+    retries: u32,
 }
 
 #[utoipa::path(get,path="/api/v1/graphs/turns",operation_id="list_graph_turns",tag="graphs",security(("bearer"=[])),
@@ -105,6 +119,8 @@ fn event(at: DateTime<Utc>, phase: &str, path: Option<String>) -> GraphEvent {
         input_tokens: None,
         output_tokens: None,
         source_ordinal: None,
+        deployment_id: None,
+        model: None,
     }
 }
 fn endpoint(path: &str) -> &str {
@@ -156,6 +172,14 @@ impl TraceGraph {
                 path("scope"),
             ),
             "turn_interrupted" => event(at, "interrupted", None),
+            "journal_consumed" if self.steps.contains_key("journal") => {
+                let mut e = event(at, "journal_consumed", path("journal"));
+                e.source_ordinal = payload["source_ordinals"]
+                    .as_array()
+                    .and_then(|parts| parts.first())
+                    .and_then(Value::as_u64);
+                e
+            }
             "tts_call" => event(at, "synthesis", path("tts")),
             "generation_finished"
                 if matches!(
@@ -177,10 +201,14 @@ impl TraceGraph {
                 e.input_tokens = payload["input_tokens"].as_u64();
                 e.output_tokens = payload["output_tokens"].as_u64();
                 e.source_ordinal = payload["source_ordinal"].as_u64();
+                if node.is_some() {
+                    e.deployment_id = payload["deployment_id"].as_str().map(str::to_owned);
+                    e.model = payload["model"].as_str().map(str::to_owned);
+                }
                 let terminal = match payload["terminal"].as_str() {
                     Some(
                         t @ ("completed" | "tool_proposal" | "cancelled" | "failed"
-                        | "rate_limited"),
+                        | "rate_limited" | "timeout"),
                     ) => t,
                     _ => "unknown",
                 };
@@ -217,7 +245,12 @@ impl TraceGraph {
                         return payload["declared_tools"].as_u64().unwrap_or(0) > 0;
                     }
                     if edge.input == "admit" {
-                        return first || joining;
+                        return first
+                            || joining
+                            || (self.steps.get("native").is_some_and(|p| p == node)
+                                && !events.iter().any(|e| {
+                                    e.phase == "model" && e.path.as_deref() == Some(node)
+                                }));
                     }
                     if self.mode == "live" && edge.from == self.entry {
                         return payload["sent_ports"]
@@ -271,7 +304,7 @@ pub async fn get_graph_replay(
         .await?;
     let params = || [session.into(), turn.into(), auth.id.into()];
     let row=db.query_one(Statement::from_sql_and_values(Postgres,
-        "SELECT e.payload->'graph' AS topology,(e.payload->>'deployment_version')::bigint AS version,
+        "SELECT e.payload->'graph' AS topology,e.payload->'selection' AS selection,e.payload->'conversion_selections' AS conversions,(e.payload->>'deployment_version')::bigint AS version,
          (e.payload->>'model_generation')::uuid AS generation,a.presented_frames,a.submitted_frames,a.model_requests,
          a.dispatched_count,a.succeeded_count,a.history_committed_at
          FROM conversation_events e JOIN chat_sessions s ON s.id=e.session_id
@@ -282,6 +315,13 @@ pub async fn get_graph_replay(
     let missing = || AppError::NotFound("Graph evidence unavailable".into());
     let graph: TraceGraph =
         serde_json::from_value(row.try_get("", "topology")?).map_err(|_| missing())?;
+    let selection = row
+        .try_get::<Option<Value>>("", "selection")?
+        .and_then(|value| serde_json::from_value::<ReplaySelection>(value).ok());
+    let conversion_selections = row
+        .try_get::<Option<Value>>("", "conversions")?
+        .and_then(|value| serde_json::from_value::<Vec<ReplaySelection>>(value).ok())
+        .unwrap_or_default();
     let mut events = Vec::new();
     for entry in db.query_all(Statement::from_sql_and_values(Postgres,
         "SELECT event_type,created_at,payload FROM conversation_events WHERE session_id=$1 AND turn_id=$2 ORDER BY sequence LIMIT 512",
@@ -339,6 +379,8 @@ pub async fn get_graph_replay(
         version: row.try_get::<i64>("", "version")? as u64,
         generation: row.try_get("", "generation")?,
         graph,
+        selection,
+        conversion_selections,
         events,
         presented_frames: row.try_get("", "presented_frames")?,
         submitted_frames: row.try_get("", "submitted_frames")?,

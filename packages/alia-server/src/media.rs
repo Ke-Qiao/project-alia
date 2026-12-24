@@ -234,6 +234,75 @@ pub(crate) fn target(binding: &crate::deployment::ModelBinding) -> String {
     ))
 }
 
+pub(crate) fn destination(
+    snapshot: &crate::deployment::DeploymentSnapshot,
+    binding: &crate::deployment::ModelBinding,
+) -> String {
+    // The selector can narrow incidental capabilities (e.g. streaming).
+    // Identity is the originally authorized deployment of this generation.
+    let published = snapshot
+        .models
+        .get(&binding.profile)
+        .filter(|model| model.generation == binding.generation)
+        .map_or(binding, |model| model.as_ref());
+    fingerprint(&(
+        &binding.profile,
+        snapshot.media_revision(&binding.profile),
+        &binding.protocol,
+        &binding.endpoint,
+        &binding.model,
+        &binding.credential_env,
+        &published.combinations,
+    ))
+}
+
+/// A media grant is limited to the immutable transports on the published
+/// media path. Text-only branches and background profiles cannot consume it.
+pub(crate) fn recipients(snapshot: &crate::deployment::DeploymentSnapshot) -> Vec<String> {
+    let Some(graph) = &snapshot.graph else {
+        return vec![destination(snapshot, &snapshot.conversation)];
+    };
+    let mut targets = graph
+        .bindings
+        .iter()
+        .filter(|(kind, _)| {
+            matches!(
+                kind.as_str(),
+                "native" | "transcribe" | "describe_image" | "describe_video"
+            )
+        })
+        .flat_map(|(_, binding)| &binding.candidates)
+        .filter_map(|id| snapshot.models.get(id))
+        .map(|model| destination(snapshot, model))
+        .collect::<Vec<_>>();
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+/// Converted text goes only to an explicitly connected summarizer. These
+/// grants never authorize a model to receive original bytes.
+pub(crate) fn summarizers(snapshot: &crate::deployment::DeploymentSnapshot) -> Vec<String> {
+    snapshot
+        .graph
+        .as_ref()
+        .and_then(|g| g.bindings.get("summarize"))
+        .into_iter()
+        .flat_map(|b| &b.candidates)
+        .filter_map(|id| snapshot.models.get(id))
+        .map(|model| destination(snapshot, model))
+        .collect()
+}
+
+/// The original versioned key remains valid only for its own generation.
+/// New objects also retain the exact approved recipients across edits to
+/// unrelated graph nodes, soft preferences and saved-only profiles.
+pub(crate) fn media_grants(snapshot: &crate::deployment::DeploymentSnapshot) -> Vec<String> {
+    let mut grants = recipients(snapshot);
+    grants.push(target(&snapshot.conversation));
+    grants
+}
+
 pub(crate) fn check_native_ranges(parts: &[NativePart]) -> Result<()> {
     for part in parts {
         match part {

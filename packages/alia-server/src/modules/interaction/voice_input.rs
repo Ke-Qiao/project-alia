@@ -292,6 +292,10 @@ impl VoiceAudio {
         Ok(())
     }
 
+    pub(crate) fn wav_bytes(&self) -> usize {
+        44 + self.clip.bytes()
+    }
+
     pub(crate) fn facts(&self) -> Value {
         let mut offset = 0;
         let intervals = self

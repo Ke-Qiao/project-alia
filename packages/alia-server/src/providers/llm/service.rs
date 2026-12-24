@@ -178,6 +178,13 @@ impl LlmService {
         })
     }
 
+    pub(crate) fn check_credential(&self) -> Result<()> {
+        if let Some(config) = &self.config {
+            config.credential.check()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_active(&self) -> Result<()> {
         Self::check_instance(&self.stopped, self.config.as_deref())
     }
@@ -413,6 +420,7 @@ impl LlmService {
         let (model, mut step) = self.request_model(&mut request, false)?;
         let response = tokio::time::timeout_at(step.deadline(MODEL_TIMEOUT), model.call(request))
             .await
+            .inspect_err(|_| step.timed_out())
             .context("model deadline exceeded")?
             .inspect_err(|error| observe_provider_error(&mut step, error))?;
         self.check_active()?;
@@ -427,6 +435,23 @@ impl LlmService {
         crate::media::recheck().await?;
         let (model, step) = self.request_model(&mut request, true)?;
         Ok((model.stream(request)?, step))
+    }
+
+    /// Only the authorized evidence verifier supplies these synthetic inputs.
+    pub(crate) async fn synthetic_probe(&self, prompt: &str) -> Result<(String, Option<f64>)> {
+        let response = self
+            .completion(text_request(&[ChatMessage::new("user", prompt)])?)
+            .await?;
+        Ok((
+            response.text(),
+            response.usage.cost.as_ref().map(|cost| cost.total),
+        ))
+    }
+
+    /// A stopped local instance has made no request. Changed credentials are
+    /// intentionally excluded from this signal and always fail authorization.
+    pub(crate) fn stopped_locally(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 
     pub async fn text(&self, messages: &[ChatMessage]) -> Result<String> {
@@ -445,7 +470,7 @@ impl LlmService {
             let mut bytes = 0usize;
             loop {
                 Self::check_instance(&stopped, config.as_deref())?;
-                let Some(item) = tokio::time::timeout_at(deadline, stream.next()).await.context("model deadline exceeded")? else { break; };
+                let Some(item) = tokio::time::timeout_at(deadline, stream.next()).await.inspect_err(|_| step.timed_out()).context("model deadline exceeded")? else { break; };
                 Self::check_instance(&stopped, config.as_deref())?;
                 step.first_event();
                 match item.inspect_err(|error| observe_provider_error(&mut step, error))? {
@@ -459,7 +484,7 @@ impl LlmService {
                     _ => {}
                 }
             }
-            let response = tokio::time::timeout_at(deadline, stream.finish()).await.context("model deadline exceeded")?.inspect_err(|error| observe_provider_error(&mut step, error))?;
+            let response = tokio::time::timeout_at(deadline, stream.finish()).await.inspect_err(|_| step.timed_out()).context("model deadline exceeded")?.inspect_err(|error| observe_provider_error(&mut step, error))?;
             Self::check_instance(&stopped, config.as_deref())?;
             finish_step(&mut step, &response, false)?;
         }))
@@ -473,6 +498,7 @@ impl LlmService {
         let deadline = step.deadline(MODEL_TIMEOUT);
         while let Some(item) = tokio::time::timeout_at(deadline, stream.next())
             .await
+            .inspect_err(|_| step.timed_out())
             .context("model deadline exceeded")?
         {
             self.check_active()?;
@@ -486,6 +512,7 @@ impl LlmService {
         }
         let response = tokio::time::timeout_at(deadline, stream.finish())
             .await
+            .inspect_err(|_| step.timed_out())
             .context("model deadline exceeded")?
             .inspect_err(|error| observe_provider_error(&mut step, error))?;
         self.check_active()?;
@@ -699,6 +726,11 @@ fn observe_provider_error(step: &mut Step, error: &rig_core::ProviderError) {
         .is_some_and(|status| status.as_u16() == 429)
     {
         step.rate_limited();
+    } else if error
+        .provider_response_status()
+        .is_some_and(|s| matches!(s.as_u16(), 408 | 504))
+    {
+        step.timed_out();
     }
 }
 

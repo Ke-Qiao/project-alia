@@ -154,7 +154,7 @@ combination="manual_av_image_text_audio"
 
 fn select_profile(graph: &mut Value, id: &str) {
     for node in graph["nodes"].as_array_mut().unwrap() {
-        if node["profile"].is_string() {
+        if node["auto"] == true || node["profile"].is_string() {
             node["profile"] = json!(id);
         }
     }

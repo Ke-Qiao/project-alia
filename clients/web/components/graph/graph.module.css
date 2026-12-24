@@ -63,6 +63,10 @@
 .inspector section { display: flex; flex-direction: column; gap: 9px; padding: 14px; }
 .inspector section + section { border-top: 1px solid var(--border); }
 .inspector label { min-width: 0; }
+.binding { display: grid; gap: 7px; min-width: 0; border: 1px solid var(--border); padding: 7px 9px; border-radius: 8px; }
+.binding legend { font-size: 12px; font-weight: 600; }
+.binding summary { cursor: pointer; }
+.binding details { font-size: 12px; }
 .inspector label :where(select, input[type=text]) { display: block; width: 100%; margin-top: 4px; }
 .inline input { width: 74px; }
 .check { display: flex; align-items: flex-start; gap: 7px; font-size: 13px; font-weight: normal; }

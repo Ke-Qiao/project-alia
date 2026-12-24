@@ -22,6 +22,8 @@ pub(super) struct VoiceTurn {
     /// Acquired once at ingress, before materializing context. Cloned streams
     /// and tool continuations retain the same immutable generation.
     pub(super) deployment: Option<Arc<crate::deployment::DeploymentSnapshot>>,
+    /// Each explicitly connected converter has one binding for the whole turn.
+    pub(super) converters: super::admission::Converters,
     /// Response audit identity; live session ownership is in voice_scope.
     pub(super) id: Uuid,
     pub(super) response_id: Arc<std::sync::OnceLock<Uuid>>,
@@ -46,6 +48,7 @@ pub(super) struct VoiceTurn {
 
 #[derive(Debug, Default)]
 pub(super) struct TurnContext {
+    pub(super) journal: Vec<(usize, String)>,
     pub(super) skill_catalog: Option<Arc<super::skills::SkillCatalog>>,
     pub(super) tool_work: super::tools::ToolWork,
     pub(super) tool_rounds: usize,
@@ -197,21 +200,26 @@ impl VoiceTurn {
             live.generation() == binding.generation,
             "Live deployment changed"
         );
+        if let Some(snapshot) = self.deployment.as_ref()
+            && snapshot.decision.as_ref().is_some_and(|d| d.node == "live")
+        {
+            snapshot.check_authority()?;
+        }
         binding.check_active()?;
         Ok(Some(binding))
     }
 
     pub(super) fn model(&self) -> anyhow::Result<&crate::deployment::ModelBinding> {
-        let binding = self
+        let deployment = self
             .deployment
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("turn has no admitted deployment"))?
-            .conversation
-            .as_ref();
+            .ok_or_else(|| anyhow::anyhow!("turn has no admitted deployment"))?;
+        let binding = deployment.conversation.as_ref();
         let check = self.live_binding().and_then(|live| {
             if live.is_some() {
                 Ok(())
             } else {
+                deployment.check_authority()?;
                 binding.check_active()
             }
         });
@@ -280,6 +288,7 @@ impl VoiceTurn {
             live: None,
             native_reply: Arc::default(),
             deployment: None,
+            converters: Default::default(),
             response_id: Arc::default(),
             output_channel: None,
             output: None,

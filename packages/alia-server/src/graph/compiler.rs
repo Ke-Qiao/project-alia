@@ -2,7 +2,8 @@ use super::{
     CompiledGraph, Diagnostic, GraphDefinition, Layout, Node, NodeSpec, catalog, validate_draft,
     validation::paths,
 };
-use crate::config::{DeploymentConfig, LlmProfileKind};
+use super::{NodeBinding, bindings::bind};
+use crate::config::DeploymentConfig;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -67,6 +68,13 @@ fn topology(graph: &GraphDefinition, nodes: &Nodes<'_>, path: &Paths) -> Diagnos
         return errors;
     }
     let mut reachable = BTreeSet::from([graph.result.as_str()]);
+    reachable.extend(
+        graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "journal")
+            .map(|n| n.id.as_str()),
+    );
     for id in order.into_iter().rev() {
         if !reachable.contains(id) {
             errors.push(Diagnostic::new(
@@ -212,129 +220,23 @@ fn wiring(graph: &GraphDefinition, specs: &BTreeMap<&str, &NodeSpec>, path: &Pat
     errors
 }
 
-fn bind(
-    by_kind: &Nodes<'_>,
-    path: &Paths,
-    config: &DeploymentConfig,
-) -> Result<String, Diagnostics> {
-    if config.validate().is_err() {
-        return Err(vec![Diagnostic::new(
-            "deployment",
-            "graph",
-            "profile",
-            "通过验证的部署快照",
-            "部署无效",
-            "先校验模型、协议与组合声明",
-        )]);
-    }
-    if let Some(model) = by_kind.get("live") {
-        let Some(live) = &config.live else {
-            return Err(vec![Diagnostic::new(
-                "live_unavailable",
-                &path[&model.id],
-                "profile",
-                "已验证的 Live 会话",
-                "缺少部署",
-                "配置独立的实时视听协议与授权",
-            )]);
-        };
-        if model.profile.as_ref().is_some_and(|p| p != &live.provider) {
-            return Err(vec![Diagnostic::new(
-                "live_binding",
-                &path[&model.id],
-                "profile",
-                "当前 Live 提供方",
-                "绑定不匹配",
-                "使用已验证的 Live 部署",
-            )]);
-        }
-        return Ok(live.provider.clone());
-    }
-    let model = by_kind
-        .get("summarize")
-        .or_else(|| by_kind.get("native"))
-        .ok_or_else(|| {
-            vec![Diagnostic::new(
-                "missing_model",
-                "graph",
-                "result",
-                "可执行的对话模型",
-                "无模型",
-                "接入原生模型或完整的复合子图",
-            )]
-        })?;
-    let profile = model.profile.as_ref().unwrap_or(&config.conversation);
-    let Some(binding) = config
-        .profiles
-        .get(profile)
-        .filter(|p| p.kind == LlmProfileKind::Chat)
-    else {
-        return Err(vec![Diagnostic::new(
-            "chat_profile",
-            &path[&model.id],
-            "profile",
-            "已验证的对话配置",
-            "缺少配置或类型不符",
-            "选择部署中的对话模型",
-        )]);
-    };
-    if by_kind.contains_key("summarize") {
-        for (_, kind, _, _, _) in super::catalog::CONVERSIONS {
-            let Some(converter) = by_kind.get(kind) else {
-                return Err(vec![Diagnostic::new(
-                    "missing_converter",
-                    &path[&model.id],
-                    "parts",
-                    kind,
-                    "缺少转换节点",
-                    "补齐转换步骤，禁止隐式回退",
-                )]);
-            };
-            if converter.profile.as_ref().unwrap_or(&config.conversation) != profile {
-                return Err(vec![Diagnostic::new(
-                    "egress_changed",
-                    &path[&converter.id],
-                    "profile",
-                    "与归纳相同的已授权部署",
-                    "外发对象不同",
-                    "为所有步骤选择同一部署并重新确认转换",
-                )]);
-            }
-            if !binding.combinations.iter().any(|s| s == "multimodal") {
-                return Err(vec![Diagnostic::new(
-                    "multimodal_required",
-                    &path[&converter.id],
-                    "profile",
-                    "已验证的 multimodal 组合",
-                    "未获准直接接收原件",
-                    "选择已验证的多模态部署，不能隐式转写或抽帧",
-                )]);
-            }
-        }
-    }
-    if let Some(tts) = by_kind.get("tts")
-        && config.tts.is_none()
-    {
-        return Err(vec![Diagnostic::new(
-            "tts_unavailable",
-            &path[&tts.id],
-            "audio",
-            "已配置的合成服务",
-            "未配置",
-            "配置 TTS 或直接交付文字",
-        )]);
-    }
-    Ok(profile.clone())
-}
-
 fn digest(
     graph: &GraphDefinition,
     config: &DeploymentConfig,
     profile: &str,
     specs: &BTreeMap<&str, &NodeSpec>,
+    bindings: &BTreeMap<String, NodeBinding>,
 ) -> Result<String, Diagnostics> {
     let mut canonical = graph.clone();
-    canonical.confirmed &= canonical.nodes.iter().any(|n| n.kind == "summarize");
+    let legacy = config.autoflow.empty()
+        && canonical
+            .nodes
+            .iter()
+            .all(|n| !n.auto && n.text_only.is_none() && n.kind != "journal");
+    canonical.confirmed &= canonical
+        .nodes
+        .iter()
+        .any(|n| matches!(n.kind.as_str(), "summarize" | "journal"));
     canonical.nodes.sort_by(|a, b| a.id.cmp(&b.id));
     canonical.edges.sort_by(|a, b| a.id.cmp(&b.id));
     canonical.groups.sort_by(|a, b| a.id.cmp(&b.id));
@@ -343,12 +245,13 @@ fn digest(
     }
     for node in &mut canonical.nodes {
         node.scope.sort();
-        if specs[node.id.as_str()].accepts_profile || node.kind == "live" {
+        if legacy && specs[node.id.as_str()].accepts_profile {
             node.profile = Some(profile.into());
         }
     }
     let mut deployment = config.clone();
     deployment.publication = None;
+    deployment.evidence.clear();
     deployment.version = 1;
     deployment.conversation = if canonical.nodes.iter().any(|n| n.kind == "live") {
         String::new()
@@ -358,7 +261,39 @@ fn digest(
     for value in deployment.profiles.values_mut() {
         value.combinations.sort();
     }
-    let bytes = serde_json::to_vec(&(COMPILER, canonical, deployment)).map_err(|_| {
+    // Only executable policy and destinations affect the plan. Saving a
+    // directory entry or evidence must not change the active digest.
+    let bytes = if legacy {
+        serde_json::to_vec(&(COMPILER, canonical, deployment))
+    } else {
+        let ids = bindings
+            .values()
+            .flat_map(|b| b.candidates.iter())
+            .collect::<BTreeSet<_>>();
+        let live = bindings.contains_key("live");
+        deployment
+            .profiles
+            .retain(|id, _| !live && ids.contains(id));
+        deployment.providers.retain(|id, _| {
+            if live {
+                ids.contains(id)
+            } else {
+                deployment.profiles.values().any(|p| &p.provider == id)
+            }
+        });
+        deployment.live = deployment
+            .live
+            .filter(|l| live && ids.contains(&l.provider));
+        let policy = &mut deployment.autoflow;
+        policy.live.retain(|l| live && ids.contains(&l.provider));
+        policy.enabled.clear();
+        policy.disabled.clear();
+        policy.preferred = None;
+        policy.policies.retain(|id, _| ids.contains(id));
+        policy.synthesis.clear();
+        serde_json::to_vec(&("alia.graph.v2", canonical, deployment, bindings))
+    }
+    .map_err(|_| {
         vec![Diagnostic::new(
             "digest",
             "graph",
@@ -414,7 +349,13 @@ pub fn compile(
                 "删除重复节点或多余的提交者",
             ));
         }
-        if node.profile.is_some() && !spec.accepts_profile && node.kind != "live" {
+        if (!spec.accepts_profile
+            && (node.profile.is_some()
+                || node.auto
+                || node.preferred.is_some()
+                || !node.candidates.is_empty()))
+            || (node.text_only.is_some() && node.kind != "native")
+        {
             errors.push(Diagnostic::new(
                 "invalid_parameter",
                 path,
@@ -445,6 +386,42 @@ pub fn compile(
     }
     let live = by_kind.contains_key("live");
     let composite = by_kind.contains_key("summarize");
+    let diary = by_kind.contains_key("journal");
+    // The optional audio tap is reserved for explicit native + journal
+    // wiring. Never feed a composite conversion from a second ingress.
+    if let Some(transcribe) = by_kind.get("transcribe") {
+        let source = if composite { "split" } else { "turn" };
+        if (!composite && (!diary || !by_kind.contains_key("native")))
+            || graph.edges.iter().any(|e| {
+                e.to == transcribe.id && nodes.get(e.from.as_str()).is_none_or(|n| n.kind != source)
+            })
+        {
+            errors.push(Diagnostic::new(
+                "transcript_source",
+                &paths[&transcribe.id],
+                "audio",
+                source,
+                "来源不匹配",
+                "让录音和触发条件来自同一入口，并保留日记的转写步骤",
+            ));
+        }
+    }
+    if let Some(journal) = by_kind.get("journal")
+        && (!by_kind.contains_key("transcribe")
+            || !graph
+                .edges
+                .iter()
+                .any(|e| e.to == journal.id && e.input == "transcript"))
+    {
+        errors.push(Diagnostic::new(
+            "required_transcript",
+            &paths[&journal.id],
+            "transcript",
+            "独立语音转写",
+            "缺少转写",
+            "保留转写到日记的连线，或仅替换回答分支",
+        ));
+    }
     let expected_entry = if live { "session" } else { "turn" };
     for (field, id, kind) in [
         ("entry", &graph.entry, expected_entry),
@@ -463,20 +440,24 @@ pub fn compile(
     }
     errors.extend(topology(graph, &nodes, &paths));
     errors.extend(wiring(graph, &specs, &paths));
-    if !(if composite { 2 } else { 1 }..=MAX_REQUESTS).contains(&graph.budget) {
+    if !(if composite || diary { 2 } else { 1 }..=MAX_REQUESTS).contains(&graph.budget) {
         errors.push(Diagnostic::new(
             "request_budget",
             "graph",
             "budget",
-            if composite { "2–16" } else { "1–16" },
+            if composite || diary {
+                "2–16"
+            } else {
+                "1–16"
+            },
             &graph.budget.to_string(),
             "设置累计请求上限，包含逐件转换、归纳、重试和工具续轮",
         ));
     }
-    if composite && !graph.confirmed {
+    if (composite || diary) && !graph.confirmed {
         errors.push(Diagnostic::new(
             "conversion_confirmation",
-            &paths[&by_kind["summarize"].id],
+            &paths[&by_kind[if composite { "summarize" } else { "journal" }].id],
             "confirmed",
             "已确认转换损失和外发对象",
             "未确认",
@@ -486,7 +467,7 @@ pub fn compile(
     if !errors.is_empty() {
         return Err(errors);
     }
-    let profile = bind(&by_kind, &paths, config)?;
+    let (profile, bindings) = bind(&by_kind, &paths, config)?;
     let mode = if live {
         "live"
     } else if composite {
@@ -511,15 +492,20 @@ pub fn compile(
         .scope
         .clone();
     scope.sort();
+    let mut steps: BTreeMap<_, _> = by_kind
+        .iter()
+        .map(|(kind, node)| (kind.to_string(), paths[&node.id].clone()))
+        .collect();
+    if bindings.contains_key("native_text") {
+        steps.insert("native_text".to_owned(), steps["native"].clone());
+    }
     Ok(CompiledGraph {
-        digest: digest(graph, config, &profile, &specs)?,
+        digest: digest(graph, config, &profile, &specs, &bindings)?,
+        bindings,
         mode: mode.into(),
         profile,
         scope,
-        steps: by_kind
-            .iter()
-            .map(|(kind, node)| (kind.to_string(), paths[&node.id].clone()))
-            .collect(),
+        steps,
         budget: graph.budget,
     })
 }

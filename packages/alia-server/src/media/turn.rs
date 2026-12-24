@@ -1,6 +1,6 @@
 use super::{HistoryPart, InputPart, MAX_RAW_BYTES, NativePart, fingerprint, ranges};
 use crate::{
-    deployment::ModelBinding,
+    deployment::{DeploymentSnapshot, PartKind, TurnDemand},
     error::{AppError, Result},
     modules::memory::context::GenerationContext,
 };
@@ -26,17 +26,51 @@ pub(crate) struct Access {
     db: DatabaseConnection,
     owner: Uuid,
     session: Uuid,
-    target: String,
+    target: Vec<String>,
+    original: String,
     supported: bool,
     office: bool,
     objects: HashMap<Uuid, Object>,
     bytes: usize,
     encoded_bytes: usize,
     history: OnceLock<History>,
+    admitted_history: HashSet<Uuid>,
+    /// Immutable destination identities, already intersected for every object.
+    recipients: HashSet<String>,
+    summarizers: HashSet<String>,
+    pub(crate) converters: crate::modules::interaction::admission::Converters,
 }
 
 fn invalid() -> AppError {
     AppError::Validation("invalid or unsupported media selection".into())
+}
+
+fn intersect_destinations(
+    granted: &mut HashSet<String>,
+    destinations: Option<&serde_json::Value>,
+    original: &str,
+) {
+    // A previously staged object without an explicit list was authorized for
+    // the original binding only. Never widen that grant at a later admission.
+    granted.retain(|target| match destinations {
+        Some(list) => list
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|i| i == target.as_str())),
+        None => target == original,
+    });
+}
+
+fn part_kind(part: &HistoryPart) -> PartKind {
+    match part {
+        HistoryPart::Text { .. } => PartKind::Text,
+        HistoryPart::Image { .. } => PartKind::Image,
+        HistoryPart::Audio { .. } => PartKind::Audio,
+        // The MP4 inspector requires exactly one validated, synchronized
+        // audio track, and range extraction preserves it.
+        HistoryPart::Video { .. } => PartKind::VideoAudio,
+        HistoryPart::Document { mime_type, .. } if mime_type == "application/pdf" => PartKind::Pdf,
+        HistoryPart::Document { .. } => PartKind::Office,
+    }
 }
 
 impl Access {
@@ -44,17 +78,24 @@ impl Access {
         db: &DatabaseConnection,
         owner: Uuid,
         session: Uuid,
-        binding: &ModelBinding,
+        deployment: &DeploymentSnapshot,
         parts: &[InputPart],
     ) -> Result<(Self, String)> {
         let mut access = Self {
             db: db.clone(),
             owner,
             session,
-            target: super::target(binding),
-            office: binding.combinations.iter().any(|s| s == "office_documents"),
-            supported: binding.protocol == "gemini/v1beta/generateContent"
-                && binding.combinations.iter().any(|s| s == "multimodal"),
+            target: super::media_grants(deployment),
+            original: super::destination(deployment, &deployment.conversation),
+            admitted_history: HashSet::new(),
+            recipients: super::recipients(deployment).into_iter().collect(),
+            summarizers: super::summarizers(deployment).into_iter().collect(),
+            converters: Default::default(),
+            office: deployment
+                .models
+                .values()
+                .any(|model| model.combinations.iter().any(|s| s == "office_documents")),
+            supported: true,
             objects: HashMap::new(),
             bytes: 0,
             encoded_bytes: 0,
@@ -65,8 +106,8 @@ impl Access {
             if let std::collections::hash_map::Entry::Vacant(entry) = access.objects.entry(id) {
                 let row=db.query_one(Statement::from_sql_and_values(Postgres,
                     "SELECT digest,mime_type,metadata,octet_length(bytes) AS size FROM active_web_media
-                     WHERE media_id=$1 AND owner_id=$2 AND session_id=$3 AND deployment=$4 AND NOT preview_only",
-                    [id.into(),owner.into(),session.into(),access.target.as_str().into()]))
+                     WHERE media_id=$1 AND owner_id=$2 AND session_id=$3 AND (deployment=ANY($4::text[]) OR metadata->'destinations' ?| $4::text[]) AND NOT preview_only",
+                    [id.into(),owner.into(),session.into(),access.target.clone().into()]))
                     .await.map_err(AppError::Database)?.ok_or(AppError::Forbidden)?;
                 let object = Object {
                     mime: row.try_get("", "mime_type").map_err(AppError::Database)?,
@@ -74,6 +115,16 @@ impl Access {
                     metadata: row.try_get("", "metadata").map_err(AppError::Database)?,
                     size: row.try_get::<i32>("", "size").map_err(AppError::Database)? as usize,
                 };
+                intersect_destinations(
+                    &mut access.recipients,
+                    object.metadata.get("destinations"),
+                    &access.original,
+                );
+                intersect_destinations(
+                    &mut access.summarizers,
+                    object.metadata.get("summarizers"),
+                    &access.original,
+                );
                 entry.insert(object);
             }
             let object = &access.objects[&id];
@@ -91,7 +142,139 @@ impl Access {
         Ok((access, digest))
     }
 
-    pub(crate) fn target(&self) -> &str {
+    /// Metadata only. Current and historical parts are still ordered and
+    /// repeated references count toward both byte limits on every occurrence.
+    pub(crate) async fn requirements(
+        &mut self,
+        deployment: &DeploymentSnapshot,
+        parts: &[HistoryPart],
+        history: &[(Uuid, bool, usize)],
+        demand: &mut TurnDemand,
+    ) -> anyhow::Result<()> {
+        demand.parts = parts.iter().map(part_kind).collect();
+        demand.bytes = self.bytes;
+        let mut encoded = self.encoded_bytes;
+        for &(id, native, _) in history {
+            if !native {
+                demand.history.push(PartKind::Text);
+                continue;
+            }
+            let rows = self.db.query_all(Statement::from_sql_and_values(Postgres,
+                "SELECT l.media_id,l.ordinal,m.metadata,octet_length(m.bytes) AS size,
+                    (SELECT jsonb_agg(CASE WHEN p->>'type'='text'
+                        THEN jsonb_build_object('type','text','text','') ELSE p END ORDER BY ordinal)
+                     FROM jsonb_array_elements(c.parts) WITH ORDINALITY AS entry(p,ordinal)) AS parts
+                 FROM chat_messages c JOIN message_media l ON l.message_id=c.id AND l.allow_history
+                 LEFT JOIN active_web_media m ON m.media_id=l.media_id AND m.owner_id=$2 AND m.session_id=$3
+                  AND (m.deployment=ANY($4::text[]) OR m.metadata->'destinations' ?| $4::text[]) AND m.allow_history AND NOT m.preview_only
+                 WHERE c.id=$1 AND c.user_id=$2::text AND c.session_id=$3 AND c.role='user' ORDER BY l.ordinal",
+                 [id.into(),self.owner.into(),self.session.into(),self.target.clone().into()])).await?;
+            let Some(row) = rows.first() else {
+                demand.history.push(PartKind::Text);
+                continue;
+            };
+            let original: Vec<HistoryPart> = serde_json::from_value(row.try_get("", "parts")?)?;
+            let mut authorized = HashSet::new();
+            for row in rows {
+                let position = row.try_get::<i32>("", "ordinal")? as usize;
+                let media_id = row.try_get::<Uuid>("", "media_id")?;
+                anyhow::ensure!(
+                    original
+                        .get(position)
+                        .and_then(HistoryPart::reference)
+                        .is_some_and(|(id, _)| id == media_id),
+                    "history changed"
+                );
+                let size = row
+                    .try_get::<Option<i32>>("", "size")?
+                    .ok_or_else(|| anyhow::anyhow!("historical media revoked"))?
+                    as usize;
+                demand.bytes += size;
+                encoded += size.div_ceil(3) * 4;
+                intersect_destinations(
+                    &mut self.recipients,
+                    row.try_get::<serde_json::Value>("", "metadata")?
+                        .get("destinations"),
+                    &self.original,
+                );
+                self.admitted_history.insert(media_id);
+                authorized.insert(position);
+            }
+            demand.history.extend(
+                original
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, p)| p.reference().is_none() || authorized.contains(i))
+                    .map(|(_, p)| part_kind(p)),
+            );
+        }
+        anyhow::ensure!(
+            demand.bytes <= MAX_RAW_BYTES && encoded <= super::MAX_ENCODED_BYTES,
+            "media exceeds turn budget"
+        );
+        if demand.bytes > 0 {
+            demand.allowed = Some(
+                deployment
+                    .models
+                    .iter()
+                    .filter(|(_, m)| self.recipients.contains(&super::destination(deployment, m)))
+                    .map(|(id, _)| id.clone())
+                    .collect(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn allowed_summaries(&self, deployment: &DeploymentSnapshot) -> Option<Vec<String>> {
+        (self.bytes > 0
+            && deployment
+                .graph
+                .as_ref()
+                .is_some_and(|g| g.mode == "composite"))
+        .then(|| {
+            deployment
+                .models
+                .iter()
+                .filter(|(_, m)| {
+                    self.summarizers
+                        .contains(&super::destination(deployment, m))
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        })
+    }
+
+    pub(crate) fn bind(&mut self, deployment: &DeploymentSnapshot) -> anyhow::Result<()> {
+        let binding = &deployment.conversation;
+        let composite = deployment
+            .graph
+            .as_ref()
+            .is_some_and(|g| g.mode == "composite");
+        if self.bytes != 0 || !self.admitted_history.is_empty() {
+            anyhow::ensure!(
+                (if composite {
+                    &self.summarizers
+                } else {
+                    &self.recipients
+                })
+                .contains(&super::destination(deployment, binding)),
+                "media destination denied"
+            );
+            anyhow::ensure!(
+                self.converters.values().all(|d| self
+                    .recipients
+                    .contains(&super::destination(d, &d.conversation))),
+                "converter destination denied"
+            );
+        }
+        self.supported = !composite
+            && binding.protocol == "gemini/v1beta/generateContent"
+            && binding.combinations.iter().any(|s| s == "multimodal");
+        self.office = binding.combinations.iter().any(|s| s == "office_documents");
+        Ok(())
+    }
+
+    pub(crate) fn target(&self) -> &[String] {
         &self.target
     }
 
@@ -198,10 +381,10 @@ impl Access {
                     "INSERT INTO message_media(message_id,ordinal,media_id,derived,allow_history)
                      SELECT $1,$2,m.media_id,$3,m.allow_history FROM active_web_media m
                      JOIN web_media file ON file.media_id=m.media_id
-                     WHERE m.media_id=$4 AND m.owner_id=$5 AND m.session_id=$6 AND m.deployment=$7 AND NOT m.preview_only
+                     WHERE m.media_id=$4 AND m.owner_id=$5 AND m.session_id=$6 AND (m.deployment=ANY($7::text[]) OR m.metadata->'destinations' ?| $7::text[]) AND NOT m.preview_only
                      AND m.digest=$8 FOR SHARE OF file",
                     [message.into(),(position as i32).into(),derived.into(),id.into(),self.owner.into(),self.session.into(),
-                    self.target.as_str().into(),self.objects[&id].digest.as_str().into()])).await?;
+                    self.target.clone().into(),self.objects[&id].digest.as_str().into()])).await?;
                 anyhow::ensure!(row.rows_affected() == 1, "media grant withdrawn");
             }
         }
@@ -211,8 +394,8 @@ impl Access {
     async fn read(&self, id: Uuid, history: bool) -> Result<Vec<u8>> {
         let row=self.db.query_one(Statement::from_sql_and_values(Postgres,
             "SELECT bytes,digest FROM active_web_media WHERE media_id=$1 AND owner_id=$2 AND session_id=$3
-                AND deployment=$4 AND NOT preview_only AND (NOT $5::boolean OR allow_history)",
-            [id.into(),self.owner.into(),self.session.into(),self.target.as_str().into(),history.into()])).await.map_err(AppError::Database)?.ok_or(AppError::Forbidden)?;
+                AND (deployment=ANY($4::text[]) OR metadata->'destinations' ?| $4::text[]) AND NOT preview_only AND (NOT $5::boolean OR allow_history)",
+            [id.into(),self.owner.into(),self.session.into(),self.target.clone().into(),history.into()])).await.map_err(AppError::Database)?.ok_or(AppError::Forbidden)?;
         let bytes: Vec<u8> = row.try_get("", "bytes").map_err(AppError::Database)?;
         let digest: String = row.try_get("", "digest").map_err(AppError::Database)?;
         use sha2::{Digest, Sha256};
@@ -302,8 +485,10 @@ impl Access {
             (self.objects.keys().copied().collect::<Vec<_>>(), false),
             (
                 history
-                    .map(|h| h.refs.iter().copied().collect())
-                    .unwrap_or_default(),
+                    .map_or(&self.admitted_history, |h| &h.refs)
+                    .iter()
+                    .copied()
+                    .collect(),
                 true,
             ),
         ] {
@@ -313,8 +498,8 @@ impl Access {
             let count = ids.len();
             let row=self.db.query_one(Statement::from_sql_and_values(Postgres,
                 "SELECT count(*) AS n FROM active_web_media WHERE media_id=ANY($1::uuid[]) AND owner_id=$2
-                 AND session_id=$3 AND deployment=$4 AND NOT preview_only AND (NOT $5::boolean OR allow_history)",
-                [ids.into(),self.owner.into(),self.session.into(),self.target.as_str().into(),prior.into()])).await?;
+                 AND session_id=$3 AND (deployment=ANY($4::text[]) OR metadata->'destinations' ?| $4::text[]) AND NOT preview_only AND (NOT $5::boolean OR allow_history)",
+                [ids.into(),self.owner.into(),self.session.into(),self.target.clone().into(),prior.into()])).await?;
             anyhow::ensure!(
                 row.unwrap().try_get::<i64>("", "n")? as usize == count,
                 "media grant no longer active"
@@ -386,9 +571,9 @@ pub(crate) async fn bind_history(generation: &GenerationContext) -> anyhow::Resu
             let grants=access.db.query_all(Statement::from_sql_and_values(Postgres,
                 "SELECT l.ordinal,l.media_id,l.allow_history,octet_length(m.bytes) AS size
                  FROM message_media l LEFT JOIN active_web_media m ON m.media_id=l.media_id AND m.owner_id=$2
-                 AND m.session_id=$3 AND m.deployment=$4 AND m.allow_history AND NOT m.preview_only
+                 AND m.session_id=$3 AND (m.deployment=ANY($4::text[]) OR m.metadata->'destinations' ?| $4::text[]) AND m.allow_history AND NOT m.preview_only
                  WHERE l.message_id=$1 ORDER BY l.ordinal",
-                [item.id().into(),access.owner.into(),access.session.into(),access.target.as_str().into()])).await?;
+                [item.id().into(),access.owner.into(),access.session.into(),access.target.clone().into()])).await?;
             anyhow::ensure!(
                 grants.len() == parts.iter().filter(|p| p.reference().is_some()).count(),
                 "inconsistent history"
@@ -416,6 +601,10 @@ pub(crate) async fn bind_history(generation: &GenerationContext) -> anyhow::Resu
                             && size <= MAX_RAW_BYTES
                             && encoded <= super::MAX_ENCODED_BYTES,
                         "historical media not admissible"
+                    );
+                    anyhow::ensure!(
+                        access.admitted_history.contains(&id),
+                        "historical media changed after admission"
                     );
                     keep.insert(id);
                     history.refs.insert(id);
@@ -463,9 +652,9 @@ pub(crate) async fn bind_history(generation: &GenerationContext) -> anyhow::Resu
             "INSERT INTO turn_history_media(message_id,media_id)
              SELECT $1,m.media_id FROM active_web_media m JOIN web_media file ON file.media_id=m.media_id
              WHERE m.media_id=ANY($2::uuid[]) AND m.owner_id=$3 AND m.session_id=$4
-             AND m.deployment=$5 AND m.allow_history AND NOT m.preview_only FOR SHARE OF file",
+             AND (m.deployment=ANY($5::text[]) OR m.metadata->'destinations' ?| $5::text[]) AND m.allow_history AND NOT m.preview_only FOR SHARE OF file",
             [source.source_event_id.into(),history.refs.iter().copied().collect::<Vec<_>>().into(),
-             access.owner.into(),access.session.into(),access.target.as_str().into()])).await?;
+             access.owner.into(),access.session.into(),access.target.clone().into()])).await?;
         anyhow::ensure!(
             links.rows_affected() == history.refs.len() as u64,
             "historical grant withdrawn"

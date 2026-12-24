@@ -21,13 +21,13 @@ use crate::expression::{ExpressionTrace, ExpressionTraceEvent, expression_traces
 use crate::media::HistoryPart;
 use crate::state::AppState;
 
-fn media_target(state: &AppState) -> Option<String> {
+fn media_target(state: &AppState) -> Option<Vec<String>> {
     state
         .modules
         .deployment
         .snapshot()
         .ok()
-        .map(|snapshot| crate::media::target(&snapshot.conversation))
+        .map(|snapshot| crate::media::media_grants(&snapshot))
 }
 
 #[derive(Serialize, ToSchema)]
@@ -275,7 +275,7 @@ pub async fn get_messages(
             .db
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT media_id FROM active_web_media WHERE owner_id=$1 AND session_id=$2 AND deployment=$3",
+                "SELECT media_id FROM active_web_media WHERE owner_id=$1 AND session_id=$2 AND (deployment=ANY($3::text[]) OR metadata->'destinations' ?| $3::text[])",
                 [auth.id.into(), id.into(), media_target(&state).into()],
             ))
             .await
@@ -330,7 +330,30 @@ pub async fn get_events(
         .all(&state.db)
         .await
         .map_err(AppError::Database)?;
-    Ok(Json(events.into_iter().map(agent_event_response).collect()))
+    let mut events: Vec<_> = events.into_iter().map(agent_event_response).collect();
+    if !auth.is_admin() {
+        // Retain the actual execution and its reason. A thread owner cannot
+        // enumerate other deployments from a rejection or historical choice.
+        for event in &mut events {
+            if let Some(selection) = event
+                .payload
+                .get_mut("selection")
+                .and_then(|s| s.as_object_mut())
+            {
+                selection.remove("excluded");
+            }
+            if let Some(nodes) = event
+                .payload
+                .get_mut("conversion_selections")
+                .and_then(|s| s.as_array_mut())
+            {
+                for node in nodes.iter_mut().filter_map(|n| n.as_object_mut()) {
+                    node.remove("excluded");
+                }
+            }
+        }
+    }
+    Ok(Json(events))
 }
 
 #[utoipa::path(

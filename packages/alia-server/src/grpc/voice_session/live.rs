@@ -82,6 +82,9 @@ struct Session<'a> {
     active: Option<Active>,
     start: Instant,
     grant: LiveGrant,
+    // Consent pins a single provider across activities and reconnects.
+    // A newly published model is only considered after fresh consent.
+    pinned: Option<Arc<crate::deployment::DeploymentSnapshot>>,
     generation: u64,
     sequence: u64,
     turn: u64,
@@ -145,6 +148,7 @@ pub(super) async fn run(
         active: None,
         start: Instant::now(),
         grant: LiveGrant::default(),
+        pinned: None,
         generation: 0,
         sequence: 0,
         turn: 0,
@@ -229,6 +233,7 @@ impl Session<'_> {
             // tool result or old peer context survives a consent generation.
             self.generation = frame.generation;
             self.grant = grant;
+            self.pinned = None;
             self.retire(false).await?;
             return Ok(());
         }
@@ -316,7 +321,17 @@ impl Session<'_> {
                 );
                 LiveInput::Video(data)
             }
-            Event::ImageJpeg(data) if data.len() <= 512 * 1024 => LiveInput::Image(data),
+            Event::ImageJpeg(data) if data.len() <= 512 * 1024 => {
+                if !self
+                    .pinned
+                    .as_ref()
+                    .and_then(|d| d.live.as_ref())
+                    .is_some_and(|b| b.audiovisual)
+                {
+                    return Ok(());
+                }
+                LiveInput::Image(data)
+            }
             Event::Text(text)
                 if !text.trim().is_empty() && text.len() <= 16 * 1024 && !text.contains('\0') =>
             {
@@ -428,12 +443,38 @@ impl Session<'_> {
             (task, None)
         } else {
             let mut task = VoiceTask::new(String::new(), std::time::SystemTime::now());
-            task.deployment = self
-                .input
-                .snapshot_for_admission()
-                .map_err(|_| Status::unavailable("deployment unavailable"))?;
+            if self.pinned.is_none() {
+                use crate::deployment::{PartKind, TurnDemand};
+                let snapshot = self
+                    .input
+                    .snapshot_for_admission()
+                    .map_err(|_| Status::unavailable("deployment unavailable"))?
+                    .ok_or_else(|| Status::failed_precondition("Live not enabled"))?;
+                let demand = TurnDemand {
+                    owner: self.owner.to_string(),
+                    session: self.lease.id.to_string(),
+                    parts: vec![if self.grant.camera {
+                        PartKind::VideoAudio
+                    } else if self.grant.microphone {
+                        PartKind::DeviceAudio
+                    } else {
+                        PartKind::Image
+                    }],
+                    ..Default::default()
+                };
+                self.pinned=Some(snapshot.select_node("live",&demand,Instant::now())
+                    .map_err(|_|Status::failed_precondition("No authorized Live connection for the requested media and duplex mode"))?);
+            }
+            task.deployment = self.pinned.clone();
             (task, self.retire(true).await?)
         };
+        let selected = task
+            .deployment
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("Live not enabled"))?;
+        selected
+            .check_authority()
+            .map_err(|_| Status::permission_denied("Live grant withdrawn"))?;
         let binding = task
             .deployment
             .as_ref()
@@ -494,9 +535,11 @@ impl Session<'_> {
                 let credentials = credentials.clone();
                 let gate = gate.clone();
                 let ledger = ledger.clone();
+                let selected = selected.clone();
                 Box::pin(async move {
                     loop {
                         gate.wait_open().await?;
+                        selected.check_authority()?;
                         credentials
                             .read()
                             .await

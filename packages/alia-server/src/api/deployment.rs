@@ -1,11 +1,19 @@
 use crate::{
     auth::AuthUser,
     config::DeploymentConfig,
-    deployment::{DeploymentManager, DeploymentStatus, PublishError},
+    deployment::{
+        AutoFlowChange, AutoFlowPreview, DeploymentManager, DeploymentStatus, PublishError,
+        VerifyAutoFlow,
+    },
     error::{AppError, ErrorResponse, Result},
     state::AppState,
 };
-use axum::{Json, Router, extract::State, http::HeaderMap, routing::get};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::HeaderMap,
+    routing::{get, post},
+};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use serde::Deserialize;
 
@@ -105,6 +113,70 @@ pub async fn publish_deployment(
     .await
 }
 
+#[utoipa::path(post, path="/api/v1/deployment/preview", tag="settings",security(("bearer"=[])),request_body=AutoFlowChange,
+    responses((status=200,body=AutoFlowPreview),(status=400,body=ErrorResponse),(status=403,body=ErrorResponse),(status=409,body=ErrorResponse),(status=503,body=ErrorResponse)))]
+pub async fn preview_autoflow(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: HeaderMap,
+    Json(change): Json<AutoFlowChange>,
+) -> Result<Json<AutoFlowPreview>> {
+    let actor = auth.id;
+    operate(state, auth, headers, move |manager| {
+        manager.preview_autoflow(actor, &change).map_err(report)
+    })
+    .await
+}
+
+#[utoipa::path(post, path="/api/v1/deployment/apply", tag="settings",security(("bearer"=[])),request_body=AutoFlowChange,
+    responses((status=200,body=DeploymentStatus),(status=400,body=ErrorResponse),(status=403,body=ErrorResponse),(status=409,body=ErrorResponse),(status=503,body=ErrorResponse)))]
+pub async fn apply_autoflow(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: HeaderMap,
+    Json(change): Json<AutoFlowChange>,
+) -> Result<Json<DeploymentStatus>> {
+    let actor = auth.id;
+    operate(state, auth, headers, move |manager| {
+        manager.apply_autoflow(actor, &change).map_err(report)
+    })
+    .await
+}
+
+#[utoipa::path(post, path="/api/v1/deployment/verify", tag="settings",security(("bearer"=[])),request_body=VerifyAutoFlow,
+    responses((status=200,body=AutoFlowPreview),(status=400,body=ErrorResponse),(status=403,body=ErrorResponse),(status=409,body=ErrorResponse),(status=503,body=ErrorResponse)))]
+pub async fn verify_autoflow(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: HeaderMap,
+    Json(body): Json<VerifyAutoFlow>,
+) -> Result<Json<AutoFlowPreview>> {
+    let actor = auth.id;
+    // Never retain the publication permit or SQL locks while waiting for a peer.
+    let (config, body) = operate(
+        state.clone(),
+        auth.clone(),
+        headers.clone(),
+        move |manager| {
+            let cfg = manager.verification(actor, &body).map_err(report)?;
+            Ok((cfg, body))
+        },
+    )
+    .await?
+    .0;
+    state
+        .modules
+        .deployment
+        .verify_autoflow(&config, &body)
+        .await
+        .map_err(report)?;
+    preview_autoflow(State(state), auth, headers, Json(body.change)).await
+}
+
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/deployment", get(get_deployment).put(publish_deployment))
+    Router::new()
+        .route("/deployment", get(get_deployment).put(publish_deployment))
+        .route("/deployment/preview", post(preview_autoflow))
+        .route("/deployment/apply", post(apply_autoflow))
+        .route("/deployment/verify", post(verify_autoflow))
 }

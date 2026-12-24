@@ -328,7 +328,7 @@ fn p5_04_missing_permissions_or_required_outputs_block_the_entire_edit() {
             .is_none()
     );
     for n in &mut g.nodes {
-        if n.profile.is_some() {
+        if n.auto || n.profile.is_some() {
             n.profile = Some("text".into());
         }
     }
@@ -410,4 +410,197 @@ fn p5_04_replacement_reports_tool_capability_intersection_for_media() {
     let empty = analyze(&g, &c);
     assert!(empty.detail.contains("范围为无"));
     assert!(!empty.detail.contains("可申请工具"));
+}
+
+#[test]
+fn p5_07_only_the_explicit_text_branch_is_pinned() {
+    let mut c = config();
+    let mut graph = templates(&c)["native"].clone();
+    let model = node(&mut graph, "native");
+    assert!(model.auto && model.profile.is_none());
+    model.text_only = Some(TextBranch {
+        profile: Some("chat".into()),
+        preferred: None,
+        candidates: vec![],
+    });
+    let before = compile(&graph, &c).unwrap();
+    assert!(!before.bindings["native"].fixed);
+    assert_eq!(before.bindings["native"].candidates, ["chat"]);
+    assert_eq!(references(&graph, "chat"), ["native/纯文字"]);
+    c.autoflow.enabled = vec!["chat".into(), "other".into()];
+    c.autoflow.preferred = Some("other".into());
+    let mut plan = compile(&graph, &c).unwrap();
+    assert_eq!(plan.bindings["native"].candidates, ["chat", "other"]);
+    assert_eq!(plan.bindings["native"].preferred.as_deref(), Some("other"));
+    assert_eq!(plan.bindings["native_text"], before.bindings["native_text"]);
+    assert_eq!(plan.steps["native_text"], plan.steps["native"]);
+    assert_ne!(plan.digest, before.digest);
+    c.autoflow.disabled.push("text".into());
+    c.profiles.get_mut("text").unwrap().model = "saved-only".into();
+    assert_eq!(compile(&graph, &c).unwrap(), plan);
+    let model = node(&mut graph, "native");
+    model.candidates = vec!["chat".into()];
+    model.preferred = Some("chat".into());
+    assert!(references(&graph, "other").is_empty());
+    plan = compile(&graph, &c).unwrap();
+    assert_eq!(plan.bindings["native"].candidates, ["chat"]);
+    assert_eq!(plan.bindings["native"].preferred.as_deref(), Some("chat"));
+    node(&mut graph, "native").profile = Some("chat".into());
+    rejected(&graph, &c, "binding_conflict");
+    let mut legacy = templates(&c)["native"].clone();
+    node(&mut legacy, "native").auto = false;
+    let old = compile(&legacy, &c).unwrap();
+    assert_eq!(old.bindings["native"].candidates, ["chat"]);
+    assert!(old.bindings["native"].fixed);
+    node(&mut legacy, "native").profile = Some("text".into());
+    rejected(&legacy, &c, "chat_profile");
+}
+
+#[test]
+fn p5_08_journal_blocks_transcript_loss_but_keeps_answer_reversible() {
+    let c = config();
+    let mut graph = templates(&c)["composite"].clone();
+    graph.confirmed = true;
+    node(&mut graph, "transcribe").profile = Some("chat".into());
+    graph.nodes.push(Node {
+        id: "diary".into(),
+        kind: "journal".into(),
+        profile: None,
+        auto: false,
+        candidates: vec![],
+        preferred: None,
+        text_only: None,
+        scope: vec![],
+    });
+    graph.edges.push(Edge {
+        id: "diary.audio".into(),
+        from: "transcribe".into(),
+        out: "derived".into(),
+        to: "diary".into(),
+        input: "transcript".into(),
+    });
+    let original = graph.clone();
+    let selected = ["composite".into()];
+    let refused = replacement(&graph, &selected, "native", &c);
+    assert!(refused.graph.is_none());
+    assert_eq!(refused.diagnostics[0].code, "required_transcript");
+    let preview = replacement(&graph, &selected, "answer", &c);
+    assert_eq!(graph, original);
+    assert!(preview.diagnostics.is_empty(), "{:?}", preview.diagnostics);
+    assert_eq!(preview.mapping.len(), 7);
+    assert!(preview.mapping.contains(graph.edges.last().unwrap()));
+    let mut next = preview.graph.unwrap();
+    assert_eq!(
+        node(&mut next, "transcribe"),
+        node(&mut graph, "transcribe")
+    );
+    assert!(next.edges.contains(graph.edges.last().unwrap()));
+    let plan = compile(&next, &c).unwrap();
+    assert_eq!(plan.mode, "native");
+    assert!(plan.bindings["transcribe"].fixed);
+    assert!(!plan.bindings["native"].fixed);
+    assert_eq!(plan.steps["journal"], "diary");
+    assert_eq!(plan.steps["transcribe"], "composite/transcribe");
+    next.edges.retain(|e| e.to != "diary");
+    rejected(&next, &c, "required_transcript");
+    node(&mut graph, "transcribe").profile = None;
+    assert!(!compile(&graph, &c).unwrap().bindings["transcribe"].fixed);
+}
+
+#[test]
+fn p5_08_simplification_requires_a_single_mixed_target_and_enumerates_egress() {
+    let mut c = config();
+    c.autoflow.enabled = vec!["chat".into(), "other".into()];
+    c.autoflow.policies.entry("chat".into()).or_default().inputs = vec!["audio".into()];
+    c.autoflow
+        .policies
+        .entry("other".into())
+        .or_default()
+        .inputs = vec!["image".into(), "video_audio".into()];
+    let mut graph = templates(&c)["composite"].clone();
+    graph.confirmed = true;
+    let plan = compile(&graph, &c).unwrap();
+    assert!(!can_simplify(&plan, &c));
+    let preview = replacement(&graph, &["composite".into()], "native", &c);
+    let row = |name: &str| preview.impacts.iter().find(|v| v.item == name).unwrap();
+    assert_eq!(row("图文与原声混排").status, "loss");
+    let egress = &row("外发对象").detail;
+    assert!(egress.contains("语音转写 → chat") && egress.contains("视频描述 → other"));
+    assert!(egress.contains("原件回答 → chat（local）、other（local）"));
+    let policy = c.autoflow.policies.get_mut("other").unwrap();
+    policy.inputs.push("audio".into());
+    assert!(!can_simplify(&plan, &c));
+    c.autoflow
+        .policies
+        .get_mut("other")
+        .unwrap()
+        .inputs
+        .push("mixed".into());
+    assert!(can_simplify(&plan, &c));
+    node(&mut graph, "summarize").profile = Some("chat".into());
+    assert!(!can_simplify(&compile(&graph, &c).unwrap(), &c));
+}
+
+#[cfg(feature = "llm-gemini")]
+#[test]
+fn p5_07_publication_requires_fresh_node_evidence_but_expired_graphs_remain_openable() {
+    use crate::deployment::evidence::{Source, State, record};
+    let mut c = config();
+    let policy = c.autoflow.policies.entry("chat".into()).or_default();
+    policy.require_evidence = true;
+    policy.inputs = ["audio", "image", "video_audio"].map(String::from).into();
+    let mut graph = templates(&c)["composite"].clone();
+    graph.confirmed = true;
+    let plan = compile(&graph, &c).unwrap();
+    let native = compile(&templates(&c)["native"], &c).unwrap();
+    let deadline = chrono::Utc::now().timestamp() + 3600;
+    assert!(check_required(&c, &native).is_err());
+    for combination in ["text", "image", "audio"] {
+        c.evidence.push(
+            record(
+                &c,
+                "chat",
+                combination,
+                Source::TrustedAdapter,
+                State::Confirmed,
+                deadline,
+            )
+            .unwrap(),
+        );
+    }
+    check_required(&c, &native).unwrap();
+    assert_eq!(
+        required_gap(&c, &plan).unwrap().path,
+        "composite/describe_video"
+    );
+    c.evidence.push(
+        record(
+            &c,
+            "chat",
+            "video_audio",
+            Source::TrustedAdapter,
+            State::Confirmed,
+            deadline,
+        )
+        .unwrap(),
+    );
+    check_required(&c, &plan).unwrap();
+    assert!(!can_simplify(&plan, &c));
+    c.evidence.last_mut().unwrap().expires_at = 1;
+    assert_eq!(compile(&graph, &c).unwrap(), plan);
+    assert!(check_required(&c, &plan).is_err());
+    check_required(&c, &native).unwrap();
+    c.autoflow.enabled = vec!["chat".into(), "other".into()];
+    let auto = compile(&graph, &c).unwrap();
+    check_required(&c, &auto).unwrap();
+    node(&mut graph, "describe_video").profile = Some("chat".into());
+    let fixed = compile(&graph, &c).unwrap();
+    assert!(check_required(&c, &fixed).is_err());
+    assert_eq!(required_gap(&c, &fixed).unwrap().expected, "video_audio");
+    c.autoflow
+        .policies
+        .get_mut("chat")
+        .unwrap()
+        .gateway_revision = "new".into();
+    assert!(check_required(&c, &native).is_err());
 }

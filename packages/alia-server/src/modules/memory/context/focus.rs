@@ -110,14 +110,92 @@ impl ContextService {
     }
 }
 
-pub(super) async fn read_history(
+/// Preflight uses the same local window as materialization. No message body,
+/// vector request or new source is needed to choose a destination.
+impl ContextService {
+    pub(crate) async fn history_requirements(
+        &self,
+        source: &ContextSource,
+        focus: Option<FocusMaterializeOpts>,
+    ) -> ContextResult<(String, Vec<(Uuid, bool, usize)>)> {
+        let limit = self
+            .policy_store()
+            .current()
+            .await?
+            .policy
+            .max_history_messages;
+        let tx = self
+            .db
+            .begin_with_config(Some(IsolationLevel::RepeatableRead), None)
+            .await?;
+        let row = tx
+            .query_one(stmt(
+                "SELECT conversation_persona_scope($1) AS persona,clock_timestamp() AS now
+             FROM users u JOIN memory_privacy_state p ON p.user_id=u.id
+             WHERE u.id=$1 AND u.status='active' AND p.privacy_epoch=$2",
+                vec![source.owner_id.into(), source.source_privacy_epoch.into()],
+            ))
+            .await?
+            .ok_or_else(|| ContextError::Revoked("input owner unavailable".into()))?;
+        let persona = row.try_get("", "persona")?;
+        let mut history = Vec::new();
+        if let Some(focus) = focus {
+            let (anchor, rows, cap) =
+                history_window(&tx, source, row.try_get("", "now")?, focus, limit).await?;
+            let mut newer = source.source_received_at;
+            for row in rows {
+                let id = row.try_get::<Uuid>("", "id")?;
+                let effective = row.try_get::<DateTime<Utc>>("", "effective_ts")?;
+                let created = row.try_get::<DateTime<Utc>>("", "created_at")?;
+                if !in_focus(
+                    focus,
+                    newer,
+                    effective,
+                    anchor,
+                    (created, id),
+                    history.len(),
+                    cap,
+                ) {
+                    break;
+                }
+                history.push((
+                    id,
+                    row.try_get::<String>("", "role")? == "user"
+                        && row.try_get::<bool>("", "has_media")?,
+                    row.try_get::<i32>("", "chars")? as usize,
+                ));
+                newer = effective;
+            }
+            history.reverse();
+        }
+        tx.commit().await?;
+        Ok((persona, history))
+    }
+}
+
+fn in_focus(
+    focus: FocusMaterializeOpts,
+    newer: DateTime<Utc>,
+    effective: DateTime<Utc>,
+    anchor: Option<(DateTime<Utc>, Uuid)>,
+    row: (DateTime<Utc>, Uuid),
+    count: usize,
+    cap: usize,
+) -> bool {
+    let gap = newer.signed_duration_since(effective).num_seconds();
+    !focus.enabled
+        || (count < cap
+            && anchor.is_none_or(|start| row >= start)
+            && (focus.skip_idle_reset || gap < 0 || (gap as u64) < focus.idle_reset_seconds))
+}
+
+async fn history_window(
     tx: &DatabaseTransaction,
-    material: &mut GenerationContext,
+    source: &ContextSource,
     source_time: DateTime<Utc>,
     focus: FocusMaterializeOpts,
-) -> ContextResult<()> {
-    let source = material.source();
-    let limit = material.policy.max_history_messages;
+    limit: usize,
+) -> ContextResult<(Option<(DateTime<Utc>, Uuid)>, Vec<QueryResult>, usize)> {
     let anchor = if focus.enabled {
         tx.query_one(stmt("SELECT anchor_created_at, anchor_message_id FROM conversation_focus_states WHERE session_id=$1 AND user_id=$2 AND privacy_epoch=$3",
             vec![source.conversation_id.into(),source.owner_id.into(),source.source_privacy_epoch.into()])).await?
@@ -126,8 +204,8 @@ pub(super) async fn read_history(
         None
     };
     let rows = tx.query_all(stmt(
-        "SELECT m.id,m.role,m.content,m.created_at,COALESCE(m.source_received_at,m.created_at) AS effective_ts,
-                r.response_id,r.context_id,r.final_content,
+        "SELECT m.id,m.role,CASE WHEN $8 THEN m.content END AS content,char_length(m.content) AS chars,m.created_at,COALESCE(m.source_received_at,m.created_at) AS effective_ts,
+                r.response_id,r.context_id,CASE WHEN $8 THEN r.final_content END AS final_content,
                 m.has_media OR COALESCE(origin.has_media,false) AS has_media
          FROM chat_messages m LEFT JOIN delivery_responses r ON r.assistant_message_id=m.id AND r.user_id=$2
              AND r.conversation_id=m.session_id AND r.status='committed' AND r.source_privacy_epoch=$6
@@ -137,15 +215,26 @@ pub(super) async fn read_history(
                  OR (m.role='assistant' AND r.context_id IS NOT NULL))
          ORDER BY m.created_at DESC,m.id DESC LIMIT $7",
         vec![source.conversation_id.into(),source.owner_id.into(),source_time.into(),source.source_event_id.into(),
-             source.owner_id.to_string().into(),source.source_privacy_epoch.into(),(limit as i64).into()])).await?;
+             source.owner_id.to_string().into(),source.source_privacy_epoch.into(),(limit as i64).into(),source.source_event_id.is_some().into()])).await?;
     let cap = focus.max_messages.clamp(1, limit);
+    Ok((anchor, rows, cap))
+}
+
+pub(super) async fn read_history(
+    tx: &DatabaseTransaction,
+    material: &mut GenerationContext,
+    source_time: DateTime<Utc>,
+    focus: FocusMaterializeOpts,
+) -> ContextResult<()> {
+    let source = material.source();
+    let limit = material.policy.max_history_messages;
+    let (anchor, rows, cap) = history_window(tx, source, source_time, focus, limit).await?;
     let initial_bytes = serde_json::to_vec(&materialized_payload(material))?.len();
 
     // On a revoked combined read set, replay the same window and budget, admitting rows individually.
     for individual in [false, true] {
         let mut lease = material.lease.clone();
         let mut history = Vec::new();
-        let mut active = true;
         let mut newer = source.source_received_at;
         let mut bytes = initial_bytes;
         if individual {
@@ -157,15 +246,15 @@ pub(super) async fn read_history(
             let created = row.try_get::<DateTime<Utc>>("", "created_at")?;
             let role = row.try_get::<String>("", "role")?;
             let content = row.try_get::<String>("", "content")?;
-            if focus.enabled {
-                let gap = newer.signed_duration_since(effective).num_seconds();
-                active &= history.len() < cap
-                    && anchor.is_none_or(|start| (created, id) >= start)
-                    && (focus.skip_idle_reset
-                        || gap < 0
-                        || (gap as u64) < focus.idle_reset_seconds);
-            }
-            if !active {
+            if !in_focus(
+                focus,
+                newer,
+                effective,
+                anchor,
+                (created, id),
+                history.len(),
+                cap,
+            ) {
                 break;
             }
             let size = serde_json::to_vec(&json!({"id":id,"role":role,"content":content}))?.len()

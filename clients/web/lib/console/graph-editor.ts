@@ -1,4 +1,4 @@
-import type { Diagnostic, Edge, GraphDefinition, GraphWorkspace, Layout, NodeSpec, PortSpec } from '@/lib/api/generated';
+import type { Diagnostic, Edge, GraphDefinition, GraphWorkspace, Layout, Node, NodeSpec, PortSpec } from '@/lib/api/generated';
 
 export type Draft = Pick<GraphWorkspace, 'graph' | 'layout'>;
 export type Point = Layout['positions'][string];
@@ -208,13 +208,21 @@ export function edgeText(edge: Edge) {
   return `${edge.from}.${edge.out} → ${edge.to}.${edge.input}`;
 }
 
+function bindingDescription(value: NonNullable<Node['text_only']>) {
+  if (value.profile) return '固定 ' + value.profile;
+  return ['自动', value.preferred && '首选 ' + value.preferred, value.candidates?.join('、')].filter(Boolean).join(' · ');
+}
+
 /** A readable, field-level diff for published plans, revalidation and conflicts.
  * Only structural fields are shown. Private user content has no place here. */
 export function diff(before: Draft, after: Draft) {
   const changes: string[] = [];
   const describe = ({ graph, layout }: Draft) => new Map<string, string>([
     ['入口', graph.entry], ['结果', graph.result], ['请求预算', String(graph.budget)], ['转换确认', graph.confirmed ? '是' : '否'],
-    ...graph.nodes.map(node => [`节点 ${node.id}`, [node.kind, node.profile, ...node.scope].filter(Boolean).join(' · ')] as const),
+    ...graph.nodes.map(node => [`节点 ${node.id}`, [
+      node.kind, (node.profile || node.auto) && bindingDescription(node),
+      node.text_only && '纯文字 ' + bindingDescription(node.text_only), ...node.scope
+    ].filter(Boolean).join(' · ')] as const),
     ...graph.edges.map(edge => [`连线 ${edge.id}`, edgeText(edge)] as const),
     ...graph.groups.map(group => [`子图 ${group.id}`, group.members.join(' · ')] as const),
     ['缩放', String(layout.zoom)], ['折叠', layout.collapsed.join(' · ')]

@@ -100,6 +100,19 @@ pub(super) async fn ensure_turn_context(
             id
         }
     };
+    // Materialization may use remote embeddings. Recheck any grants that
+    // could have changed in the queue before the first such request.
+    if turn
+        .deployment
+        .as_ref()
+        .is_some_and(|d| d.decision.is_some())
+    {
+        turn.model()?;
+        for converter in turn.converters.values() {
+            converter.check_authority()?;
+        }
+        crate::media::recheck().await?;
+    }
     let context = modules
         .context
         .materialize_scoped(

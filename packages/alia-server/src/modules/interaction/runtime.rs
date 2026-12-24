@@ -280,7 +280,28 @@ pub(super) async fn process_event(
             };
 
             let mut turn = VoiceTurn::request(request_cancel);
+            let (deployment, converters, session) = super::admission::channel(
+                modules,
+                &deployment,
+                crate::modules::memory::context::ContextSource {
+                    owner_id: uuid::Uuid::parse_str(&user_id)?,
+                    request_id: turn.id,
+                    channel_id: channel_id.clone(),
+                    conversation_id: None,
+                    source_event_id: None,
+                    source_received_at,
+                    source_privacy_epoch,
+                },
+                conversation_config,
+                &text,
+                None,
+                false,
+                false,
+            )
+            .await?;
             turn.deployment = Some(deployment);
+            turn.converters = converters;
+            turn.selected_session = session;
             turn.output_channel = Some(channel.clone());
             turn.received_at = source_received_at;
             turn.source_privacy_epoch = Some(source_privacy_epoch);

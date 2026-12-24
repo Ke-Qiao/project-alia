@@ -1,5 +1,6 @@
 //! Conversation use cases and bounded turn supervision. Channels supply I/O contracts;
 //! this module owns generation, cancellation, context and response orchestration.
+pub(crate) mod admission;
 pub mod cache;
 mod context;
 mod debug;

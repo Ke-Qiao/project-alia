@@ -94,6 +94,7 @@ impl std::fmt::Debug for VoiceOutput {
 #[derive(Debug)]
 pub struct OutputProducer {
     output: VoiceOutput,
+    pub(crate) dialogue_binding: crate::modules::interaction::admission::VoiceBinding,
     pub(crate) dialogue_notice: Option<String>,
     pub(crate) dialogue_db: Option<sea_orm::DatabaseConnection>,
     pub(crate) dialogue_task: Option<(Uuid, usize)>,
@@ -726,6 +727,7 @@ impl DeliveryService {
         outputs.insert(scope, output.clone());
         Ok(Arc::new(OutputProducer {
             output,
+            dialogue_binding: Default::default(),
             dialogue_notice: None,
             dialogue_db: None,
             dialogue_task: None,

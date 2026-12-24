@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+mod autoflow;
+pub use autoflow::{AutoFlow, Preference, ProfilePolicy};
 mod deployment;
 pub use deployment::{DeploymentConfig, LiveConfig};
 pub(crate) use deployment::{validate_profile, validate_provider};
@@ -300,6 +302,16 @@ pub enum LlmProviderProfileRef<'a> {
     OpenAi(&'a OpenAiProviderSection),
     Anthropic(&'a AnthropicProviderSection),
     Gemini(&'a GeminiProviderSection),
+}
+
+impl<'a> LlmProviderProfileRef<'a> {
+    pub(crate) fn connection(self) -> (&'a str, &'a str) {
+        match self {
+            Self::OpenAi(p) => (&p.base_url, &p.credential_env),
+            Self::Anthropic(p) => (&p.base_url, &p.credential_env),
+            Self::Gemini(p) => (&p.base_url, &p.credential_env),
+        }
+    }
 }
 
 impl LlmProviderProfileSection {

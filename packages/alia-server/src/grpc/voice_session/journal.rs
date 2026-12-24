@@ -364,6 +364,7 @@ pub(super) async fn queue_final_receipts(
         ready.push_back(VoiceTask {
             id,
             audio: None,
+            binding: Default::default(),
             deployment: None,
             attempt: None,
             notice: Some(notice),
@@ -519,6 +520,7 @@ pub(super) async fn recover(
         recovered.pending.push_back(VoiceTask {
             id,
             audio: None,
+            binding: Default::default(),
             revision: row.try_get::<i32>("", "revision").map_err(fault)? as usize,
             text: String::new(),
             received: row.try_get("", "received").map_err(fault)?,

@@ -85,7 +85,13 @@ pub fn validate_draft(graph: &GraphDefinition, layout: &Layout) -> Result<(), Ve
         || graph.edges.len() > MAX_EDGES
         || graph.groups.len() > MAX_GROUPS
         || graph.groups.iter().map(|g| g.members.len()).sum::<usize>() > MAX_MEMBERS
-        || graph.nodes.iter().any(|n| n.scope.len() > 3)
+        || graph.nodes.iter().any(|n| {
+            n.scope.len() > 3
+                || n.candidates.len() > 128
+                || n.text_only
+                    .as_ref()
+                    .is_some_and(|b| b.candidates.len() > 128)
+        })
         || layout.positions.len() > MAX_NODES
         || layout.collapsed.len() > MAX_NODES
         || layout.notes.len() > MAX_NODES
@@ -99,7 +105,16 @@ pub fn validate_draft(graph: &GraphDefinition, layout: &Layout) -> Result<(), Ve
         || graph.nodes.iter().any(|n| {
             !id(&n.id)
                 || !id(&n.kind)
-                || n.profile.as_ref().is_some_and(|p| !identifier(p, 128))
+                || n.profile
+                    .iter()
+                    .chain(&n.preferred)
+                    .chain(&n.candidates)
+                    .chain(
+                        n.text_only.iter().flat_map(|b| {
+                            b.profile.iter().chain(&b.preferred).chain(&b.candidates)
+                        }),
+                    )
+                    .any(|p| !identifier(p, 128))
                 || n.scope.iter().any(|name| !id(name))
         })
         || graph.edges.iter().any(|e| {

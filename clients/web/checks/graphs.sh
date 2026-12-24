@@ -34,5 +34,8 @@ for ((attempt=0; attempt<25; attempt++)); do
   sleep 1
 done
 kill -0 "$web"
+if [[ $# == 0 ]]; then
+  set -- workbench::p5_03 workbench::p5_04 p2_01_02_interleaved_files_disconnect_and_concurrent_keys
+fi
 cargo +1.96.0 test --offline --locked -p alia-server --test server_runtime -- \
-   workbench::p5_03 workbench::p5_04 p2_01_02_interleaved_files_disconnect_and_concurrent_keys --nocapture --test-threads=1
+   "$@" --nocapture --test-threads=1

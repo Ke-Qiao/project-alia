@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 
 import { EmptyState } from '@/components/alia/steps';
-import { GraphReplay } from '@/components/graph-replay';
+import { GraphReplay, GraphReplayPanel } from '@/components/graph-replay';
 import { RequestError } from '@/components/request-error';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -21,6 +21,7 @@ import { GraphCanvas } from './canvas';
 import styles from './graph.module.css';
 import { Inspector, Library } from './inspector';
 import { Changes, Issues, Plan, Proposal } from './review';
+import { useGraphReplay } from './use-graph-replay';
 import { useWorkspace } from './use-workspace';
 
 const modes: Record<string, string> = { native: '原生多模态', composite: '复合处理', spoken: '文字回复与合成', live: 'Live 视听' };
@@ -34,6 +35,7 @@ function defaults(graph: GraphDefinition, workspace: GraphWorkspace) {
 
 function Editor({ initial }: { initial: GraphWorkspace }) {
   const session = useWorkspace(initial);
+  const playback = useGraphReplay();
   const { base, draft, busy, locked, conflict, review, suggestion } = session;
   const { graph, layout } = draft;
   const [selection, setSelection] = useState(() => defaults(graph, base));
@@ -46,6 +48,8 @@ function Editor({ initial }: { initial: GraphWorkspace }) {
   useEffect(() => () => cancelAnimationFrame(focusRef.current), []);
   const selected = selection.filter(id => graph.nodes.some(node => node.id === id));
   const grouped = groupSelection(graph, selected, inside);
+  const requiredTranscript = graph.edges.some(edge => selected.includes(edge.from) && !selected.includes(edge.to)
+    && edge.input === 'transcript' && graph.nodes.some(n => n.id === edge.to && n.kind === 'journal'));
   const available = !busy && !conflict;
   const shown = review?.workspace ?? (session.dirty ? undefined : base);
   const issues = shown?.diagnostics ?? [];
@@ -101,7 +105,7 @@ function Editor({ initial }: { initial: GraphWorkspace }) {
 
   function add(spec: NodeSpec) {
     const id = nextId(graph, spec.kind);
-    const node = { id, kind: spec.kind, scope: [], profile: null };
+    const node = { id, kind: spec.kind, scope: [], profile: null, auto: spec.accepts_profile };
     const sample = Object.values(base.templates).some(template => template.nodes.some(item => item.kind === spec.kind && item.id === template.entry));
     const result = base.templates.native.nodes.find(item => item.id === base.templates.native.result);
     const groups = graph.groups.map(group => (group.id === inside ? { ...group, members: [...group.members, id] } : group));
@@ -114,7 +118,7 @@ function Editor({ initial }: { initial: GraphWorkspace }) {
   }
 
   function remove() {
-    if (!selected.length) return;
+    if (requiredTranscript || !selected.length) return;
     edit(removeNodes(draft, selected));
     setInside(undefined);
     setSelection([]);
@@ -224,11 +228,14 @@ function Editor({ initial }: { initial: GraphWorkspace }) {
         />
         <Inspector
           busy={!available}
+          canSimplify={Boolean(rollback === undefined && shown?.can_simplify)}
           draft={draft}
           edit={edit}
           enter={enter}
           inside={inside}
           propose={target => { void session.propose(selected, target); }}
+          replay={playback.replay.data}
+          requiredTranscript={requiredTranscript}
           select={setSelection}
           selected={selected}
           workspace={base}
@@ -241,7 +248,7 @@ function Editor({ initial }: { initial: GraphWorkspace }) {
           <small className="ms-auto">拖动或依次选择两个端口接线，Esc 取消，Shift 多选</small>
         </div>
         {panel === 'replay'
-          ? <GraphReplay />
+          ? <GraphReplayPanel state={playback} />
           : <>
             <Issues issues={issues} locate={locate} />
             {!review && <p className={styles.help}>预览会先保存共享草稿，再检查连线和部署。预览不会调用模型。</p>}

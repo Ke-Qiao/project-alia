@@ -62,6 +62,7 @@ pub(super) struct Admission {
 pub(super) async fn admit(
     input: &RecognizedVoiceInput,
     deployment: &DeploymentSnapshot,
+    converters: &super::admission::Converters,
     channel: &dyn ChannelAdapter,
     tts_enabled: bool,
 ) -> Result<Admission> {
@@ -105,9 +106,26 @@ pub(super) async fn admit(
             text: String::new(),
         });
     }
-    let model = &deployment.conversation;
+    let model = if deployment
+        .graph
+        .as_ref()
+        .is_some_and(|g| g.mode == "composite")
+        && input.audio.is_some()
+    {
+        &converters
+            .get("transcribe")
+            .context("missing audio conversion binding")?
+            .conversation
+    } else {
+        &deployment.conversation
+    };
     let has = |name: &str| model.combinations.iter().any(|mode| mode == name);
     let caps = channel.capabilities();
+    ensure!(
+        deployment.requested_voice().is_none()
+            || (caps.voice_output && tts_enabled && deployment.synthesis_requested(true)),
+        "required voice output unavailable"
+    );
     let output = if caps.voice_output && deployment.synthesis_requested(tts_enabled) {
         ensure!(tts_enabled, "selected synthesis service unavailable");
         SpeechOutput::Synthesize

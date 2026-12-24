@@ -33,12 +33,12 @@ export function Proposal({ graph, proposal, selected, target, apply, cancel, loc
   const [agreed, setAgreed] = useState(false);
   const { impacts, diagnostics, mapping, graph: next } = proposal;
   const allowed = next && !diagnostics.length && !impacts.some(row => row.status === 'block');
-  const cut = boundary(graph, selected);
+  const cut = next ? graph.edges.filter(edge => mapping.some(e => e.id === edge.id)) : boundary(graph, selected);
   return (
     <Dialog open onOpenChange={open => { if (!open) cancel(); }}>
       <DialogPopup className="max-w-3xl" showCloseButton={false}>
         <DialogHeader>
-          <DialogTitle>{target === 'native' ? '替换为原生多模态模型' : '展开为复合子图'}</DialogTitle>
+          <DialogTitle>{target === 'answer' ? '仅替换回答分支' : (target === 'native' ? '替换为原生多模态模型' : '展开为复合子图')}</DialogTitle>
           <DialogDescription>{selected.length} 个选中节点 · 请核对边界、外发对象和下游影响。应用后可一次撤销。</DialogDescription>
         </DialogHeader>
         <DialogPanel className="space-y-4 text-[13px]">
@@ -98,6 +98,11 @@ export function Plan({ workspace, draft, review }: { workspace: GraphWorkspace, 
           <p>{plan.mode} · {plan.profile} · 预算 {plan.budget}</p>
           <code data-testid="graph-digest">{plan.digest}</code>
           <p>可申请 · {plan.scope.join('、') || '无'}</p>
+          {Object.entries(plan.bindings ?? {}).map(([kind, binding]) => (
+            <p key={kind}>{kind === 'native_text' ? '纯文字' : kind} · {binding.fixed ? '固定' : '自动'} · {binding.candidates.join('、')}
+              {binding.preferred && ' · 首选 ' + binding.preferred}
+            </p>
+          ))}
           <details><summary>节点与执行步骤</summary>
             {Object.entries(plan.steps).map(([kind, path]) => <code key={kind}>{path} → {kind}</code>)}
           </details>

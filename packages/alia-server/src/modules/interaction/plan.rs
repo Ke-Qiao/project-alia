@@ -108,6 +108,8 @@ impl Binding {
 
 pub(super) struct ExecutionPlan {
     binding: Binding,
+    deployment: Option<Arc<crate::deployment::DeploymentSnapshot>>,
+    converters: super::admission::Converters,
     work_id: Uuid,
     turn_id: Option<Uuid>,
     purpose: &'static str,
@@ -134,6 +136,8 @@ struct Budget {
 #[derive(Clone, Serialize)]
 struct StepRecord {
     model_step: usize,
+    #[serde(skip)]
+    destination: Option<Arc<crate::deployment::DeploymentSnapshot>>,
     mode: &'static str,
     started_at: DateTime<Utc>,
     node_path: Option<String>,
@@ -153,6 +157,16 @@ struct StepRecord {
 }
 
 impl ExecutionPlan {
+    fn destination(&self) -> Option<&Arc<crate::deployment::DeploymentSnapshot>> {
+        if matches!(self.binding, Binding::Live(..)) {
+            return None;
+        }
+        match super::graph_run::converter_kind() {
+            Some(node) => self.converters.get(node),
+            None => self.deployment.as_ref(),
+        }
+    }
+
     pub(super) fn conversation(turn: &VoiceTurn, depth: u32) -> Result<Arc<Self>> {
         let (work_id, revision) = turn
             .output
@@ -188,6 +202,8 @@ impl ExecutionPlan {
         };
         Ok(Arc::new(Self {
             binding,
+            deployment: turn.deployment.clone(),
+            converters: turn.converters.clone(),
             work_id,
             turn_id: Some(turn.id),
             purpose: "conversation",
@@ -270,6 +286,19 @@ impl ExecutionPlan {
             "deployment_version": version, "protocol": protocol,
             "step_limit": self.limit, "purpose": self.purpose,
         });
+        if let Some(destination) = &step.destination {
+            let bound = &destination.conversation;
+            // The SQL work ledger joins model_generation to the admitted
+            // turn owner. A converter can spend a step on a different client.
+            payload["node_generation"] = serde_json::json!(bound.generation);
+            payload["protocol"] = bound.protocol.clone().into();
+            payload["deployment_id"] = bound.profile.clone().into();
+            payload["model"] = bound.model.clone().into();
+            if matches!(step.terminal, "rate_limited" | "timeout") {
+                payload["cooldown_seconds"] = 30.into();
+                payload["recovery"] = "new_admission_after_expiry".into();
+            }
+        }
         if let Some(output) = self.speech_output {
             payload["speech_output"] = serde_json::json!(output);
             payload["device_audio"] = self.device_parts.is_some().into();
@@ -281,6 +310,8 @@ impl ExecutionPlan {
                     payload["sent_ports"] = serde_json::json!(live.sent_ports());
                 }
                 payload["model"] = model.model.clone().into();
+                payload["deployment_id"] = model.provider.clone().into();
+                payload["node_generation"] = serde_json::json!(model.generation);
             }
         }
         if let Some(fields) = serde_json::json!(step).as_object() {
@@ -324,6 +355,8 @@ impl BackgroundWork {
             };
             let plan = Arc::new(ExecutionPlan {
                 binding: Binding::Request(binding.clone()),
+                deployment: None,
+                converters: Default::default(),
                 work_id: self.id,
                 turn_id: self.turn_id,
                 purpose,
@@ -417,15 +450,29 @@ impl Step {
         } else {
             service.limits.online.clone()
         };
+        // Conversation cooldowns exclude future admissions only. Already
+        // bound tool receipts must stay on their authorized transport.
         ensure!(
-            lane.lock().unwrap().until.is_none_or(|t| start >= t),
+            plan.as_ref()
+                .and_then(|p| p.destination())
+                .is_some_and(|d| d.decision.is_some())
+                || lane.lock().unwrap().until.is_none_or(|t| start >= t),
             "model request rate limited"
         );
         if let Some(plan) = &plan {
             let Binding::Request(binding) = &plan.binding else {
                 anyhow::bail!("Live turns cannot dispatch a request model")
             };
-            service.check_binding(binding, mode)?;
+            if let Some(destination) = plan.destination() {
+                destination.check_authority()?;
+                service.check_binding(&destination.conversation, mode)?;
+            } else {
+                ensure!(
+                    super::graph_run::converter_kind().is_none(),
+                    "unbound converter"
+                );
+                service.check_binding(binding, mode)?;
+            }
         }
         Self::open(lane, plan, start, mode, bytes, tools)
     }
@@ -522,6 +569,7 @@ impl Step {
             let cumulative_request_bytes = budget.input_bytes;
             budget.steps.push(StepRecord {
                 model_step: plan.prior_steps + index + 1,
+                destination: plan.destination().cloned(),
                 started_at: Utc::now(),
                 node_path: super::graph_run::node_path(),
                 source_ordinal: super::graph_run::source_ordinal(),
@@ -555,6 +603,10 @@ impl Step {
         self.plan
             .as_ref()
             .map_or(end, |plan| plan.deadline.min(end))
+    }
+
+    pub(crate) fn timed_out(&mut self) {
+        self.terminal = Some("timeout");
     }
 
     pub(crate) fn rate_limited(&mut self) {
@@ -607,6 +659,14 @@ impl Drop for Step {
                 budget.steps[0].cumulative_request_bytes += media;
             }
             let record = &mut budget.steps[self.index];
+            if self.terminal.is_none() && Instant::now() >= plan.deadline {
+                self.terminal = Some("timeout");
+            }
+            if matches!(self.terminal, Some("rate_limited" | "timeout"))
+                && let Some(destination) = &record.destination
+            {
+                destination.cooldown(Instant::now());
+            }
             record.first_event_ms = self.first;
             record.elapsed_ms = Some(self.start.elapsed().as_millis() as u64);
             record.terminal = self.terminal.unwrap_or_else(|| {

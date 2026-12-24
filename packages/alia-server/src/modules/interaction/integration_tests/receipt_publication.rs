@@ -125,6 +125,7 @@ impl Drop for Install {
 /// A real effect is already in the ledger, but its owner has not handed the
 /// receipt back to Interaction yet. There is no sleep or timing assumption.
 struct HeldReceipt {
+    lose_reply: bool,
     inner: Arc<dyn crate::modules::execution::ToolExecution>,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -159,6 +160,16 @@ impl crate::modules::execution::ToolExecution for HeldReceipt {
         ));
         self.entered.notify_one();
         self.release.notified().await;
+        if self.lose_reply {
+            use crate::modules::execution::types::ToolAdmission;
+            let ToolAdmission::Recorded(effect) = admission else {
+                unreachable!()
+            };
+            return ToolAdmission::SubmissionUnconfirmed {
+                key: effect.key,
+                effect_id: Some(effect.effect_id),
+            };
+        }
         admission
     }
 }
@@ -319,6 +330,7 @@ async fn run_case(mut f: Fixture, native: bool, revoke: Revocation, publication:
     }
     modules.deployment = Arc::new(DeploymentManager::new(&config, HashMap::new()).unwrap());
     let gate = Arc::new(HeldReceipt {
+        lose_reply: false,
         inner: modules.execution.clone(),
         entered: Default::default(),
         release: Default::default(),
@@ -529,4 +541,74 @@ async fn run_case(mut f: Fixture, native: bool, revoke: Revocation, publication:
     eprintln!(
         "publication={publication:?} native={native} revoked={revoke:?} v1_requests={count} v2_requests=1 old_released=true effect_keys=1"
     );
+}
+
+/// Simulate losing a tool acknowledgement after its real transaction and
+/// before the host resumes. A newer publication cannot recover by replaying.
+#[tokio::test]
+async fn p1_08_autoflow_held_tool_and_missing_receipt_keep_original_binding() {
+    for lose_reply in [false, true] {
+        with_search_fixture(move |mut f,_| async move {
+            let original = Wire::start(true).await;
+            let next = Wire::start(false).await;
+            let install = Install::new();
+            let mut cfg = install.original(&original,Some(&next));
+            cfg.deployment.autoflow.enabled = vec!["chat".into(), "alternate".into()];
+            // The deployment publisher compare-and-swaps the same record as
+            // the in-memory snapshot, including the published candidate list.
+            let path=&cfg.config_path;
+            let mut data=std::fs::read_to_string(path).unwrap();
+            data.push_str(r#"
+[deployment.autoflow]
+enabled=["chat","alternate"]
+"#);
+            std::fs::write(path,data).unwrap();
+            let modules = Arc::get_mut(&mut f.modules).unwrap();
+            #[cfg(not(feature="harness-rig"))]
+            {modules.runner=Arc::new(NeutralRunner);}
+            modules.deployment=Arc::new(DeploymentManager::new(&cfg,HashMap::new()).unwrap());
+            let gate=Arc::new(HeldReceipt {lose_reply,inner:modules.execution.clone(),entered:Default::default(),release:Default::default()});
+            modules.execution=gate.clone();
+            f.policy.tools.max_tool_call_depth=1;
+            let mut turn=search_turn(&f).await;
+            let demand = crate::deployment::TurnDemand {
+                parts: vec![crate::deployment::PartKind::Text],
+                tools:true,session:"fixture".into(),..Default::default()
+            };
+            let snapshot=turn.deployment.take().unwrap();
+            turn.deployment=Some(snapshot.select_turn(&demand,tokio::time::Instant::now()).unwrap());
+            let before=turn.deployment.as_ref().unwrap().decision.as_ref().unwrap();
+            assert_eq!(before.selected,"chat");
+            let mut work=std::pin::pin!(generate(&f,&turn,QUERY));
+            tokio::select! {
+                result=&mut work=>panic!("tool did not run: {:?}",result.err()),
+                _=gate.entered.notified()=>{}
+            }
+            assert_eq!(original.count(),1);
+            assert_eq!(effect_count(&f).await,1);
+            let mut updated=cfg.deployment.clone();
+            updated.version=2;
+            updated.autoflow.preferred=Some("alternate".into());
+            f.modules.deployment.publish(1,updated).unwrap();
+            let later=f.modules.deployment.snapshot().unwrap().select_turn(&demand,tokio::time::Instant::now()).unwrap();
+            assert_eq!(later.conversation.profile,"alternate");
+            gate.release.notify_one();
+            let answer=work.await.unwrap();
+            if lose_reply {
+                assert!(answer.text.contains("could not verify"));
+            } else {
+                assert_eq!(answer.text,"original");
+            }
+            let physical=if lose_reply {1} else {2};
+            assert_eq!(original.count(),physical);
+            assert_eq!(next.count(),0);
+            assert_graph_trace(&f,&turn,physical);
+            let db=f.conversation.db.as_ref().unwrap();
+            let row=db.query_one(Statement::from_string(DatabaseBackend::Postgres,
+                "SELECT count(*) AS n FROM execution_effects WHERE invocation_key='tool:0' AND status='succeeded'")).await.unwrap().unwrap();
+            assert_eq!(row.try_get::<i64>("","n").unwrap(),1);
+            assert_eq!(effect_count(&f).await,1);
+            eprintln!("P1-08 version=1->2 missing_receipt={lose_reply} original={physical} replacement=0 ledger_key=tool:0 effects=1");
+        }).await;
+    }
 }

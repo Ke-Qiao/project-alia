@@ -39,6 +39,7 @@ pub(super) struct VoiceTask {
     pub lookup_attempt: Option<Uuid>,
     pub awaiting_receipt: bool,
     pub deployment: Option<Arc<crate::deployment::DeploymentSnapshot>>,
+    pub binding: crate::modules::interaction::admission::VoiceBinding,
     pub attempt: Option<Uuid>,
 }
 
@@ -61,6 +62,7 @@ impl VoiceTask {
             lookup_attempt: None,
             awaiting_receipt: false,
             deployment: None,
+            binding: Default::default(),
             attempt: None,
         }
     }
@@ -124,6 +126,10 @@ impl VoiceTask {
             .map_err(|_| Status::resource_exhausted("voice output supervision unavailable"))?;
         let metadata = Arc::get_mut(&mut producer).expect("unpublished producer");
         metadata.dialogue_notice = self.notice.clone();
+        metadata.dialogue_binding = self.binding.clone();
+        if let Some(frozen) = self.binding.get() {
+            self.deployment = Some(frozen.deployment.clone());
+        }
         if runtime.conversational && self.notice.as_deref() != Some(TIME_PROMPT) {
             let db = runtime.delivery.dialogue_db();
             journal::begin(db, self, metadata).await?;

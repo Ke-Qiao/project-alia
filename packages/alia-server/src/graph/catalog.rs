@@ -134,7 +134,10 @@ pub fn catalog() -> Vec<NodeSpec> {
             vec![
                 input(name, ty, limits),
                 input("run", "Present", trigger),
-                output("derived", &derived, limits),
+                PortSpec {
+                    many: kind == "transcribe",
+                    ..output("derived", &derived, limits)
+                },
             ],
         ));
         merge.push(input(name, &derived, limits));
@@ -158,6 +161,14 @@ pub fn catalog() -> Vec<NodeSpec> {
             vec![
                 output("parts", "Parts", PARTS),
                 output("admit", "Admission", ADMIT),
+                PortSpec {
+                    required: false,
+                    ..output("audio", "Audio", "只供显式接线的日记分支读取本轮录音。")
+                },
+                PortSpec {
+                    required: false,
+                    ..output("when_audio", "Present", "仅本轮有录音时触发日记转写。")
+                },
             ],
         ),
         NodeSpec {
@@ -178,6 +189,15 @@ pub fn catalog() -> Vec<NodeSpec> {
     ];
     nodes.extend(conversions);
     nodes.extend([
+        spec(
+            "journal",
+            "日记草稿",
+            vec![input(
+                "transcript",
+                "DerivedAudio",
+                "按来源序号接收转写，仅保留在本轮内存，不写入历史或外部服务。",
+            )],
+        ),
         spec("merge", "按来源合并", merge),
         model(
             "summarize",
@@ -213,7 +233,7 @@ pub fn catalog() -> Vec<NodeSpec> {
                 .map(|(id, ty, limits)| output(id, ty, limits))
                 .collect(),
         ),
-        spec("live", "Live 视听模型", live),
+        model("live", "Live 视听模型", live),
         spec(
             "delivery",
             "交付门控",
@@ -232,7 +252,7 @@ pub fn catalog() -> Vec<NodeSpec> {
     nodes
 }
 
-fn template(mode: &str, config: &DeploymentConfig) -> GraphDefinition {
+fn template(mode: &str, _config: &DeploymentConfig) -> GraphDefinition {
     let live = mode == "live";
     let composite = mode == "composite";
     let spoken = mode == "spoken";
@@ -298,14 +318,11 @@ fn template(mode: &str, config: &DeploymentConfig) -> GraphDefinition {
         .map(|kind| Node {
             id: kind.into(),
             kind: kind.into(),
-            profile: if kind == "live" {
-                config.live.as_ref().map(|v| v.provider.clone())
-            } else {
-                specs
-                    .iter()
-                    .any(|s| s.kind == kind && s.accepts_profile)
-                    .then(|| config.conversation.clone())
-            },
+            profile: None,
+            auto: specs.iter().any(|s| s.kind == kind && s.accepts_profile),
+            preferred: None,
+            candidates: vec![],
+            text_only: None,
             scope: if kind == "scope" {
                 SCOPES.map(String::from).into()
             } else {

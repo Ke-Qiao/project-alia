@@ -230,9 +230,15 @@ async fn deliver_tts_audio_inner(
         tracing::debug!("speech synthesis skipped: disabled");
         return TtsDeliveryOutcome::Skipped;
     }
-    let tts_request = speech
+    let mut tts_request = speech
         .map(|s| TtsRequest::with_speech(text, s))
         .unwrap_or_else(|| TtsRequest::plain(text));
+    if let Some(voice) = turn
+        .and_then(|turn| turn.deployment.as_ref())
+        .and_then(|d| d.requested_voice())
+    {
+        tts_request.voice_profile = Some(voice.to_owned());
+    }
     trace_tts_provider_adjustments(modules, debug_output, channel_id, user_id, &tts_request).await;
     let Some(admitted) = turn else {
         return TtsDeliveryOutcome::Skipped;

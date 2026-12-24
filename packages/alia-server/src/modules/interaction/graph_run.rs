@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::future::Future;
 
 struct StepScope {
+    kind: &'static str,
     path: String,
     input: Input,
 }
@@ -20,6 +21,12 @@ enum Input {
 }
 tokio::task_local! {
     static STEP: StepScope;
+}
+
+pub(super) fn converter_kind() -> Option<&'static str> {
+    STEP.try_with(|s| matches!(s.input, Input::Part(_)).then_some(s.kind))
+        .ok()
+        .flatten()
 }
 
 pub(super) fn node_path() -> Option<String> {
@@ -89,17 +96,25 @@ pub(super) fn validate(turn: &VoiceTurn) -> Result<usize> {
             "plan binding changed"
         );
     }
-    if graph.mode != "composite" {
+    if graph.mode != "composite" && !graph.steps.contains_key("journal") {
         return Ok(0);
     }
     ensure!(
-        !media::prior_media(),
+        graph.mode != "composite" || !media::prior_media(),
         "composite does not convert raw historical media"
     );
     let mut count = 0;
     if let Some(parts) = media::current_parts() {
         for part in parts.iter() {
+            if graph.mode != "composite" && !matches!(part, NativePart::Audio { .. }) {
+                continue;
+            }
             if let Some((kind, _)) = converter(part)? {
+                let bound = turn
+                    .converters
+                    .get(kind)
+                    .context("converter not admitted")?;
+                bound.check_authority()?;
                 ensure!(graph.steps.contains_key(kind), "missing converter");
                 count += 1;
             }
@@ -112,8 +127,12 @@ pub(super) async fn prepare(
     modules: &InteractionServices,
     turn: &VoiceTurn,
     mut messages: Vec<ChatMessage>,
+    trace: &mut super::trace::AgentTrace,
 ) -> Result<Vec<ChatMessage>> {
-    let Some(graph) = turn.graph().filter(|g| g.mode == "composite") else {
+    let Some(graph) = turn
+        .graph()
+        .filter(|g| g.mode == "composite" || g.steps.contains_key("journal"))
+    else {
         return Ok(messages);
     };
     let Some(parts) = media::current_parts() else {
@@ -121,9 +140,14 @@ pub(super) async fn prepare(
     };
     let mut ordered = Vec::with_capacity(parts.len());
     let mut bytes = 0usize;
+    let mut journal = Vec::new();
     for (i, part) in parts.iter().enumerate() {
+        if graph.mode != "composite" && !matches!(part, NativePart::Audio { .. }) {
+            continue;
+        }
         let (source, text) = if let Some((kind, instruction)) = converter(part)? {
             let scope = StepScope {
+                kind,
                 path: graph
                     .steps
                     .get(kind)
@@ -135,7 +159,13 @@ pub(super) async fn prepare(
                 validate_open_context(modules, turn, "llm_request").await?,
                 "converter grant expired"
             );
-            let llm = turn.model()?;
+            turn.model()?;
+            let bound = turn
+                .converters
+                .get(kind)
+                .context("missing converter selection")?;
+            bound.check_authority()?;
+            let llm = &bound.conversation;
             let prompt = [
                 ChatMessage::new(
                     "system",
@@ -162,7 +192,24 @@ pub(super) async fn prepare(
         };
         bytes += text.len();
         ensure!(bytes <= 256 * 1024, "derived text budget exceeded");
-        ordered.push(json!({"ordinal":i, "source":source, "text":text}));
+        if source == "transcribe" && graph.steps.contains_key("journal") {
+            journal.push((i, text.clone()));
+        }
+        if graph.mode == "composite" {
+            ordered.push(json!({"ordinal":i, "source":source, "text":text}));
+        }
+    }
+    if !journal.is_empty() {
+        // The graph authorizes an in-turn draft only. Keep its text local,
+        // outside model history, tool calls and durable event payloads.
+        let ordinals = journal.iter().map(|(i, _)| *i).collect::<Vec<_>>();
+        turn.context.lock().await.journal = journal;
+        trace.record(modules, "journal_consumed", "pipeline", None, json!({
+            "node_path": graph.steps["journal"], "count": ordinals.len(), "source_ordinals": ordinals,
+        })).await;
+    }
+    if graph.mode != "composite" {
+        return Ok(messages);
     }
     let user = messages.last_mut().context("missing admitted message")?;
     ensure!(
@@ -183,6 +230,15 @@ pub(super) async fn final_step<T>(
     };
     let (kind, input) = match graph.mode.as_str() {
         "live" => ("live", Input::Original),
+        "native" | "spoken"
+            if turn
+                .deployment
+                .as_ref()
+                .and_then(|d| d.decision.as_ref())
+                .is_some_and(|d| d.node == "native_text") =>
+        {
+            ("native_text", Input::Original)
+        }
         "native" | "spoken" => ("native", Input::Original),
         "composite" => ("summarize", Input::Derived),
         _ => anyhow::bail!("unknown compiled mode"),
@@ -192,5 +248,5 @@ pub(super) async fn final_step<T>(
         .get(kind)
         .context("missing compiled result producer")?
         .clone();
-    STEP.scope(StepScope { path, input }, work).await
+    STEP.scope(StepScope { kind, path, input }, work).await
 }

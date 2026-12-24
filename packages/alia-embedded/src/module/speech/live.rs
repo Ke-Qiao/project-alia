@@ -219,16 +219,32 @@ impl LiveSession {
     /// file alone. Any real change invalidates the entire prior activity.
     pub fn set_grants(&self, microphone: bool, camera: bool) -> Result<()> {
         let mut s = self.0.current()?;
+        self.grant_locked(&mut s, microphone, camera)
+    }
+
+    /// An active voice connection can require a different provider for video.
+    /// Return false without disturbing its grant until the user confirms.
+    pub fn request_camera(&self, confirm_switch: bool) -> Result<bool> {
+        let mut s = self.0.current()?;
+        let status = s.status;
+        if !confirm_switch && status.microphone && !status.camera && status.turn > 0 {
+            return Ok(false);
+        }
+        self.grant_locked(&mut s, status.microphone, true)?;
+        Ok(true)
+    }
+
+    fn grant_locked(&self, s: &mut State, microphone: bool, camera: bool) -> Result<()> {
         if s.status.generation > 0 && (s.status.microphone, s.status.camera) == (microphone, camera)
         {
             return Ok(());
         }
-        self.0.retire(&mut s)?;
+        self.0.retire(s)?;
         s.status.generation += 1;
         s.status.microphone = microphone;
         s.status.camera = camera;
         self.0.push(
-            &mut s,
+            s,
             Event::Grant(LiveGrant { microphone, camera }),
             Instant::now(),
         )?;

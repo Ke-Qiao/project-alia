@@ -54,6 +54,10 @@ pub(super) fn configure(f: &mut Fixture, url: &str) {
     f.config.policies.tools.max_tools_per_turn = 0;
 }
 
+#[path = "deployment/autoflow_browser.rs"]
+mod autoflow_browser;
+#[path = "deployment/autoflow_turn.rs"]
+mod autoflow_turn;
 #[path = "deployment/media.rs"]
 mod media;
 #[path = "deployment/queue.rs"]

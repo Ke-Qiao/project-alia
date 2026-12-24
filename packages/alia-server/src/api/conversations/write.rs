@@ -167,14 +167,8 @@ async fn send_message(
         .deployment
         .snapshot()
         .map_err(|_| AppError::Unavailable("model deployment unavailable"))?;
-    let (access, digest) = crate::media::Access::authorize(
-        &state.db,
-        auth.id,
-        id,
-        &deployment.conversation,
-        &body.parts,
-    )
-    .await?;
+    let (mut access, digest) =
+        crate::media::Access::authorize(&state.db, auth.id, id, &deployment, &body.parts).await?;
     // Pin only the deployment identity for this HTTP request. A retry enters
     // through authorize again with the deployment active at that admission.
     let target = access.target().to_owned();
@@ -185,6 +179,45 @@ async fn send_message(
     }
     let history = access.describe(body.parts)?;
     let epochs = capture_source_epochs(&state.db, auth.id).await?;
+    let source = crate::modules::memory::context::ContextSource {
+        owner_id: auth.id,
+        conversation_id: Some(id),
+        request_id: Uuid::new_v4(),
+        source_event_id: None,
+        source_received_at: received_at,
+        source_privacy_epoch: epochs.privacy_epoch,
+        channel_id: WEB_CHANNEL.into(),
+    };
+    let policy = state.interaction_policies.read().await.conversation.clone();
+    use crate::modules::interaction::admission;
+    let (mut demand, prior) =
+        admission::requirements(&state.modules.context, &source, &policy, &text, false)
+            .await
+            .map_err(|_| AppError::Unavailable("conversation context unavailable"))?;
+    demand.deadline = Some(expires);
+    if access
+        .requirements(&deployment, &history, &prior, &mut demand)
+        .await
+        .is_err()
+    {
+        use crate::modules::interaction::conversation::{
+            ConversationEventEntry, ConversationStore,
+        };
+        let _ = state.modules.conversation.append_event(id, ConversationEventEntry {
+            turn_id:source.request_id,sequence:0,event_type:"selection_rejected".into(),actor:"pipeline".into(),summary:None,
+            payload:serde_json::json!({"deployment_version":deployment.version,"reason":"historical_media","sent":false}),
+        }).await;
+        return Err(AppError::Unavailable(
+            "historical media unavailable or no longer authorized",
+        ));
+    }
+    let (deployment, converters) = admission::select(
+        &deployment, &demand, access.allowed_summaries(&deployment),
+        state.modules.conversation.as_ref(), &source,
+    )
+        .await.map_err(|_|AppError::Validation("No eligible model for this input. Enable a model authorized for the complete input and resubmit.".into()))?;
+    access.converters = converters;
+    access.bind(&deployment).map_err(|_| AppError::Forbidden)?;
     let parts = access.resolve(&history, false).await?;
     enqueue(&state.web_input, |reply| WebInput {
         db: state.db.clone(),
@@ -231,7 +264,7 @@ async fn replay(
     request: Uuid,
     digest: &str,
     text: &str,
-    target: &str,
+    target: &[String],
 ) -> Result<Option<Response>> {
     let conflict =
         || AppError::Conflict("request already admitted without a matching visible reply".into());
@@ -328,7 +361,7 @@ async fn lock_grants(
     turn: Uuid,
     owner: Uuid,
     session: Uuid,
-    target: &str,
+    target: &[String],
 ) -> Result<()> {
     let grants=tx.query_one(Statement::from_sql_and_values(DatabaseBackend::Postgres,
         "WITH required AS (
@@ -337,10 +370,10 @@ async fn lock_grants(
          ), visible AS (
             SELECT m.media_id FROM required r JOIN web_media file ON file.media_id=r.media_id
             JOIN active_web_media m ON m.media_id=file.media_id
-            WHERE m.owner_id=$2 AND m.session_id=$3 AND m.deployment=$4 AND NOT m.preview_only AND (NOT r.historical OR m.allow_history)
+            WHERE m.owner_id=$2 AND m.session_id=$3 AND (m.deployment=ANY($4::text[]) OR m.metadata->'destinations' ?| $4::text[]) AND NOT m.preview_only AND (NOT r.historical OR m.allow_history)
             FOR SHARE OF file
          ) SELECT (SELECT count(*) FROM required)=(SELECT count(*) FROM visible) AS granted",
-        [turn.into(),owner.into(),session.into(),target.into()])).await.map_err(AppError::Database)?.ok_or(AppError::Forbidden)?;
+        [turn.into(),owner.into(),session.into(),target.to_vec().into()])).await.map_err(AppError::Database)?.ok_or(AppError::Forbidden)?;
     if !grants
         .try_get::<bool>("", "granted")
         .map_err(AppError::Database)?

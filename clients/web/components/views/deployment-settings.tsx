@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 
+import { DeploymentOnboarding } from './deployment-onboarding';
 import { FrameSection } from '@/components/alia/frame-section';
 import { PageHeader } from '@/components/alia/page';
 import { EmptyState } from '@/components/alia/steps';
@@ -66,36 +67,50 @@ export function DeploymentSettings() {
           {status.data.last_failure && <p className="w-full wrap-anywhere text-destructive-foreground">{status.data.last_failure}</p>}
         </FramePanel>
       </FrameSection>
-      {value && (
-        <FrameSection
-          description="每项任务只会调用指定的模型。同一配置的模型 ID 会同时影响使用它的所有任务。"
-          footer={(
-            <>
-              <span aria-live="polite">{conflict ? '版本已变化，请重新载入。' : (error || (draft ? '有未发布的更改' : '已与服务器同步'))}</span>
-              <Button disabled={!draft || Boolean(conflict) || busy} loading={busy} onClick={() => { void save(); }}>发布部署</Button>
-            </>
-          )}
-          title="任务分配"
-        >
-          <FramePanel className="divide-y">
-            {assignments.map(([key, label]) => (
-              <label className="flex items-center justify-between gap-3 px-4 py-3 text-sm" key={key}>
-                {label}
-                <select className="max-w-1/2 rounded-lg border bg-background px-3 py-1.5" disabled={busy} onChange={event => setDraft({ ...value, [key]: event.target.value || null })} value={value[key] ?? ''}>
-                  {key !== 'conversation' && <option value="">不启用</option>}
-                  {profiles.map(([id]) => <option key={id} value={id}>{id}</option>)}
-                </select>
-              </label>
-            ))}
-            {profiles.map(([id, profile]) => (
-              <label className="flex flex-col gap-2 px-4 py-3 text-sm" key={id}>
-                <span>{id} · 模型 ID</span>
-                <Input disabled={busy} maxLength={256} onChange={event => setDraft({ ...value, profiles: { ...value.profiles, [id]: { ...profile, model: event.target.value } } })} value={profile.model} />
-                <span className="wrap-anywhere text-muted-foreground text-xs">{profile.provider} · {profile.combinations?.join(' / ')}</span>
-              </label>
-            ))}
-          </FramePanel>
-        </FrameSection>
+      {current && (
+        <DeploymentOnboarding
+          current={current}
+          key={current.version}
+          locked={busy || !!draft}
+          refresh={async result => {
+            if (result) await status.mutate(result, { revalidate: false });
+            else await status.mutate();
+          }}
+        />
+      )}
+      {value && profiles.length > 0 && (
+        <details>
+          <summary className="cursor-pointer text-sm">高级设置 · 任务分配</summary>
+          <FrameSection
+            description="后台任务独立配置。修改模型 ID 会影响引用它的所有任务，并可能需要重新验证。"
+            footer={(
+              <>
+                <span aria-live="polite">{conflict ? '版本已变化，请重新载入。' : (error || (draft ? '有未发布的更改' : '已与服务器同步'))}</span>
+                <Button disabled={!draft || Boolean(conflict) || busy} loading={busy} onClick={() => { void save(); }}>发布部署</Button>
+              </>
+            )}
+            title="任务分配"
+          >
+            <FramePanel className="divide-y">
+              {assignments.map(([key, label]) => (
+                <label className="flex items-center justify-between gap-3 px-4 py-3 text-sm" key={key}>
+                  {label}
+                  <select className="max-w-1/2 rounded-lg border bg-background px-3 py-1.5" disabled={busy} onChange={event => setDraft({ ...value, [key]: event.target.value || null })} value={value[key] ?? ''}>
+                    {key !== 'conversation' && <option value="">不启用</option>}
+                    {profiles.map(([id]) => <option key={id} value={id}>{id}</option>)}
+                  </select>
+                </label>
+              ))}
+              {profiles.map(([id, profile]) => (
+                <label className="flex flex-col gap-2 px-4 py-3 text-sm" key={id}>
+                  <span>{id} · 模型 ID</span>
+                  <Input disabled={busy} maxLength={256} onChange={event => setDraft({ ...value, profiles: { ...value.profiles, [id]: { ...profile, model: event.target.value } } })} value={profile.model} />
+                  <span className="wrap-anywhere text-muted-foreground text-xs">{profile.provider} · {profile.combinations?.join(' / ')}</span>
+                </label>
+              ))}
+            </FramePanel>
+          </FrameSection>
+        </details>
       )}
     </>
   );

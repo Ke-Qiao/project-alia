@@ -80,6 +80,7 @@ mod production {
     use crate::{config::ServerConfig, deployment::DeploymentManager};
     use axum::{Json, Router, http::Uri, response::IntoResponse, routing::post};
 
+    mod autoflow;
     mod published;
 
     struct Wire {

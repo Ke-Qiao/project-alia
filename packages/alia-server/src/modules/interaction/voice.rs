@@ -80,8 +80,68 @@ pub(super) async fn process_recognized_voice(
     if input.cancel.is_cancelled() {
         return Ok(());
     }
-    let admission =
-        super::speech::admit(&input, &deployment, channel.as_ref(), modules.tts.enabled()).await?;
+    let producer = input.output.as_ref().map(|o| o.producer.as_ref());
+    let original = deployment.conversation.generation;
+    let (deployment, converters, session) =
+        if input.live.is_some() || producer.is_some_and(|p| p.dialogue_notice.is_some()) {
+            (deployment, Default::default(), None)
+        } else if let Some(frozen) = producer.and_then(|p| p.dialogue_binding.get()) {
+            frozen.deployment.check_authority()?;
+            (
+                frozen.deployment.clone(),
+                frozen.converters.clone(),
+                frozen.session,
+            )
+        } else {
+            if let Some(clip) = &input.audio {
+                clip.validate(&input)?;
+            }
+            super::admission::channel(
+                modules,
+                &deployment,
+                crate::modules::memory::context::ContextSource {
+                    owner_id: Uuid::parse_str(&input.user_id)?,
+                    request_id: input.request_id,
+                    channel_id: channel_id.clone(),
+                    conversation_id: None,
+                    source_event_id: None,
+                    source_received_at: input.source_received_at,
+                    source_privacy_epoch: input.source_privacy_epoch,
+                },
+                &policy.conversation,
+                if input.audio.is_some() {
+                    ""
+                } else {
+                    &input.transcript
+                },
+                input.audio.as_ref().map(|audio| audio.wav_bytes()),
+                true,
+                producer
+                    .and_then(|p| p.dialogue_task)
+                    .is_some_and(|(_, rev)| rev > 1),
+            )
+            .await?
+        };
+    let admission = super::speech::admit(
+        &input,
+        &deployment,
+        &converters,
+        channel.as_ref(),
+        modules.tts.enabled(),
+    )
+    .await?;
+    if input.live.is_none()
+        && deployment.decision.is_some()
+        && let Some(producer) = producer.filter(|p| p.dialogue_notice.is_none())
+    {
+        super::admission::VoiceAdmission {
+            deployment: deployment.clone(),
+            converters: converters.clone(),
+            session,
+        }
+        .pin(producer, original)
+        .await?;
+    }
     let target = DeliveryTarget {
         voice: Some(VoiceSessionScope {
             session_id: input.session_id,
@@ -99,6 +159,8 @@ pub(super) async fn process_recognized_voice(
         )
         .await;
     turn.deployment = Some(deployment);
+    turn.converters = converters;
+    turn.selected_session = session;
     turn.live = input.live;
     turn.speech = Some(admission.plan);
     turn.voice_scope = Some(VoiceSessionScope {

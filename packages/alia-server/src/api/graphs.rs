@@ -70,6 +70,9 @@ pub struct GraphWorkspace {
     pub catalog: Vec<NodeSpec>,
     pub templates: BTreeMap<String, GraphDefinition>,
     pub profiles: Vec<String>,
+    pub live_profiles: Vec<String>,
+    pub enabled_profiles: Vec<String>,
+    pub can_simplify: bool,
     pub diagnostics: Vec<Diagnostic>,
     pub plan: Option<CompiledGraph>,
     pub preview_digest: Option<String>,
@@ -128,9 +131,20 @@ fn workspace(
         profiles: config
             .profiles
             .iter()
-            .filter(|(_, p)| p.kind == LlmProfileKind::Chat)
+            .filter(|(id, p)| {
+                p.kind == LlmProfileKind::Chat
+                    && config.allows(id, "conversation")
+                    && config.autoflow.policies.get(*id).is_none_or(|p| {
+                        !p.require_evidence || config.chat_candidates().contains(id)
+                    })
+            })
             .map(|(id, _)| id.clone())
             .collect(),
+        live_profiles: config.live_candidates(),
+        enabled_profiles: config.chat_candidates(),
+        can_simplify: plan
+            .as_ref()
+            .is_some_and(|p| graph::can_simplify(p, config)),
         plan,
         diagnostics,
         preview_digest: None,
@@ -161,7 +175,7 @@ fn preview(
         // plan can still point to an available but no longer selected profile.
         if graph.confirmed
             && let Ok(plan) = graph::compile(&graph, &config)
-            && plan.mode == "composite"
+            && (plan.mode == "composite" || plan.steps.contains_key("journal"))
             && (item.conversion_destination.is_none()
                 || GraphVersion::destination(&config, &plan)? != item.conversion_destination)
         {
@@ -179,15 +193,25 @@ fn preview(
     // Rebuild from the graph only, with today's deployment, even on rollback.
     let mut result = workspace(&config, graphs, chosen);
     if let Some(plan) = &result.plan
+        && let Some(gap) = graph::required_gap(&config, plan)
+    {
+        result.diagnostics.push(gap);
+        result.plan = None;
+    }
+    if let Some(plan) = &result.plan
         && plan.mode != "live"
-        && crate::bootstrap::factory::create_llm(&config, &plan.profile).is_err()
+        && let Some((kind, _)) = plan.bindings.iter().find(|(_, binding)| {
+            binding
+                .candidates
+                .iter()
+                .all(|id| crate::bootstrap::factory::create_llm(&config, id).is_err())
+        })
     {
         result.diagnostics.push(Diagnostic {
             code: "binding_unavailable".into(),
             path: plan
                 .steps
-                .get("native")
-                .or_else(|| plan.steps.get("summarize"))
+                .get(kind)
                 .cloned()
                 .unwrap_or_else(|| "graph".into()),
             port: "profile".into(),
@@ -338,7 +362,7 @@ pub async fn replace_graph(
         }
         if body.selected.len() > 128
             || body.selected.iter().any(|id| id.len() > 128)
-            || !matches!(body.target.as_str(), "native" | "composite")
+            || !matches!(body.target.as_str(), "native" | "composite" | "answer")
         {
             return Err(AppError::Validation("invalid replacement selection".into()));
         }

@@ -284,14 +284,14 @@ struct CompletedAnswer {
 }
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Focus {
+pub(super) enum Focus {
     Continue,
     Reset,
     Recall,
 }
 
 /// A topic boundary is a user instruction. History and tool output cannot request one.
-fn explicit_focus(text: &str) -> Focus {
+pub(super) fn explicit_focus(text: &str) -> Focus {
     let text = text.trim().to_lowercase();
     let starts = |prefixes: &[&str]| {
         prefixes.iter().any(|prefix| {
@@ -620,6 +620,8 @@ async fn prepare_turn(request: &GenerationRequest<'_>) -> anyhow::Result<Option<
                 "source_received_at": source_received_at,
                 "deployment_version": deployment_version,
                 "graph": super::graph_run::trace_topology(admitted_turn),
+                "selection": admitted_turn.deployment.as_ref().and_then(|d| d.decision.as_ref()),
+                "conversion_selections": admitted_turn.converters.values().filter_map(|d| d.decision.as_ref()).collect::<Vec<_>>(),
                 "model_generation": generation_id,
                 "protocol": protocol,
                 "focus": focus,
@@ -1106,7 +1108,9 @@ async fn run_model(
     let plan = super::plan::ExecutionPlan::conversation(admitted_turn, depth)?;
     let result = plan
         .run(Box::pin(async {
-            let messages = super::graph_run::prepare(modules, admitted_turn, messages).await?;
+            let messages =
+                super::graph_run::prepare(modules, admitted_turn, messages, &mut prepared.trace)
+                    .await?;
             super::graph_run::final_step(
                 admitted_turn,
                 execute_llm_response(

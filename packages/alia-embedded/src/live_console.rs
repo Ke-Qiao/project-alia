@@ -28,7 +28,7 @@ pub async fn run(node: EmbeddedNode) -> Result<()> {
     }
 }
 
-const HELP: &str = "mic on|off   camera on|off   begin   correct   end   等一下   继续   停
+const HELP: &str = "mic on|off   camera on|off|switch   begin   correct   end   等一下   继续   停
 text <message>   image <JPEG path>   frame <camera index>   status   quit
 Changing a grant retires the current turn. Each frame command captures one new image.";
 
@@ -78,9 +78,14 @@ async fn dispatch(
     let status = session.status();
     match command {
         "mic on" | "mic off" => session.set_grants(command == "mic on", status.camera)?,
-        "camera on" | "camera off" => {
-            session.set_grants(status.microphone, command == "camera on")?
+        "camera on" | "camera switch" => {
+            if !session.request_camera(command == "camera switch")? {
+                println!(
+                    "Voice stays active. Adding video may switch providers. Use camera switch to authorize a new connection, then begin."
+                );
+            }
         }
+        "camera off" => session.set_grants(status.microphone, false)?,
         "begin" => *turn = Some(session.begin()?),
         "correct" => *turn = Some(session.correct()?),
         "status" => (),

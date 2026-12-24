@@ -3,20 +3,33 @@
 import { useState } from 'react';
 
 import { Button } from '@/components/ui/button';
-import { getGraphReplay, listGraphTurns } from '@/lib/api/generated';
+import { useGraphReplay } from '@/components/graph/use-graph-replay';
 import type { GraphReplay as Replay } from '@/lib/api/generated';
 import { firstWhere } from '@/lib/collections';
-import { useData } from '@/lib/data';
 
 const phases = new Map(Object.entries({
   admitted: '准入', requested: '申请', declared: '声明', proposed: '提议', dispatched: '已派发', waiting: '等待',
   completed: '完成', read_completed: '读取完成', committed: '已写入对话', pending_approval: '待批准', approved: '已批准',
-  interrupted: '中断', cancelled: '已取消', failed: '失败', rejected: '拒绝', skipped: '跳过', model: '模型请求',
+  interrupted: '中断', cancelled: '已取消', failed: '失败', timeout: '超时', rejected: '拒绝', skipped: '跳过', model: '模型请求',
   synthesis: '发起合成', delivered: '已交付', submitted: '已提交播放', reused: '复用回执', rate_limited: '超出限额',
   tool_proposal: '提出工具申请', invalid_batch: '无效批次', not_submitted: '未提交', cache: '缓存命中',
-  clarification: '请求澄清', dialogue_notice: '会话通知'
+  clarification: '请求澄清', dialogue_notice: '会话通知', journal_consumed: '日记已接收转写',
+  fixed: '固定部署', preferred: '用户首选', continuity: '沿用同类请求', published_order: '已发布顺序',
+  cost: '费用优先', latency: '延迟优先'
 }));
 const term = (value: string) => phases.get(value) ?? '未知';
+
+export function SelectionDetail({ replay, selection = replay.selection }: { replay: Replay, selection?: Replay['selection'] }) {
+  if (!selection) return <small>该轮没有选模记录。</small>;
+  const step = firstWhere(replay.events, e => e.phase === 'model' && e.path === replay.graph.steps[selection.node]);
+  return (
+    <p className="break-all" data-testid="replay-selection">
+      v{replay.version} · {selection.node === 'native_text' ? '纯文字' : selection.node} · {selection.selected}
+      {step?.model && step.model !== selection.selected ? ' / ' + step.model : ''}
+      {' · '}{term(selection.reason)} · 重选 {selection.retries} 次
+    </p>
+  );
+}
 
 function Timeline({ replay }: { replay: Replay }) {
   const [index, setIndex] = useState(0);
@@ -35,6 +48,8 @@ function Timeline({ replay }: { replay: Replay }) {
         <span>工具派发 {replay.dispatched ?? '未知'} · 完成 {replay.completed ?? '未知'}</span>
         <span>已提交 / 已播放（帧） {replay.submitted_frames ?? '未知'} / {replay.presented_frames ?? '未知'}</span>
       </div>
+      <SelectionDetail replay={replay} />
+      {replay.conversion_selections.map(selection => <SelectionDetail key={selection.node} replay={replay} selection={selection} />)}
       <div className="flex flex-wrap gap-2" aria-label="当轮接线">
         {graph.edges.map(edge => (
           <span
@@ -55,6 +70,7 @@ function Timeline({ replay }: { replay: Replay }) {
       <div aria-live="polite" className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-md bg-muted p-3">
         <strong>{current.path ?? '未知节点'} · {term(current.phase)}</strong>
         {current.reason && <span>{term(current.reason)}</span>}
+        {current.deployment_id && <span>{current.deployment_id} · {current.model}</span>}
         {current.source_ordinal != null && <span>第 {current.source_ordinal + 1} 个部件</span>}
         <span>耗时 {current.elapsed_ms == null ? '未知' : `${current.elapsed_ms} ms`}</span>
         <span>输入 / 输出词元 {current.input_tokens ?? '未知'} / {current.output_tokens ?? '未知'}</span>
@@ -72,11 +88,8 @@ function Timeline({ replay }: { replay: Replay }) {
   );
 }
 
-export function GraphReplay() {
-  const [turn, setTurn] = useState('');
-  const turns = useData(listGraphTurns, {});
-  const row = firstWhere(turns.data ?? [], item => item.turn_id === turn) ?? turns.data?.[0];
-  const replay = useData(getGraphReplay, row ? { path: { session: row.session_id, turn: row.turn_id } } : null);
+export function GraphReplayPanel({ state }: { state: ReturnType<typeof useGraphReplay> }) {
+  const { turns, row, replay, setTurn } = state;
   return (
     <section aria-label="只读回放" className="grid gap-3 text-sm">
       <div className="flex flex-wrap items-center gap-2">
@@ -93,4 +106,9 @@ export function GraphReplay() {
           : <p>{turns.isLoading || replay.isLoading ? '正在读取记录…' : '尚无接线记录。发起一次对话后刷新。'}</p>)}
     </section>
   );
+}
+
+export function GraphReplay() {
+  const state = useGraphReplay();
+  return <GraphReplayPanel state={state} />;
 }

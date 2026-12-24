@@ -100,7 +100,7 @@ pub async fn upload_media(
     }
     let target =
         || super::media_target(&state).ok_or(AppError::Unavailable("model deployment unavailable"));
-    let binding = target()?;
+    let grants = target()?;
     let epochs = capture_source_epochs(&state.db, auth.id).await?;
     let mut reservation = Reservation::reserve(
         &state.db,
@@ -130,12 +130,20 @@ pub async fn upload_media(
             return Err(invalid());
         }
         reservation.check().await?;
-        let metadata = media::inspect::inspect(&mime, &bytes)
+        let mut metadata = media::inspect::inspect(&mime, &bytes)
             .await
             .map_err(|_| invalid())?;
-        if binding != target()? {
+        let snapshot = state
+            .modules
+            .deployment
+            .snapshot()
+            .map_err(|_| AppError::Unavailable("model deployment unavailable"))?;
+        if grants != media::media_grants(&snapshot) {
             return Err(AppError::Forbidden);
         }
+        metadata["destinations"] = serde_json::json!(media::recipients(&snapshot));
+        metadata["summarizers"] = serde_json::json!(media::summarizers(&snapshot));
+        let binding = media::target(&snapshot.conversation);
         let media_id = reservation
             .publish(
                 &mime,
@@ -176,7 +184,7 @@ pub async fn preview_media(
 ) -> Result<Response> {
     owner(&state, &auth, id).await?;
     let row=state.db.query_one(Statement::from_sql_and_values(Postgres,
-        "SELECT mime_type,bytes FROM active_web_media WHERE media_id=$1 AND owner_id=$2 AND session_id=$3 AND deployment=$4",
+        "SELECT mime_type,bytes FROM active_web_media WHERE media_id=$1 AND owner_id=$2 AND session_id=$3 AND (deployment=ANY($4::text[]) OR metadata->'destinations' ?| $4::text[])",
         [media_id.into(),auth.id.into(),id.into(),super::media_target(&state).into()])).await.map_err(AppError::Database)?.ok_or(AppError::Forbidden)?;
     let mime: String = row.try_get("", "mime_type").map_err(AppError::Database)?;
     let bytes: Vec<u8> = row.try_get("", "bytes").map_err(AppError::Database)?;

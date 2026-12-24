@@ -19,6 +19,10 @@ pub struct DeploymentConfig {
     #[schema(ignore)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<crate::deployment::GraphPublication>,
+    #[serde(default, skip_serializing_if = "super::AutoFlow::empty")]
+    pub autoflow: super::AutoFlow,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<crate::deployment::evidence::Evidence>,
     pub conversation: String,
     /// Separate, opt-in voice transport. Never inferred from a chat profile.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,7 +115,14 @@ impl DeploymentConfig {
             let path = format!("deployment.providers.{id}");
             validate_provider(&path, provider.as_ref())?;
         }
-        if let Some(live) = &self.live {
+        self.autoflow.validate(self)?;
+        ensure!(
+            self.live.is_some() || self.autoflow.live.is_empty(),
+            "Live candidates require an enabled entry"
+        );
+        let mut live_ids = BTreeSet::new();
+        for live in self.live.iter().chain(&self.autoflow.live) {
+            ensure!(live_ids.insert(&live.provider), "duplicate Live provider");
             let LlmProviderProfileRef::Gemini(provider) =
                 self.llm_provider_profile(&live.provider)?
             else {
@@ -119,8 +130,11 @@ impl DeploymentConfig {
             };
             ensure!(
                 LiveConfig::valid_model(&live.model)
-                    && live.combination == "manual_av_image_text_audio",
-                "deployment.live requires a verified manual_av_image_text_audio combination"
+                    && matches!(
+                        live.combination.as_str(),
+                        "manual_av_image_text_audio" | "manual_voice_audio"
+                    ),
+                "deployment.live requires a verified manual voice or audiovisual combination"
             );
             let origin = rig_reqwest::reqwest::Url::parse(&provider.base_url)?;
             ensure!(
@@ -137,10 +151,17 @@ impl DeploymentConfig {
                 .with_context(|| format!("{path}.provider is missing"))?;
             validate_profile(&path, profile, provider)?;
         }
+        ensure!(
+            !self.conversation.is_empty()
+                || (self.autoflow.enabled.is_empty()
+                    && self.publication.is_none()
+                    && self.live.is_none()),
+            "deployment.conversation required for an active graph"
+        );
         for (task, id, kind) in [
             (
                 "conversation",
-                Some(&self.conversation),
+                (!self.conversation.is_empty()).then_some(&self.conversation),
                 LlmProfileKind::Chat,
             ),
             (
@@ -167,6 +188,10 @@ impl DeploymentConfig {
         ] {
             let Some(id) = id else { continue };
             ensure!(valid_id(id), "deployment.{task} is not a valid profile ID");
+            ensure!(
+                self.allows(id, task),
+                "deployment.{task} purpose not allowed"
+            );
             let profile = self
                 .llm_profile(id)
                 .with_context(|| format!("deployment.{task} references missing profile {id}"))?;
@@ -208,7 +233,7 @@ impl DeploymentConfig {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id
             .bytes()
@@ -216,7 +241,7 @@ fn valid_id(id: &str) -> bool {
         && !matches!(id, "." | "..")
 }
 
-fn valid_model(id: &str) -> bool {
+pub(super) fn valid_model(id: &str) -> bool {
     (1..=256).contains(&id.len())
         && id.split('/').all(|segment| {
             !matches!(segment, "" | "." | "..")
@@ -228,14 +253,10 @@ fn valid_model(id: &str) -> bool {
 }
 
 pub(crate) fn validate_provider(path: &str, provider: LlmProviderProfileRef<'_>) -> Result<()> {
-    let (url, credential) = match provider {
-        LlmProviderProfileRef::OpenAi(p) => (&p.base_url, &p.credential_env),
-        LlmProviderProfileRef::Gemini(p) => (&p.base_url, &p.credential_env),
-        LlmProviderProfileRef::Anthropic(p) => {
-            ensure!(p.version == "2023-06-01", "{path}.version is unsupported");
-            (&p.base_url, &p.credential_env)
-        }
-    };
+    if let LlmProviderProfileRef::Anthropic(p) = provider {
+        ensure!(p.version == "2023-06-01", "{path}.version is unsupported");
+    }
+    let (url, credential) = provider.connection();
     let local = validate_endpoint(&format!("{path}.base_url"), url)?;
     ensure!(
         (local && credential.is_empty())
@@ -252,7 +273,7 @@ pub(crate) fn validate_provider(path: &str, provider: LlmProviderProfileRef<'_>)
     Ok(())
 }
 
-fn validate_endpoint(path: &str, endpoint: &str) -> Result<bool> {
+pub(super) fn validate_endpoint(path: &str, endpoint: &str) -> Result<bool> {
     let url =
         rig_reqwest::reqwest::Url::parse(endpoint).with_context(|| format!("{path} is invalid"))?;
     let local = url.host_str().is_some_and(|host| {

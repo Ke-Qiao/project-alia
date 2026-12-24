@@ -138,6 +138,37 @@ fn audio(offset: u64, marker: i16) -> AudioFrame {
 }
 
 #[tokio::test]
+async fn p4_08_camera_request_keeps_voice_and_never_captures_before_switch() {
+    let mut d = Device::new(false).await;
+    let voice = d.begin(true, false).await;
+    let generation = d.session.status().generation;
+    assert!(!d.session.request_camera(false).unwrap());
+    assert_eq!(d.session.status().generation, generation);
+    assert!(
+        voice
+            .camera(|| panic!("opened before confirmation"))
+            .is_err()
+    );
+    assert!(futures::poll!(d.stream.next()).is_pending());
+    voice
+        .audio(audio(0, 1), &mut CaptureClock::default())
+        .unwrap();
+    assert!(matches!(d.sent().await.event, Some(Event::Audio(_))));
+
+    assert!(d.session.request_camera(true).unwrap());
+    assert_eq!(d.session.status().generation, generation + 1);
+    assert!(matches!(d.sent().await.event, Some(Event::Grant(g)) if g.microphone && g.camera));
+    let av = d.session.begin().unwrap();
+    d.action(Kind::Begin).await;
+    assert!(voice.camera(|| panic!("stale camera")).is_err());
+    assert!(av.camera(|| Ok(header(128, 2))).unwrap());
+    assert!(
+        matches!(d.sent().await.event, Some(Event::CameraJpeg(data)) if data == header(128, 2))
+    );
+    assert!(futures::poll!(d.stream.next()).is_pending());
+}
+
+#[tokio::test]
 async fn p4_06_original_consent_blocks_late_media_and_rebinding_at_writer() {
     let (mut a, mut b) = tokio::join!(Device::new(false), Device::new(false));
     let first = a.begin(true, false).await;
