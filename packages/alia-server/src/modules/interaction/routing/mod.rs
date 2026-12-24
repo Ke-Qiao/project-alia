@@ -47,9 +47,10 @@ pub enum RouteDecision {
 }
 
 mod jev;
+mod openai;
 mod service;
 
-pub use jev::{JevRouter, RULES_VERSION as JEV_RULES_VERSION};
+pub use jev::{DecisionRouter, JevRouter, RULES_VERSION as JEV_RULES_VERSION};
 
 pub use service::{
     Classification, LlmMode, RouteObservation, RoutedDecision, RouterConfig, RouterService,

@@ -7,6 +7,7 @@ use crate::voice::{MAX_WINDOW_BYTES, PcmWindow, SAMPLE_RATE_HZ};
 
 const PRE_ROLL_BYTES: usize = 9_600; // 300 ms.
 const ENDPOINT_SAMPLES: u64 = 11_200; // 700 ms, an evaluation cadence, not turn completion.
+const OVERLAP_PREVIEW_SAMPLES: u64 = 4_800; // Start evaluating 300 ms into a pause.
 pub const MAX_FRAME_SAMPLES: usize = 1_600;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -27,16 +28,40 @@ pub struct CaptureWindow {
     next_sample: u64,
     revision: u64,
     silence_samples: u64,
+    speech_start: u64,
+    correction_probes: usize,
+    prefix_revision: Option<u64>,
     active: bool,
     audio: Vec<u8>,
     pre_roll: Vec<u8>,
     pre_roll_received: VecDeque<(usize, SystemTime)>,
     source_received_at: Option<SystemTime>,
     evaluated_revision: Option<u64>,
+    previewed_revision: Option<u64>,
+    extended_endpoint: bool,
+    recheck_revision: Option<u64>,
+    trim_silent_padding: bool,
+    rechecked_revision: Option<u64>,
     last_received_at: Option<SystemTime>,
 }
 
 impl CaptureWindow {
+    pub fn with_extended_endpoint(enabled: bool) -> Self {
+        Self {
+            extended_endpoint: enabled,
+            ..Default::default()
+        }
+    }
+
+    pub fn recheck_after_silence(&mut self) {
+        self.recheck_revision = Some(self.revision);
+        self.trim_silent_padding = false;
+    }
+
+    pub fn recheck_speech_after_silence(&mut self) {
+        self.recheck_after_silence();
+        self.trim_silent_padding = true;
+    }
     /// `received_at` is supplied by the receiving host when it accepts the
     /// frame; a device-provided capture timestamp is not a trusted source time.
     pub fn push(
@@ -63,7 +88,11 @@ impl CaptureWindow {
             .revision
             .checked_add(u64::from(speech))
             .ok_or(CaptureError::ClockExhausted)?;
-        let append = self.active && (speech || self.silence_samples < ENDPOINT_SAMPLES);
+        let extra_silence = self.extended_endpoint
+            && self.audio.len() + pcm.len() <= MAX_WINDOW_BYTES
+            && self.silence_samples < ENDPOINT_SAMPLES * 2;
+        let append =
+            self.active && (speech || self.silence_samples < ENDPOINT_SAMPLES || extra_silence);
         let required = if !self.active && speech {
             self.pre_roll.len() + pcm.len()
         } else if append {
@@ -81,6 +110,9 @@ impl CaptureWindow {
         self.last_received_at = Some(received_at);
         if speech && !self.active {
             self.active = true;
+            self.speech_start = sample_offset;
+            self.correction_probes = 0;
+            self.prefix_revision = None;
             self.source_received_at = Some(
                 self.pre_roll_received
                     .front()
@@ -125,6 +157,66 @@ impl CaptureWindow {
         self.next_sequence.saturating_sub(1)
     }
 
+    pub fn has_frames(&self) -> bool {
+        self.next_sequence != 0
+    }
+
+    /// Look at the opening words without consuming endpoint evidence.
+    pub fn take_correction_prefix(&mut self) -> Option<PcmWindow> {
+        let samples = self.next_sample - self.speech_start;
+        let threshold = *[6_400, 19_200].get(self.correction_probes)?;
+        // A slow first word can finish between the two fixed snapshots.
+        let due = if self.silence_samples == 0 {
+            samples >= threshold
+        } else {
+            self.silence_samples <= MAX_FRAME_SAMPLES as u64
+                && samples.saturating_sub(self.silence_samples) >= 4_800
+        };
+        if !self.active
+            || self.prefix_revision == Some(self.revision)
+            || !due
+            || samples > 32_000
+        {
+            return None;
+        }
+        self.prefix_revision = Some(self.revision);
+        self.correction_probes = if samples >= 19_200 { 2 } else { self.correction_probes + 1 };
+        PcmWindow::new(self.audio.clone(), SAMPLE_RATE_HZ, 1).ok()
+    }
+
+    /// Start inference during a pause in overlapping speech. Commitment still
+    /// requires the normal endpoint and an unchanged speech revision.
+    pub fn take_overlap_preview(&mut self) -> Option<PcmWindow> {
+        self.preview_after(OVERLAP_PREVIEW_SAMPLES)
+    }
+
+    pub fn take_replacement_preview(&mut self) -> Option<PcmWindow> {
+        self.preview_after(u64::from(SAMPLE_RATE_HZ) / 10)
+    }
+
+    fn preview_after(&mut self, start: u64) -> Option<PcmWindow> {
+        if !self.active
+            || self.previewed_revision == Some(self.revision)
+            || !(start..ENDPOINT_SAMPLES).contains(&self.silence_samples)
+        {
+            return None;
+        }
+        self.previewed_revision = Some(self.revision);
+        PcmWindow::new(self.audio.clone(), SAMPLE_RATE_HZ, 1).ok()
+    }
+
+    pub fn at_endpoint(&self) -> bool {
+        self.active && self.silence_samples >= ENDPOINT_SAMPLES
+    }
+
+    pub fn confirm_overlap_preview(&mut self, revision: u64) -> bool {
+        if self.revision != revision || !self.at_endpoint() {
+            return false;
+        }
+        self.evaluated_revision = Some(revision);
+        true
+    }
+
     /// A pending utterance remains occupied even after silence or an Incomplete
     /// model result. Only its semantic owner may call finish_utterance.
     pub fn is_idle(&self) -> bool {
@@ -143,16 +235,29 @@ impl CaptureWindow {
         self.source_received_at
     }
 
-    /// At most one snapshot per speech revision. Incoming silence is still
-    /// consumed and clock-checked while inference runs, without growing memory.
+    /// A requested second look uses additional observed silence, at most once per revision.
     pub fn take_ready(&mut self) -> Option<PcmWindow> {
+        let recheck = self.extended_endpoint
+            && self.recheck_revision == Some(self.revision)
+            && self.rechecked_revision != Some(self.revision)
+            && self.silence_samples >= ENDPOINT_SAMPLES * 2;
         if !self.active
             || self.silence_samples < ENDPOINT_SAMPLES
-            || self.evaluated_revision == Some(self.revision)
+            || (self.evaluated_revision == Some(self.revision) && !recheck)
         {
             return None;
         }
-        let window = PcmWindow::new(self.audio.clone(), SAMPLE_RATE_HZ, 1).ok()?;
+        let mut audio = &self.audio[..];
+        if recheck && self.trim_silent_padding {
+            // Keep every nonzero PCM sample and up to 100 ms of digital silence.
+            if let Some(last) = audio.chunks_exact(2).rposition(|s| s != [0, 0]) {
+                audio = &audio[..audio.len().min((last + 1 + MAX_FRAME_SAMPLES) * 2)];
+            }
+        }
+        let window = PcmWindow::new(audio.to_vec(), SAMPLE_RATE_HZ, 1).ok()?;
+        if recheck {
+            self.rechecked_revision = Some(self.revision);
+        }
         self.evaluated_revision = Some(self.revision);
         Some(window)
     }
@@ -165,6 +270,8 @@ impl CaptureWindow {
         self.source_received_at = None;
         self.silence_samples = 0;
         self.evaluated_revision = None;
+        self.recheck_revision = None;
+        self.rechecked_revision = None;
     }
 
     /// Admission was rejected before model execution; a bounded scheduler may
@@ -189,6 +296,137 @@ mod tests {
                     + std::time::Duration::from_millis(window.next_sequence * 100),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn silence_after_a_short_sound_cannot_trigger_a_word_probe() {
+        let mut window = CaptureWindow::with_extended_endpoint(true);
+        frame(&mut window, true);
+        for _ in 0..15 {
+            frame(&mut window, false);
+            assert!(window.take_correction_prefix().is_none());
+        }
+        assert!(window.take_ready().is_some());
+    }
+
+    #[test]
+    fn a_slow_word_gets_one_final_prefix_at_the_start_of_its_pause() {
+        let mut window = CaptureWindow::with_extended_endpoint(true);
+        for _ in 0..4 { frame(&mut window, true); }
+        assert!(window.take_correction_prefix().is_some());
+        for _ in 0..3 { frame(&mut window, true); }
+        frame(&mut window, false);
+        assert!(window.take_correction_prefix().is_some());
+        for _ in 0..20 {
+            frame(&mut window, false);
+            assert!(window.take_correction_prefix().is_none());
+        }
+        assert!(window.take_ready().is_some());
+    }
+
+    #[test]
+    fn prefix_probes_are_bounded_and_leave_the_full_utterance_intact() {
+        let mut window = CaptureWindow::with_extended_endpoint(true);
+        for _ in 0..2 {
+            for i in 1..=17 {
+                frame(&mut window, true);
+                assert_eq!(window.take_correction_prefix().is_some(), i == 4 || i == 12);
+                assert!(window.take_correction_prefix().is_none());
+            }
+            for _ in 0..7 { frame(&mut window, false); }
+            assert_eq!(window.take_ready().unwrap().duration_ms(), 2400);
+            window.finish_utterance();
+        }
+    }
+
+    #[test]
+    fn overlapping_preview_waits_for_silence_and_rejects_resumed_speech() {
+        let mut window = CaptureWindow::with_extended_endpoint(true);
+        frame(&mut window, true);
+        for _ in 0..3 {
+            frame(&mut window, false);
+        }
+        let old = window.revision();
+        assert!(window.take_overlap_preview().is_some());
+        assert!(window.take_overlap_preview().is_none());
+        assert!(!window.confirm_overlap_preview(old));
+        frame(&mut window, true);
+        for _ in 0..3 {
+            frame(&mut window, false);
+        }
+        assert!(window.take_overlap_preview().is_some());
+        for _ in 0..4 {
+            frame(&mut window, false);
+        }
+        assert!(!window.confirm_overlap_preview(old));
+        assert!(window.confirm_overlap_preview(window.revision()));
+        assert!(window.take_ready().is_none());
+    }
+
+    #[test]
+    fn replacement_preview_is_early_but_resumed_speech_invalidates_it() {
+        let mut window = CaptureWindow::with_extended_endpoint(true);
+        frame(&mut window, true);
+        frame(&mut window, false);
+        let old = window.revision();
+        assert!(window.take_overlap_preview().is_none());
+        assert!(window.take_replacement_preview().is_some());
+        assert!(!window.confirm_overlap_preview(old));
+        frame(&mut window, true);
+        for _ in 0..7 {
+            frame(&mut window, false);
+        }
+        assert!(!window.confirm_overlap_preview(old));
+        assert!(window.take_ready().is_some());
+    }
+
+    #[test]
+    fn correction_recheck_requires_more_silence_and_does_not_loop() {
+        let mut window = CaptureWindow::with_extended_endpoint(true);
+        frame(&mut window, true);
+        for _ in 0..7 {
+            frame(&mut window, false);
+        }
+        let first = window.take_ready().unwrap();
+        window.recheck_after_silence();
+        for _ in 0..6 {
+            frame(&mut window, false);
+            assert!(window.take_ready().is_none());
+        }
+        frame(&mut window, false);
+        assert_eq!(
+            window.take_ready().unwrap().duration_ms(),
+            first.duration_ms() + 700
+        );
+        window.recheck_after_silence();
+        for _ in 0..10 {
+            frame(&mut window, false);
+            assert!(window.take_ready().is_none());
+        }
+    }
+
+    #[test]
+    fn endpoint_recheck_keeps_quiet_speech_after_vad_and_runs_once() {
+        let mut window = CaptureWindow::with_extended_endpoint(true);
+        frame(&mut window, true);
+        let mut quiet = [0; 3200];
+        quiet[3198] = 1;
+        window
+            .push(1, 1600, &quiet, false, SystemTime::UNIX_EPOCH)
+            .unwrap();
+        for _ in 0..6 {
+            frame(&mut window, false);
+        }
+        let first = window.take_ready().unwrap();
+        window.recheck_speech_after_silence();
+        for _ in 0..7 {
+            frame(&mut window, false);
+        }
+        let second = window.take_ready().unwrap();
+        assert_eq!(second.duration_ms(), 300);
+        assert_eq!(second.as_bytes(), &first.as_bytes()[..9600]);
+        window.recheck_speech_after_silence();
+        assert!(window.take_ready().is_none());
     }
 
     #[test]

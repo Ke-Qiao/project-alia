@@ -111,7 +111,11 @@ For local server + embedded testing:
 6. Speak the wake word and watch the authenticated Ready, continuous capture,
    and server turn decisions. Capture remains active during native playback.
 
-Before enabling voice input, register an active Server account through the
+For a new database, create the first administrator locally using `alia-server claim-admin < private-registration.json` with the intended server configuration. Supply `email`, `name` and `password` through a private input file, not command-line arguments. Public registration cannot claim the installation. Databases that already contain accounts are marked as claimed; the session migration requires existing clients to log in again.
+
+Before the first Embedded binding, use `alia-server pairing-public-key` on the trusted server. Through a trusted local channel, place that public key (never the private key) beside the device state database, replacing its extension with `.pairing-permit`. Protect the directory from other writers. The permit expires after five minutes and is consumed by the matching bind. Existing bindings need no permit to reconnect.
+
+Before enabling voice input, use the administrator or register an active Server account through the
 [REST account flow](server-embedded.md#账号与现有管理入口), set the Embedded
 channel's `owner_user_id` to that account's UUID in Server configuration, and
 restart Server after this file change. Embedded development binding does not

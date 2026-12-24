@@ -130,7 +130,9 @@ validation; package resolution by itself is not compatibility evidence.
 ## HTTP v1
 
 `GET /health` returns `status: "ready"`, `model_loaded: true`, and `model` after
-successful startup. `GET /v1/capabilities` reports format/window/concurrency
+successful startup. While a native inference owns the slot, health reports `busy` (HTTP 200) and `inference_elapsed_ms`. Once its response deadline passes, health reports `overdue` (HTTP 503) until the native worker releases the slot.
+
+`GET /v1/capabilities` reports format/window/concurrency
 limits, model/source/Qwen revisions, effective device/dtype and timeout.
 
 `POST /v1/detect`, `Content-Type: application/json`:

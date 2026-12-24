@@ -353,7 +353,16 @@ async fn send_media(
 
 #[tokio::test]
 async fn speech_upload_and_real_server_playback_share_pause_cancel_and_reconnect_ownership() {
-    with_db_context(SpeechFixture::default(), |f, owner| Box::pin(async move {
+    run_speech_dialogue(false).await;
+}
+
+#[tokio::test]
+async fn conversational_playback_accepts_revision_addition_and_ack_without_rewake() {
+    run_speech_dialogue(true).await;
+}
+
+async fn run_speech_dialogue(conversational: bool) {
+    with_db_context(SpeechFixture::default(), move |f, owner| Box::pin(async move {
         owner.stage = "initialize signed playback pair";
         Runtime::initialize(&mut owner.paired, f, 4096).await;
         let paired = owner.paired.as_ref().unwrap();
@@ -368,7 +377,7 @@ async fn speech_upload_and_real_server_playback_share_pause_cancel_and_reconnect
             inner: Arc::new(VoiceSessionService::new(
                 VoiceIngressAuth::new(channels), Some(Arc::new(Detector(detector))), input,
                 s.service.clone(), Duration::from_secs(30), owner.stop.clone(), owner.tasks.clone(),
-            ).with_barge_in_enabled(true)),
+            ).with_barge_in_enabled(true).with_conversational(conversational)),
             disconnect: Arc::default(), events: Arc::default(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -387,6 +396,7 @@ async fn speech_upload_and_real_server_playback_share_pause_cancel_and_reconnect
         binding.unbind("server").await.unwrap();
         let issued = alia_transport::current_unix_timestamp().unwrap();
         let public = key.public_key_bytes();
+        binding.authorize_next_binding(public.as_slice().try_into().unwrap()).await.unwrap();
         let payload = alia_transport::bind_payload("server", "server", &endpoint, &public, issued);
         binding.bind("server", "server", &endpoint, &public, &alia_transport::sign_payload(key.signing_key(), &payload), issued).await.unwrap();
         let identity = IdentityConfig { device_id: "companion-paired-device".into(), device_name: "speech fixture".into(), keypair_path: paired._directory.0.join("device.key") };
@@ -447,7 +457,7 @@ async fn speech_upload_and_real_server_playback_share_pause_cancel_and_reconnect
             assert_eq!(wire.events.lock().unwrap().iter().filter(|event| matches!(event.payload, Some(voice::session_event::Payload::Ready(_)))).count(), cycle as usize + 1);
 
             owner.stage = "continuous PCM reaches real server detector";
-            let active_frames = if cycle == 0 { 200 } else { 1 };
+            let active_frames = if cycle == 0 && !conversational { 200 } else { 1 };
             let mut expected = Vec::new();
             for frame in 1..=active_frames {
                 capture.frame(frame as i16).await;
@@ -464,7 +474,7 @@ async fn speech_upload_and_real_server_playback_share_pause_cancel_and_reconnect
             assert!(start <= 4800, "only bounded server preroll precedes speech");
             assert_eq!(&pcm[start..start + expected.len()], expected);
             assert_eq!(&pcm[start + expected.len()..], vec![0; 11200]);
-            detected.answer(TurnState::Complete, "deterministic response please");
+            detected.answer(TurnState::Complete, if conversational { "查明天去上海的票" } else { "deterministic response please" });
             let input = receive(&mut recognized).await;
             assert_eq!(input.session_id, ready.session_id);
             assert_eq!(input.device_boot_id, ready.device_boot_id);
@@ -478,6 +488,75 @@ async fn speech_upload_and_real_server_playback_share_pause_cancel_and_reconnect
             s.device.submit_frames(&original.identity.playback_id.to_string(), 40);
             assert_eq!(original.snapshot(0).submitted_source_frames, Some(40));
             assert_eq!(original.snapshot(0).presented_source_frames, None);
+
+            if conversational {
+                capture.utterance(301).await;
+                let ack = receive(&mut detections).await;
+                s.device.submit_frames(&original.identity.playback_id.to_string(), 40);
+                assert_eq!(original.snapshot(1).submitted_source_frames, Some(80));
+                ack.answer(TurnState::Backchannel, "嗯嗯");
+                eventually(|| async { wire.events.lock().unwrap().iter().any(|e| matches!(&e.payload, Some(voice::session_event::Payload::Evidence(v)) if v.transcript == "嗯嗯")) }).await;
+                s.command_count(&response, 0).await;
+                println!("during playback: 嗯嗯; old submitted frames 40 -> 80; pause commands=0");
+                capture.utterance(302).await;
+                receive(&mut detections).await.answer(TurnState::Complete, "不，是后天");
+                let revised = receive(&mut recognized).await;
+                assert_eq!(revised.transcript, "查明天去上海的票\n用户更正：不，是后天");
+                assert!(input.cancel.is_cancelled());
+                assert!(!s.device.submit_audio(&original, 1600, &[99]).unwrap());
+                assert_eq!(owner.deliveries.pop().unwrap().await.unwrap().unwrap().status, DeliveryStatus::Cancelled);
+                println!("during playback: 不，是后天; old tail rejected; corrected task={:?}", revised.transcript);
+                s.scope = revised.output.as_ref().unwrap().producer.scope();
+                let response = bind_response(&s.f, &s.service, &revised).await;
+                send_media(owner, &s, &response, &[22; 1600]).await;
+                capture.utterance(303).await;
+                receive(&mut detections).await.answer(TurnState::Complete, "还有，提醒我带身份证");
+                eventually(|| async { wire.events.lock().unwrap().iter().any(|e| matches!(&e.payload, Some(voice::session_event::Payload::Evidence(v)) if v.transcript == "还有，提醒我带身份证" && !v.clarification.is_empty() && v.accepted_task_ids.len()==1)) }).await;
+                capture.utterance(305).await;
+                receive(&mut detections).await.answer(TurnState::Complete,"明早八点");
+                eventually(|| async {wire.events.lock().unwrap().iter().any(|e|matches!(&e.payload,Some(voice::session_event::Payload::Evidence(v)) if v.transcript=="明早八点" && v.accepted_task_ids.len()==1))}).await;
+                assert!(!revised.cancel.is_cancelled());
+                assert!(recognized.try_recv().is_err());
+                let ticket_request = revised.request_id;
+                let held = s.f.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+                    "UPDATE voice_todos SET external_started=true WHERE attempt=$1", [ticket_request.into()])).await.unwrap();
+                assert_eq!(held.rows_affected(),1);
+                s.f.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+                    "INSERT INTO execution_effects(effect_id,user_id,request_id,invocation_key,model_call_id,source_received_at,source,tool_name,arguments,tool_digest,policy_digest,catalog_digest,intent_digest,requires_confirmation,status,approved_by,approval_kind,approved_at,approval_expires_at,claim_id,worker_id,deadline_at) VALUES(gen_random_uuid(),$1,$2,'ticket','call',now(),'fixture','book_ticket','{}',repeat('a',64),repeat('b',64),repeat('c',64),repeat('d',64),false,'dispatched',$1,'automatic',now(),now(),gen_random_uuid(),gen_random_uuid(),now())", [s.f.user.into(),ticket_request.into()])).await.unwrap();
+                drop(revised);
+                assert_eq!(s.drain(), vec![22;1600]);
+                submitted(&owner.deliveries.pop().unwrap().await.unwrap().unwrap(), 1600);
+                let added = receive(&mut recognized).await;
+                assert_eq!(added.session_id, input.session_id);
+                assert_eq!(added.transcript, "还有，提醒我带身份证\n用户更正：明早八点");
+                s.scope = added.output.as_ref().unwrap().producer.scope();
+                let response = bind_response(&s.f, &s.service, &added).await;
+                send_media(owner, &s, &response, &[33;1600]).await;
+                drop(added);
+                let updated = s.f.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,"UPDATE execution_effects SET status='succeeded',completion='{}' WHERE request_id=$1 AND status='dispatched'", [ticket_request.into()])).await.unwrap();
+                assert_eq!(updated.rows_affected(),1);
+                assert!(tokio::time::timeout(Duration::from_millis(1250),recognized.recv()).await.is_err());
+                assert_eq!(s.drain(), vec![33;1600]);
+                submitted(&owner.deliveries.pop().unwrap().await.unwrap().unwrap(),1600);
+                let receipt = receive(&mut recognized).await;
+                assert_eq!(receipt.session_id,input.session_id);
+                let original = s.f.db.query_one(Statement::from_sql_and_values(DatabaseBackend::Postgres,"SELECT lookup_attempt FROM voice_todos WHERE attempt=$1", [receipt.request_id.into()])).await.unwrap().unwrap().try_get::<Uuid>("","lookup_attempt").unwrap();
+                assert_eq!(original,ticket_request);
+                s.scope = receipt.output.as_ref().unwrap().producer.scope();
+                let response = bind_response(&s.f,&s.service,&receipt).await;
+                send_media(owner,&s,&response,&[44;1600]).await;
+                drop(receipt);
+                assert_eq!(s.drain(),vec![44;1600]);
+                submitted(&owner.deliveries.pop().unwrap().await.unwrap().unwrap(),1600);
+                assert!(tokio::time::timeout(Duration::from_millis(2200),recognized.recv()).await.is_err());
+                println!("software audio sink: receipt during reminder; reminder PCM=33 x 1600 submitted before result PCM=44 x 1600; same session; no intervening utterance; no duplicate output");
+                println!("during corrected playback: 还有，提醒我带身份证; both answers submitted 1600 frames; same session=true");
+                capture.utterance(304).await;
+                receive(&mut detections).await.answer(TurnState::Backchannel, "嗯");
+                eventually(|| async { wire.events.lock().unwrap().iter().any(|e| matches!(&e.payload, Some(voice::session_event::Payload::Evidence(v)) if v.transcript == "嗯")) }).await;
+                owner.stage = "body complete";
+                return;
+            }
 
             if cycle == 1 {
                 owner.stage = "replacement excludes retired media";

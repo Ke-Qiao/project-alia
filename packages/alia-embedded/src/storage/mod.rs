@@ -63,6 +63,10 @@ pub struct EmbeddedStore {
 }
 
 impl EmbeddedStore {
+    pub(crate) fn pairing_permit(&self) -> PathBuf {
+        self.path.with_extension("pairing-permit")
+    }
+
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
 

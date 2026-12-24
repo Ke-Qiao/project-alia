@@ -21,7 +21,10 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [[ -z "${ALIA_TEST_DATABASE_URL:-}" ]]; then
+if [[ -n "${ALIA_TEST_DATABASE_URL:-}" ]]; then
+  echo 'Refusing an inherited database URL; unset ALIA_TEST_DATABASE_URL to use a disposable database.' >&2
+  exit 2
+else
   # Use an already installed image; never download or alter the developer DB.
   verification_container=$(docker run --pull=never --detach --rm \
     --label alia.task=software-verification \

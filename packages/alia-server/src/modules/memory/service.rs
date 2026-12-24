@@ -1681,6 +1681,35 @@ mod initialization_tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "requires the isolated PostgreSQL test database"]
+    async fn memory_projection_distinguishes_null_missing_and_malformed() {
+        let db = sea_orm::Database::connect(std::env::var("ALIA_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        let select = "SELECT 'node'::text AS id, 1::bigint AS revision, 'core'::text AS memory_layer,
+            'fact'::text AS node_type, 'book'::text AS content, '{}'::jsonb AS metadata,
+            1::real AS importance, 'fact'::text AS kind, 'user'::text AS scope,
+            NULL::text AS summary, 1::real AS confidence, 1::real AS salience,
+            'internal'::text AS visibility, false AS sensitive, 'active'::text AS status,
+            '[]'::jsonb AS topic_tags, '[]'::jsonb AS affect_tags, '{}'::jsonb AS evidence,
+            NULL::text AS superseded_by";
+        for (columns, valid) in [
+            ("'[]'::jsonb AS source_event_ids, NULL::timestamptz AS expires_at", true),
+            ("'[]'::jsonb AS source_event_ids", false),
+            ("'[]'::jsonb AS source_event_ids, 'bad'::text AS expires_at", false),
+            ("NULL::timestamptz AS expires_at", false),
+            (r#"'["bad"]'::jsonb AS source_event_ids, NULL::timestamptz AS expires_at"#, false),
+        ] {
+            let row = db.query_one(Statement::from_string(DatabaseBackend::Postgres, format!("{select}, {columns}")))
+                .await.unwrap().unwrap();
+            let result = row_to_memory_node(row);
+            assert_eq!(result.is_ok(), valid, "{columns}: {result:?}");
+            if let Ok(node) = result {
+                assert!(node.source_event_ids.is_empty() && node.expires_at.is_none());
+            }
+        }
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn configured_persistence_is_not_published_before_policy_initialization() {
         let config = MemorySection::default();
         let policy = crate::modules::memory::context::ContextPolicy::from_config(
@@ -2851,16 +2880,6 @@ fn apply_planned_patch(node: &mut MemoryNode, patch: MemoryPatch) -> anyhow::Res
 fn row_to_memory_node(row: sea_orm::QueryResult) -> anyhow::Result<MemoryNode> {
     let id: String = row.try_get("", "id")?;
     let revision: i64 = row.try_get("", "revision")?;
-    let topic_tags: Value = row
-        .try_get("", "topic_tags")
-        .unwrap_or_else(|_| serde_json::json!([]));
-    let affect_tags: Value = row
-        .try_get("", "affect_tags")
-        .unwrap_or_else(|_| serde_json::json!([]));
-    let source_event_ids: Value = row
-        .try_get("", "source_event_ids")
-        .unwrap_or_else(|_| serde_json::json!([]));
-    let superseded_by: Option<String> = row.try_get("", "superseded_by").ok().flatten();
     let mut node = MemoryNode {
         revision,
         id: Some(id),
@@ -2871,47 +2890,33 @@ fn row_to_memory_node(row: sea_orm::QueryResult) -> anyhow::Result<MemoryNode> {
         importance: row.try_get("", "importance")?,
         kind: row.try_get("", "kind")?,
         scope: row.try_get("", "scope")?,
-        summary: row.try_get("", "summary").ok().flatten(),
+        summary: nullable_memory_column(&row, "summary")?,
         confidence: row.try_get("", "confidence")?,
         salience: row.try_get("", "salience")?,
         visibility: row.try_get("", "visibility")?,
         sensitive: row.try_get("", "sensitive")?,
         status: row.try_get("", "status")?,
-        topic_tags: json_string_array(topic_tags),
-        affect_tags: json_string_array(affect_tags),
+        topic_tags: serde_json::from_value(row.try_get("", "topic_tags")?)?,
+        affect_tags: serde_json::from_value(row.try_get("", "affect_tags")?)?,
         evidence: row.try_get("", "evidence")?,
-        source_event_ids: json_uuid_array(source_event_ids),
-        superseded_by,
-        expires_at: row.try_get("", "expires_at").ok().flatten(),
+        source_event_ids: serde_json::from_value(row.try_get("", "source_event_ids")?)?,
+        superseded_by: nullable_memory_column(&row, "superseded_by")?,
+        expires_at: nullable_memory_column(&row, "expires_at")?,
     };
     node.normalize_runtime_defaults();
     Ok(node)
 }
 
-fn json_string_array(value: Value) -> Vec<String> {
-    value
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn json_uuid_array(value: Value) -> Vec<Uuid> {
-    value
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .filter_map(|value| Uuid::parse_str(value).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+// SeaORM's Option<T> also maps a missing SQL column to None.
+fn nullable_memory_column<T: sea_orm::TryGetable>(
+    row: &sea_orm::QueryResult,
+    column: &str,
+) -> anyhow::Result<Option<T>> {
+    match row.try_get_by_nullable(column) {
+        Ok(value) => Ok(Some(value)),
+        Err(sea_orm::TryGetError::Null(_)) => Ok(None),
+        Err(err) => Err(sea_orm::DbErr::from(err).into()),
+    }
 }
 
 fn vector_literal(vector: &[f32]) -> String {

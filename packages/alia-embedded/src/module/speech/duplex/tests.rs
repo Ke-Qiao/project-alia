@@ -203,6 +203,7 @@ fn ready(boot: &str, session: &str) -> SessionEvent {
         session_id: session.into(),
         generation_epoch: 1,
         payload: Some(session_event::Payload::Ready(SessionReady {
+            dialogue_tasks: false,
             protocol_version: VOICE_CONTRACT_VERSION,
             software_hold: true,
             max_hold_ms: MAX_HOLD_MS,
@@ -225,6 +226,8 @@ fn evidence(boot: &str, session: &str, sequence: u64, state: TurnState) -> Sessi
             _ => 1,
         },
         payload: Some(session_event::Payload::Evidence(TurnEvidence {
+            accepted_task_ids: Vec::new(),
+            clarification: String::new(),
             request_id: Uuid::new_v4().to_string(),
             through_sequence: sequence,
             transcript: "test".into(),

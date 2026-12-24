@@ -317,6 +317,9 @@ impl Playback for Proxy {
             alia_proto::output_control::decode_control_request(request.get_ref()).unwrap();
         self.0.controls.lock().unwrap().push(command.clone());
         let result = self.0.inner.control(request).await?;
+        let receipt = alia_proto::output_control::decode_control_receipt(result.get_ref(), &command).unwrap();
+        tracing::debug!(target: "alia_voice_timing", stage="software_control_receipt", at_unix_ms=chrono::Utc::now().timestamp_millis(), response_id=%command.binding.response_id, outcome=?receipt.receipt.outcome, phase=?receipt.receipt.snapshot.phase);
+
         if matches!(command.command.action, ControlAction::Resume { .. })
             && self.0.hold_resume_ack.swap(false, Ordering::SeqCst)
         {
@@ -448,6 +451,10 @@ impl Runtime {
         let binding = Arc::new(BindingManager::new(store, 3, 60));
         let issued = alia_transport::current_unix_timestamp().unwrap();
         let public = keypair.public_key_bytes();
+        binding
+            .authorize_next_binding(public.as_slice().try_into().unwrap())
+            .await
+            .unwrap();
         let payload = alia_transport::bind_payload(
             "server",
             "server",
@@ -1224,3 +1231,7 @@ mod speech;
 
 #[path = "duplex_playback/r1_live.rs"]
 mod r1_live;
+
+#[cfg(target_os = "macos")]
+#[path = "duplex_playback/real_overlap.rs"]
+mod real_overlap;

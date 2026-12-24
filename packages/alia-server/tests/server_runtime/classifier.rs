@@ -519,6 +519,85 @@ impl JevPeer {
     }
 }
 
+#[cfg(feature = "turn-easy")]
+#[tokio::test]
+#[ignore = "requires local Easy-Turn, synthetic PCM and two paid OpenAI Decisions via local Magpie"]
+async fn magpie_routes_recognized_speech_to_the_selected_answer_role() {
+    use alia_core::voice::{DetectionId, PcmWindow, TurnState};
+    use alia_server::adapters::easy_turn::{EasyTurnConfig, EasyTurnDetector};
+    use alia_server::modules::interaction::{
+        turn_detector::TurnDetector, voice_input::RecognizedVoiceInput,
+    };
+    let clips = PathBuf::from(
+        std::env::var_os("ALIA_DECISION_PCM_DIR")
+            .expect("directory of synthetic minor.pcm and major.pcm"),
+    );
+    with_fixture(|mut fixture| async move {
+        configure(&mut fixture);
+        let fragment: toml::Value = toml::from_str(include_str!("../../../../config/magpie-decisions.example.toml")).unwrap();
+        let role = fragment["llm"]["roles"]["routing"].as_str().unwrap();
+        fixture.config.llm.roles.routing = role.into();
+        fixture.config.providers.llm.insert("magpie".into(), fragment["providers"]["llm"]["magpie"].clone().try_into().unwrap());
+        fixture.config.profiles.llm.insert(role.into(), fragment["profiles"]["llm"][role].clone().try_into().unwrap());
+        let probe = ClassifierProbe::new("");
+        let runtime = fixture.builder().with_channel(InputChannel)
+            .with_minor_llm(probe.for_role("minor").service()).with_major_llm(probe.for_role("major").service())
+            .build().await.unwrap();
+        let state = runtime.state().clone();
+        let (owner, _) = delivery::account(&state, "user").await;
+        let stop = state.cancel_token.clone();
+        let _stop_on_drop = stop.clone().drop_guard();
+        let serving = tokio::spawn(runtime.run());
+        let result = AssertUnwindSafe(async {
+            let detector = EasyTurnDetector::new(&EasyTurnConfig {
+                enabled:true, endpoint:"http://127.0.0.1:8091".into(), timeout_ms:8000, max_concurrency:1,
+            }).unwrap();
+            let epochs = capture_source_epochs(&state.db, owner).await.unwrap();
+            let session_id = Uuid::new_v4();
+            let boot = Uuid::new_v4();
+            for (epoch, role) in [(1, "minor"), (2, "major")] {
+                let audio = PcmWindow::new(std::fs::read(clips.join(format!("{role}.pcm"))).unwrap(),16000,1).unwrap();
+                let id = DetectionId::new(epoch);
+                let cancel = CancellationToken::new();
+                let observation = detector.detect(id, &audio, &cancel).await.unwrap();
+                println!("session={session_id} turn={} detector={} state={:?} synthetic_transcript={:?}", id.request_id, observation.model.source, observation.state, observation.transcript);
+                assert_eq!(observation.state, TurnState::Complete);
+                state.voice_input.try_submit(RecognizedVoiceInput {
+                    request_id:id.request_id, output:None, channel_id:CHANNEL.into(), user_id:owner.to_string(),
+                    transcript:observation.transcript, source_received_at:chrono::Utc::now(),
+                    source_privacy_epoch:epochs.privacy_epoch, source_relationship_epoch:epochs.relationship_epoch,
+                    session_id, device_boot_id:boot, generation_epoch:epoch, cancel,
+                }).unwrap();
+                let row = tokio::time::timeout(Duration::from_secs(12), async {
+                    loop {
+                        let row = state.db.query_one(sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres,
+                            "SELECT d.payload AS decision, x.payload->>'route' AS executed, r.response_id FROM conversation_events d JOIN conversation_events x ON x.turn_id=d.turn_id AND x.event_type='route_execution' JOIN delivery_responses r ON r.request_id=d.turn_id WHERE d.turn_id=$1 AND d.event_type='route_decision'",
+                            [id.request_id.into()])).await.unwrap();
+                        if let Some(row) = row { break row; }
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                }).await.expect("missing decision, answer execution or committed response for voice turn");
+                let decision: Value = row.try_get("", "decision").unwrap();
+                let routing = &decision["routing"];
+                let executed: String = row.try_get("", "executed").unwrap();
+                let response: Uuid = row.try_get("", "response_id").unwrap();
+                println!("turn={} response={response} decision={routing} route_execution={executed} answer_adapter=test_double", id.request_id);
+                assert_eq!(routing["backend"], "openai_decisions_magpie");
+                assert_eq!(routing["model"], "gpt-6-luna");
+                assert!(routing["fallback_reason"].is_null());
+                assert!(routing["input_tokens"].as_u64().unwrap() > 0);
+                assert_eq!(routing["choice"], format!("{role}_llm"));
+                assert_eq!(executed, format!("{role}_llm"));
+                assert_eq!(probe.last_answer_role(), role);
+            }
+            assert!(probe.classifications.lock().unwrap().is_empty());
+        }).catch_unwind().await;
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(5), serving).await.unwrap().unwrap().unwrap();
+        if let Err(error) = result { std::panic::resume_unwind(error); }
+    }).await;
+}
+
 async fn classifier_sql_count(state: &AppState, sql: &str, values: Vec<sea_orm::Value>) -> i64 {
     state
         .db

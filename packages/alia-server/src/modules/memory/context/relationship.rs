@@ -186,6 +186,11 @@ impl ContextService {
             .checked_add(1)
             .ok_or_else(|| ContextError::Unavailable("relationship epoch exhausted".into()))?;
         tx.execute(stmt("UPDATE relationship_authority SET relationship_epoch=$2,updated_at=clock_timestamp() WHERE owner_id=$1",vec![owner.into(),next.into()])).await?;
+        tx.execute(stmt(
+            "DELETE FROM voice_todos WHERE owner_id=$1",
+            vec![owner.into()],
+        ))
+        .await?;
         // Physically erase only memories derived from this domain, including
         // their memory descendants. Independent memories keep their epoch.
         let removed_memories =

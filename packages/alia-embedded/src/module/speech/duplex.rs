@@ -634,6 +634,7 @@ fn capture_stream(
             protocol_version: VOICE_CONTRACT_VERSION, device_boot_id: boot_id, channel_id,
             software_hold: true, max_hold_ms: MAX_HOLD_MS,
             initiative_admission: true,
+            dialogue_tasks: true,
             initiative_capture_gate_version: alia_core::output_control::INITIATIVE_CAPTURE_GATE_VERSION,
         })) };
         // Local playback admission must be activated before audio can cause a
@@ -746,6 +747,7 @@ struct SessionGuard {
     epoch: u64,
     through_sequence: Option<u64>,
     initiative_admission: bool,
+    dialogue_tasks: bool,
     initiative_capture_gate_version: u32,
     initiatives: std::collections::HashSet<Uuid>,
     initiative_requests: std::collections::HashSet<Uuid>,
@@ -769,6 +771,7 @@ impl SessionGuard {
             epoch: 0,
             through_sequence: None,
             initiative_admission: false,
+            dialogue_tasks: false,
             initiative_capture_gate_version: 0,
             initiatives: Default::default(),
             initiative_requests: Default::default(),
@@ -806,6 +809,16 @@ impl SessionGuard {
                 "voice event session identity changed"
             );
             let (through_sequence, advances, initiative) = match event.payload {
+                Some(session_event::Payload::TaskAdmitted(task)) => {
+                    ensure!(
+                        self.dialogue_tasks
+                            && self.epoch.checked_add(1) == Some(event.generation_epoch)
+                            && !Uuid::parse_str(&task.task_id)?.is_nil()
+                            && task.revision > 0,
+                        "invalid voice task admission"
+                    );
+                    (task.through_sequence, true, None)
+                }
                 Some(session_event::Payload::InitiativeAdmitted(admission)) => {
                     ensure!(
                         self.initiative_admission
@@ -850,6 +863,10 @@ impl SessionGuard {
                     let decision = OutputDecision::try_from(evidence.output_decision)
                         .context("unknown output decision")?;
                     let advances = event.generation_epoch > self.epoch;
+                    if !evidence.clarification.is_empty() || !evidence.accepted_task_ids.is_empty()
+                    {
+                        debug!(accepted = ?evidence.accepted_task_ids, clarification = %evidence.clarification, "voice intake updated independently of playback");
+                    }
                     if evidence.response_enqueued {
                         ensure!(
                             state == TurnState::Complete
@@ -941,6 +958,7 @@ impl SessionGuard {
                 .context("activating local voice playback session")?;
             self.session_id = Some(event.session_id.clone());
             self.initiative_admission = ready.initiative_admission;
+            self.dialogue_tasks = ready.dialogue_tasks;
             self.initiative_capture_gate_version = ready.initiative_capture_gate_version;
             info!(session_id = %event.session_id, boot_id = %self.boot_id, "continuous voice session ready");
         }

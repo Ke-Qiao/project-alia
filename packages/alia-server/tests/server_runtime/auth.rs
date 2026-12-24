@@ -13,6 +13,19 @@ use sea_orm::{
     TransactionTrait,
 };
 
+async fn install(state: &AppState) {
+    auth::claim_installation(
+        &state.db,
+        auth::RegisterRequest {
+            email: "installer@auth.test".into(),
+            name: "Installer".into(),
+            password: "test-password".into(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
 async fn register(state: &AppState, email: &str) -> Result<auth::AuthResponse, AppError> {
     auth::register(
         State(state.clone()),
@@ -67,10 +80,11 @@ async fn wait_for_two_lock_waiters(
 }
 
 #[tokio::test]
-async fn concurrent_first_registrations_elect_one_admin_and_allow_later_promotion() {
+async fn concurrent_registrations_remain_ordinary_and_allow_later_promotion() {
     with_fixture(|f| async move {
         let runtime = f.builder().build().await.unwrap();
         let state = runtime.state();
+        install(state).await;
         let blocker = state.db.begin().await.unwrap();
         blocker
             .execute_unprepared("LOCK TABLE users IN SHARE MODE")
@@ -92,15 +106,15 @@ async fn concurrent_first_registrations_elect_one_admin_and_allow_later_promotio
                 .iter()
                 .filter(|account| account.user.role == "admin")
                 .count(),
-            1
+            0
         );
-        assert_eq!(user::Entity::find().count(&state.db).await.unwrap(), 2);
+        assert_eq!(user::Entity::find().count(&state.db).await.unwrap(), 3);
         assert_eq!(
             user_identity_link::Entity::find()
                 .count(&state.db)
                 .await
                 .unwrap(),
-            2
+            3
         );
         assert_eq!(
             refresh_token::Entity::find()
@@ -110,10 +124,16 @@ async fn concurrent_first_registrations_elect_one_admin_and_allow_later_promotio
             2
         );
 
-        let admin = accounts
-            .iter()
-            .find(|account| account.user.role == "admin")
-            .unwrap();
+        let Json(admin) = auth::login(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(auth::LoginRequest {
+                email: "installer@auth.test".into(),
+                password: "test-password".into(),
+            }),
+        )
+        .await
+        .unwrap();
         let ordinary = accounts
             .iter()
             .find(|account| account.user.role == "user")
@@ -162,6 +182,7 @@ async fn registration_rolls_back_user_identity_and_token_on_insert_failure() {
     with_fixture(|f| async move {
         let runtime = f.builder().build().await.unwrap();
         let state = runtime.state();
+        install(state).await;
         state.db.execute_unprepared(
             "CREATE FUNCTION fail_auth_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected auth insert failure'; END $$",
         ).await.unwrap();
@@ -171,12 +192,12 @@ async fn registration_rolls_back_user_identity_and_token_on_insert_failure() {
             )).await.unwrap();
             let error = register(state, "rollback@auth.test").await.err().expect("injected insert must fail registration");
             assert!(matches!(error, AppError::Database(_)), "{error:?}");
-            assert_eq!(user::Entity::find().count(&state.db).await.unwrap(), 0);
-            assert_eq!(user_identity_link::Entity::find().count(&state.db).await.unwrap(), 0);
+            assert_eq!(user::Entity::find().count(&state.db).await.unwrap(), 1);
+            assert_eq!(user_identity_link::Entity::find().count(&state.db).await.unwrap(), 1);
             assert_eq!(refresh_token::Entity::find().count(&state.db).await.unwrap(), 0);
             state.db.execute_unprepared(&format!("DROP TRIGGER fail_auth_insert ON {table}")).await.unwrap();
         }
-        assert_eq!(register(state, "rollback@auth.test").await.unwrap().user.role, "admin");
+        assert_eq!(register(state, "rollback@auth.test").await.unwrap().user.role, "user");
         runtime.shutdown().await.unwrap();
     }).await;
 }
@@ -186,6 +207,7 @@ async fn concurrent_refresh_consumes_token_once_and_successor_remains_usable() {
     with_fixture(|f| async move {
         let runtime = f.builder().build().await.unwrap();
         let state = runtime.state();
+        install(state).await;
         let account = register(state, "rotation@auth.test").await.unwrap();
         let blocker = state.db.begin().await.unwrap();
         blocker
@@ -245,6 +267,7 @@ async fn refresh_failure_preserves_original_token_and_invalid_tokens_create_no_s
     with_fixture(|f| async move {
         let runtime = f.builder().build().await.unwrap();
         let state = runtime.state();
+        install(state).await;
         let account = register(state, "retry@auth.test").await.unwrap();
         state.db.execute_unprepared(
             "CREATE FUNCTION fail_refresh_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected refresh insert failure'; END $$; CREATE TRIGGER fail_refresh_insert BEFORE INSERT ON refresh_tokens FOR EACH ROW EXECUTE FUNCTION fail_refresh_insert()",

@@ -124,6 +124,27 @@ pub(super) fn process_text<'a>(
         let Some(mut prepared) = prepare_turn(&request).await? else {
             return Ok(TextResult::interrupted());
         };
+        if let Some(text) = turn.and_then(|turn| turn.output.as_ref()?.dialogue_notice.as_deref()) {
+            return complete_answer(
+                &request,
+                &mut prepared,
+                CompletedAnswer {
+                    outcome: LlmExecutionOutcome {
+                        text: text.into(),
+                        streamed: false,
+                        audio_streamed: false,
+                        used_tools: false,
+                    },
+                    route: "dialogue_notice",
+                    cache_write: None,
+                    cache_hit: false,
+                    response_was_fallback: false,
+                    cache_kind: None,
+                    similarity: None,
+                },
+            )
+            .await;
+        }
         let cached = lookup_cache(&request, &mut prepared).await?;
         if let Some(turn) = turn.filter(|turn| turn.token.is_cancelled()) {
             // A cancelled lookup has already admitted the user source. Preserve
@@ -326,7 +347,15 @@ async fn prepare_turn(request: &GenerationRequest<'_>) -> anyhow::Result<Option<
     let memory_context_used = runtime_context_has_user_memory(&runtime_context);
     let policy = generation.policy();
     let mut effective_cache = cache_config.clone();
-    effective_cache.enabled = policy.cache_enabled;
+    let revised_voice_task = admitted_turn.output.as_ref()
+        .and_then(|producer| producer.dialogue_task)
+        .is_some_and(|(_, revision)| revision > 1);
+    if revised_voice_task {
+        base_system_messages.push(system_message(
+            "The current user message records successive revisions to one task. Each 用户更正 entry replaces the conflicting part of the earlier request. Work out the current request before answering. From the very first spoken sentence use only the current values, keep the other requirements, and deliver the requested result. Mention a superseded value only if the user explicitly asks for a comparison with it.".into()
+        ));
+    }
+    effective_cache.enabled = policy.cache_enabled && !revised_voice_task;
     effective_cache.exact_match_enabled = policy.cache_exact_enabled;
     effective_cache.semantic_match_enabled = policy.cache_semantic_enabled;
     effective_cache.semantic_threshold = policy.cache_semantic_threshold;
@@ -807,7 +836,8 @@ async fn route_response(
             else {
                 return Ok(None);
             };
-            if let Some(reason) = escalation_reason(&minor.text)
+            if !minor.used_tools
+                && let Some(reason) = escalation_reason(&minor.text)
                 && let Some(major_prompt) = escalation_prompt
             {
                 tracing::info!(channel_id, user_id, reason = %reason, "minor LLM escalated turn to major LLM");
@@ -1254,6 +1284,8 @@ async fn complete_answer(
     }
     let mut completion_payload = serde_json::json!({
         "route": route_for_cache,
+        "response_was_fallback": response_was_fallback,
+        "cache_hit": cache_hit,
         "streamed": streamed,
         "audio_streamed": audio_streamed,
         "used_tools": used_tools,

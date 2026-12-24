@@ -70,6 +70,10 @@ pub struct DeliveryService {
 }
 
 impl DeliveryService {
+    pub(crate) fn dialogue_db(&self) -> &sea_orm::DatabaseConnection {
+        &self.repository.db
+    }
+
     fn record_failure(&self, failure: String) {
         tracing::error!(%failure, "delivery supervision failure");
         let mut failures = self.failures.lock().unwrap();

@@ -8,6 +8,8 @@
 #![cfg(all(feature = "channel-embedded", feature = "turn-easy"))]
 use alia_server::modules::delivery::transport::DeliveryTarget;
 mod delivery_support;
+#[path = "voice_stream_live/two_real_answers.rs"]
+mod two_real_answers;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -160,6 +162,7 @@ impl TestChannel {
                 "wrong stop scope"
             );
             registered.control.retire(RetiredReason::Cancelled);
+            output.registered = None;
         }
         Ok(())
     }
@@ -470,6 +473,7 @@ async fn official_audio(fixture: Fixture) {
             software_hold: true,
             max_hold_ms: NEGOTIATED_HOLD_MS,
             initiative_admission: false,
+            dialogue_tasks: false,
             initiative_capture_gate_version: 0,
             device_boot_id: boot.to_string(),
             channel_id: CHANNEL.into(),

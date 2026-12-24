@@ -323,10 +323,12 @@ impl LlmService {
         let Some(model) = self.request_model(&mut request).await? else {
             return Ok(noop_response());
         };
+        tracing::debug!(target: "alia_voice_timing", stage="dispatch", mode="chat");
         let response = tokio::time::timeout(MODEL_TIMEOUT, model.call(request))
             .await
             .context("model deadline exceeded")??;
         validate_response(&response)?;
+        tracing::debug!(target: "alia_voice_timing", stage="complete", model=?response.model(), provider_id=?response.response_id());
         Ok(response)
     }
 
@@ -342,6 +344,13 @@ impl LlmService {
     }
 
     pub async fn text(&self, messages: &[ChatMessage]) -> Result<String> {
+        Ok(self.text_completion(messages).await?.text())
+    }
+
+    pub(crate) async fn text_completion(
+        &self,
+        messages: &[ChatMessage],
+    ) -> Result<CompletionResponse> {
         let response = self.completion(text_request(messages)?).await?;
         ensure!(
             !response
@@ -350,7 +359,7 @@ impl LlmService {
                 .any(|part| matches!(part, AssistantContent::ToolCall(_))),
             "text task returned a tool call"
         );
-        Ok(response.text())
+        Ok(response)
     }
 
     pub async fn text_stream(&self, messages: &[ChatMessage]) -> Result<TextStream> {
@@ -363,11 +372,13 @@ impl LlmService {
         let mut stream = model.stream(request)?;
         let deadline = tokio::time::Instant::now() + MODEL_TIMEOUT;
         Ok(Box::pin(async_stream::try_stream! {
+            tracing::debug!(target: "alia_voice_timing", stage="dispatch", mode="stream");
             let mut bytes = 0usize;
             while let Some(item) = tokio::time::timeout_at(deadline, stream.next()).await.context("model deadline exceeded")? {
                 match item? {
                     Item::Event(StreamEvent::Text { text, .. }) => {
                         if text.len() > MAX_TEXT_BYTES.saturating_sub(bytes) { Err(anyhow::anyhow!("model text byte budget exceeded"))?; }
+                        if bytes == 0 && !text.is_empty() { tracing::debug!(target: "alia_voice_timing", stage="first_text"); }
                         bytes += text.len();
                         yield text;
                     }
@@ -378,6 +389,7 @@ impl LlmService {
             }
             let response = tokio::time::timeout_at(deadline, stream.finish()).await.context("model deadline exceeded")??;
             validate_response(&response)?;
+            tracing::debug!(target: "alia_voice_timing", stage="complete", model=?response.model(), provider_id=?response.response_id());
         }))
     }
 

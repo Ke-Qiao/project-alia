@@ -94,6 +94,9 @@ impl std::fmt::Debug for VoiceOutput {
 #[derive(Debug)]
 pub struct OutputProducer {
     output: VoiceOutput,
+    pub(crate) dialogue_notice: Option<String>,
+    pub(crate) dialogue_db: Option<sea_orm::DatabaseConnection>,
+    pub(crate) dialogue_task: Option<(Uuid, usize)>,
 }
 impl Drop for OutputProducer {
     fn drop(&mut self) {
@@ -102,6 +105,20 @@ impl Drop for OutputProducer {
     }
 }
 impl OutputProducer {
+    pub(crate) async fn claim_tool_dispatch(&self) -> anyhow::Result<()> {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        self.output.mark_tool_started().await?;
+        let db = self
+            .dialogue_db
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("voice dispatch requires a task journal"))?;
+        let changed=db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,"UPDATE voice_todos SET external_started=TRUE WHERE attempt=$1 AND notice IS NULL AND lookup_attempt IS NULL",[self.request_id().into()])).await?;
+        anyhow::ensure!(
+            changed.rows_affected() == 1,
+            "voice task execution no longer owned"
+        );
+        Ok(())
+    }
     pub fn output(&self) -> VoiceOutput {
         self.output.clone()
     }
@@ -190,6 +207,53 @@ impl OutputProducer {
 }
 
 impl VoiceOutput {
+    #[cfg(test)]
+    pub(crate) fn simulated_playback_tail(&self) -> impl Drop + use<> {
+        self.0.gate.lock().unwrap().media_owners += 1;
+        MediaOwner(self.clone())
+    }
+
+    pub(crate) async fn mark_tool_started(&self) -> anyhow::Result<()> {
+        loop {
+            self.wait_open().await?;
+            let mut gate = self.0.gate.lock().unwrap();
+            anyhow::ensure!(
+                gate.is_alive(Instant::now()) && !self.0.cancel.is_cancelled(),
+                "voice task no longer active"
+            );
+            if gate.hold.is_none() {
+                gate.tool_started = true;
+                return Ok(());
+            }
+        }
+    }
+
+    pub(crate) fn retire_for_revision(&self) -> bool {
+        let mut gate = self.0.gate.lock().unwrap();
+        if gate.tool_started {
+            return false;
+        }
+        gate.retired = true;
+        drop(gate);
+        self.retire();
+        true
+    }
+
+    pub(crate) fn observe_speech(&self, sequence: u64) {
+        self.0.gate.lock().unwrap().last_speech = Some(sequence);
+    }
+
+    pub(crate) async fn wait_finished(&self) {
+        let mut changed = self.0.changed.subscribe();
+        while self.is_alive() {
+            let deadline = self.0.gate.lock().unwrap().deadline();
+            tokio::select! {
+                _ = self.0.cancel.cancelled() => return,
+                _ = changed.changed() => {},
+                _ = tokio::time::sleep_until(deadline) => {},
+            }
+        }
+    }
     pub(crate) fn is_initiative(&self) -> bool {
         self.0.initiative.get().is_some()
     }
@@ -252,6 +316,39 @@ impl VoiceOutput {
             .as_ref()
             .map(|hold| hold.reason)
     }
+    pub(crate) fn request_id(&self) -> Uuid {
+        self.0.request_id
+    }
+
+    pub(crate) fn correction_prefix(&self, sequence: u64, confirmed: bool) -> anyhow::Result<&'static str> {
+        let now = Instant::now();
+        let mut gate = self.0.gate.lock().unwrap();
+        if !gate.is_alive(now) || self.0.cancel.is_cancelled() || gate.tool_started || gate.hold.is_some() {
+            return Ok("unchanged");
+        }
+        if !gate.audio_offered {
+            gate.block_first_audio(now, confirmed);
+            drop(gate);
+            self.signal();
+            return Ok(if confirmed { "first_frame_confirmed" } else { "first_frame_blocked" });
+        }
+        if !confirmed {
+            return Ok("already_offered");
+        }
+        let mut hold = gate.hold(HoldReason::AcousticCandidate, sequence, now).context("output expired")?;
+        hold.semantic_deadline = None;
+        gate.hold = Some(hold.clone());
+        drop(gate);
+        self.signal();
+        self.pause_work(hold)?;
+        Ok("pause_requested")
+    }
+
+    pub(crate) fn release_first_audio(&self) {
+        let released = self.0.gate.lock().unwrap().release_first_audio(Instant::now());
+        if released { self.signal(); }
+    }
+
     fn pause_work(&self, hold: Hold) -> anyhow::Result<()> {
         // The first command carries a fixed remaining budget. Local deadlines
         // remain the stronger bound; retries cannot refresh either clock.
@@ -336,27 +433,37 @@ impl VoiceOutput {
         self.signal();
     }
     pub async fn wait_open(&self) -> anyhow::Result<()> {
+        self.wait_gate(false).await
+    }
+
+    async fn wait_gate(&self, offer_audio: bool) -> anyhow::Result<()> {
         let mut changed = self.0.changed.subscribe();
+        let mut reported_block = false;
         loop {
-            let (alive, held, deadline) = {
-                let gate = self.0.gate.lock().unwrap();
-                (
-                    gate.is_alive(Instant::now()),
-                    gate.hold.is_some(),
-                    gate.deadline(),
-                )
+            let deadline = {
+                let mut gate = self.0.gate.lock().unwrap();
+                let now = Instant::now();
+                anyhow::ensure!(gate.is_alive(now) && !self.0.cancel.is_cancelled(), "original output ended or expired");
+                if gate.hold.is_some() {
+                    gate.deadline()
+                } else if offer_audio && let Some(until) = gate.block_first_until.filter(|until| *until > now) {
+                    if !reported_block {
+                        tracing::debug!(target: "alia_voice_timing", stage="first_audio_waiting", at_unix_ms=chrono::Utc::now().timestamp_millis(), request_id=%self.request_id());
+                        reported_block = true;
+                    }
+                    until.min(gate.deadline())
+                } else {
+                    if offer_audio {
+                        gate.audio_offered = true;
+                        gate.block_first_until = None;
+                    }
+                    return Ok(());
+                }
             };
-            anyhow::ensure!(
-                alive && !self.0.cancel.is_cancelled(),
-                "original output ended or expired"
-            );
-            if !held {
-                return Ok(());
-            }
             tokio::select! { biased;
                 _ = self.0.cancel.cancelled() => anyhow::bail!("original output cancelled"),
                 result = changed.changed() => { result.context("output gate owner ended")?; },
-                _ = tokio::time::sleep_until(deadline) => { self.retire(); anyhow::bail!("original hold expired"); },
+                _ = tokio::time::sleep_until(deadline) => {},
             }
         }
     }
@@ -392,7 +499,7 @@ impl VoiceOutput {
                 let payload = payload?;
                 // A hold may have arrived while awaiting the bounded provider.
                 // Retain that one payload and the original future; do not retry TTS.
-                output.wait_open().await?;
+                output.wait_gate(true).await?;
                 yield payload;
             }
         })
@@ -466,7 +573,12 @@ impl DeliveryService {
             })
             .map_err(|_| anyhow::anyhow!("output supervisor capacity exhausted"))?;
         outputs.insert(scope, output.clone());
-        Ok(Arc::new(OutputProducer { output }))
+        Ok(Arc::new(OutputProducer {
+            output,
+            dialogue_notice: None,
+            dialogue_db: None,
+            dialogue_task: None,
+        }))
     }
 
     pub(super) async fn supervise_output(self: Arc<Self>, mut input: NewOutput) {

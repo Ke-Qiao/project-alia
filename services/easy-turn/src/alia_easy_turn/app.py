@@ -110,7 +110,8 @@ def create_app(detector: Detector, *, inference_timeout: float = 60.0) -> FastAP
     app = FastAPI(title="Alia Easy-Turn", version="1", docs_url=None, redoc_url=None)
     app.add_middleware(BodyLimit)
     # One resident model, one inference at a time. No unbounded request queue.
-    slot = threading.BoundedSemaphore(1)
+    slot = threading.Lock()
+    active_since: float | None = None
     running: set[asyncio.Task] = set()
 
     @app.exception_handler(RequestValidationError)
@@ -120,7 +121,17 @@ def create_app(detector: Detector, *, inference_timeout: float = 60.0) -> FastAP
 
     @app.get("/health")
     async def health():
-        return {"status": "ready", "model_loaded": True, "model": detector.metadata}
+        with slot:
+            elapsed = 0 if active_since is None else time.perf_counter() - active_since
+            status = "ready" if active_since is None else (
+                "overdue" if elapsed >= inference_timeout else "busy"
+            )
+        return JSONResponse(
+            status_code=503 if status == "overdue" else 200,
+            content={"status": status, "model_loaded": True, "model": detector.metadata,
+                     "inference_elapsed_ms": round(elapsed * 1000)},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/v1/capabilities")
     async def capabilities():
@@ -134,6 +145,7 @@ def create_app(detector: Detector, *, inference_timeout: float = 60.0) -> FastAP
         }
 
     def infer(pcm: bytes, request_id: str, generation_epoch: int, accepted_at: float):
+        nonlocal active_since
         start = time.perf_counter()
         try:
             LOGGER.info(
@@ -161,7 +173,8 @@ def create_app(detector: Detector, *, inference_timeout: float = 60.0) -> FastAP
             raise
         finally:
             # A timed-out/cancelled HTTP caller cannot free a still-running model.
-            slot.release()
+            with slot:
+                active_since = None
 
     def completed(task):
         running.discard(task)
@@ -179,9 +192,11 @@ def create_app(detector: Detector, *, inference_timeout: float = 60.0) -> FastAP
             return error(413, "audio_too_large", "Audio must not exceed 30 seconds.", **ids)
         if len(pcm) < MIN_AUDIO_BYTES or len(pcm) % 2:
             return error(422, "invalid_audio", "Audio must contain complete PCM16 samples and at least 100 ms.", **ids)
-        if not slot.acquire(blocking=False):
-            return error(429, "busy", "The model is still processing an audio window.", True, **ids)
-        accepted_at = time.perf_counter()
+        nonlocal active_since
+        with slot:
+            if active_since is not None:
+                return error(429, "busy", "The model is still processing an audio window.", True, **ids)
+            accepted_at = active_since = time.perf_counter()
         LOGGER.info(
             "Easy-Turn accepted request_id=%s generation_epoch=%d at_unix_ms=%d pcm_bytes=%d audio_ms=%.3f",
             request.request_id, request.generation_epoch, time.time_ns() // 1_000_000,

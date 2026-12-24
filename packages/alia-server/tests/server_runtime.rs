@@ -50,6 +50,20 @@ mod auth;
 #[path = "server_runtime/api_contract_auth.rs"]
 mod api_contract_auth;
 
+async fn fixture_session(state: &alia_server::state::AppState, user: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    state
+        .db
+        .execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO account_sessions(id,user_id) VALUES($1,$2)",
+            [id.into(), user.into()],
+        ))
+        .await
+        .unwrap();
+    id
+}
+
 #[path = "server_runtime/api_contract_conversations.rs"]
 mod api_contract_conversations;
 

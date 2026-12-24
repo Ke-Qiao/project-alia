@@ -157,6 +157,7 @@ async fn real_r1_uart_alsa_silero_authenticated_voice_and_rewake() {
             let node = node.as_ref().unwrap();
             let key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
             let public = key.verifying_key().to_bytes();
+            node.binding_manager.authorize_next_binding(&public).await?;
             let issued = alia_transport::current_unix_timestamp()?;
             let payload = alia_transport::bind_payload("r1-fixture", "Local protocol fixture", &endpoint, &public, issued);
             node.binding_manager.bind("r1-fixture", "Local protocol fixture", &endpoint, &public,

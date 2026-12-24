@@ -36,6 +36,7 @@ pub(super) fn allow_streaming_for_tools(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(target = "alia_voice_timing", level = "debug", skip_all, fields(request_id = ?turn.map(|turn| turn.id), route))]
 pub(super) async fn execute_llm_response(
     modules: &InteractionServices,
     llm: &LlmService,
@@ -280,10 +281,11 @@ pub(super) async fn execute_llm_response(
             }),
         )
         .await;
-    let full = match cancellable_stage(turn, "llm", llm.text(&messages)).await? {
-        Some(full) => full,
-        None => String::new(),
-    };
+    let completion = cancellable_stage(turn, "llm", llm.text_completion(&messages)).await?;
+    let full = completion
+        .as_ref()
+        .map(|reply| reply.text())
+        .unwrap_or_default();
     if !turn_is_interrupted(turn) {
         debug_component_text(
             debug_output,
@@ -303,6 +305,9 @@ pub(super) async fn execute_llm_response(
                 "route": route,
                 "mode": "chat",
                 "response_chars": full.chars().count(),
+                "requested_model": completion.as_ref().map(|reply| &reply.origin.model),
+                "returned_model": completion.as_ref().and_then(|reply| reply.model()),
+                "provider_response_id": completion.as_ref().and_then(|reply| reply.response_id()),
                 "interrupted": turn_is_interrupted(turn),
             }),
         )
@@ -317,10 +322,27 @@ pub(super) async fn execute_llm_response(
 
 pub fn escalation_reason(response: &str) -> Option<&str> {
     let trimmed = response.trim_start();
-    let reason = trimmed.strip_prefix("[ESCALATE]")?.trim();
+    let Some(reason) = trimmed.strip_prefix("[ESCALATE]") else {
+        // Some minor replies tell the user to switch models instead of emitting the handoff tag.
+        let declines = ["我这边只能", "我这边做不了", "我无法可靠", "我没法可靠", "我无法完成", "超出了我的能力"]
+            .iter().any(|phrase| trimmed.contains(phrase));
+        let redirects = ["换用更强的模型", "交给更强的模型", "切换到更强的模型"]
+            .iter().any(|phrase| trimmed.contains(phrase));
+        return (declines && redirects).then_some("minor declined and requested a stronger model");
+    };
+    let reason = reason.trim();
     Some(if reason.is_empty() {
         "minor model requested escalation"
     } else {
         reason
     })
+}
+
+#[cfg(test)]
+#[test]
+fn natural_minor_referral_requires_both_a_refusal_and_a_handoff() {
+    assert!(escalation_reason("我这边只能做简短对话，建议你换用更强的模型来处理。").is_some());
+    for text in ["试试换用更强的模型。", "我无法完成这个设备操作，缺少设备名称。", "一周有七天。"] {
+        assert!(escalation_reason(text).is_none());
+    }
 }

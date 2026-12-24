@@ -272,6 +272,7 @@ pub fn encode_command(value: &BoundControlCommand) -> wire::BoundControlCommand 
         }),
         ControlAction::Resume { authorization: a } => Action::Resume(wire::ResumeCommand {
             kind: match a.kind {
+                ResumeKind::RetainedTask => wire::ResumeKind::RetainedTask,
                 ResumeKind::FreshBackchannel => wire::ResumeKind::FreshBackchannel,
                 ResumeKind::ExplicitContinue => wire::ResumeKind::ExplicitContinue,
             } as i32,
@@ -310,6 +311,7 @@ pub fn decode_command(value: &wire::BoundControlCommand) -> Result<BoundControlC
         Action::Resume(r) => ControlAction::Resume {
             authorization: ResumeAuthorization {
                 kind: match wire::ResumeKind::try_from(r.kind) {
+                    Ok(wire::ResumeKind::RetainedTask) => ResumeKind::RetainedTask,
                     Ok(wire::ResumeKind::FreshBackchannel) => ResumeKind::FreshBackchannel,
                     Ok(wire::ResumeKind::ExplicitContinue) => ResumeKind::ExplicitContinue,
                     _ => return Err(ControlCodecError("unknown resume authorization")),

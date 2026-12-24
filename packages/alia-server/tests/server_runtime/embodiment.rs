@@ -188,7 +188,14 @@ async fn fixed_account(state: &AppState, id: Uuid) -> String {
     )).await.unwrap();
     state
         .jwt_keys
-        .encode(id, "test@embodiment.test", "Embodiment test", "user", 1)
+        .encode_session(
+            id,
+            "test@embodiment.test",
+            "Embodiment test",
+            "user",
+            1,
+            fixture_session(state, id).await,
+        )
         .unwrap()
 }
 

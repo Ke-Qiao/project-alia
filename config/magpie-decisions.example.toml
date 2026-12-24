@@ -1,0 +1,15 @@
+[llm.roles]
+routing = "magpie_decision"
+
+[providers.llm.magpie]
+type = "openai"
+base_url = "http://127.0.0.1:3425/v1"
+health_probe_enabled = false
+
+[profiles.llm.magpie_decision]
+kind = "decision"
+provider = "magpie"
+model = "openai/gpt-6-luna"
+
+[profiles.llm.magpie_decision.provider_specific]
+expected_model = "gpt-6-luna"

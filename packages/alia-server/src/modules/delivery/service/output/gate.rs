@@ -25,7 +25,11 @@ pub(super) struct Gate {
     pub hold: Option<Hold>,
     pub retired: bool,
     pub producer_finished: bool,
+    pub tool_started: bool,
     pub media_owners: usize,
+    pub audio_offered: bool,
+    pub block_first_until: Option<Instant>,
+    pub first_block_confirmed: bool,
     pub last_speech: Option<u64>,
     pub deadline: Instant,
     pub budget: Duration,
@@ -41,18 +45,46 @@ impl Gate {
             hold: None,
             retired: false,
             producer_finished: false,
+            tool_started: false,
             media_owners: 0,
+            audio_offered: false,
+            block_first_until: None,
+            first_block_confirmed: false,
             last_speech: None,
             deadline: now + OUTPUT_LIFETIME,
             budget,
         })
     }
+    pub fn block_first_audio(&mut self, now: Instant, confirmed: bool) {
+        if self.block_first_until.is_none() || (confirmed && !self.first_block_confirmed) {
+            let budget = if confirmed {
+                self.budget
+            } else {
+                Duration::from_secs(2)
+            };
+            self.block_first_until = Some((now + budget).min(self.deadline));
+            self.first_block_confirmed = confirmed;
+        }
+    }
+
+    pub fn release_first_audio(&mut self, now: Instant) -> bool {
+        if !self.is_alive(now) || self.block_first_until.take().is_none() {
+            return false;
+        }
+        self.first_block_confirmed = false;
+        true
+    }
+
     pub fn deadline(&self) -> Instant {
-        self.hold.as_ref().map_or(self.deadline, |hold| {
+        let deadline = self.block_first_until
+            .filter(|_| self.first_block_confirmed)
+            .unwrap_or(self.deadline)
+            .min(self.deadline);
+        self.hold.as_ref().map_or(deadline, |hold| {
             hold.semantic_deadline
                 .unwrap_or(hold.deadline)
                 .min(hold.deadline)
-                .min(self.deadline)
+                .min(deadline)
         })
     }
     pub fn is_alive(&self, now: Instant) -> bool {
@@ -152,6 +184,21 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_confirmed_correction_never_reopens_on_timeout_or_a_late_release() {
+        let now = Instant::now();
+        let mut gate = Gate::new(now, Duration::from_secs(10)).unwrap();
+        gate.block_first_audio(now, false);
+        assert!(gate.is_alive(now + Duration::from_secs(3)));
+        gate.block_first_audio(now + Duration::from_secs(1), true);
+        let until = gate.deadline();
+        gate.block_first_audio(now + Duration::from_secs(5), true);
+        assert_eq!(gate.deadline(), until);
+        assert!(!gate.is_alive(until));
+        assert!(!gate.release_first_audio(until));
+        assert!(!gate.is_alive(until));
+    }
+
     fn authorization(kind: ResumeKind, through_sequence: u64) -> ResumeAuthorization {
         ResumeAuthorization {
             kind,

@@ -275,6 +275,7 @@ impl ServerRuntime {
                 let auth = VoiceIngressAuth::new(state.channels.clone());
                 tracing::info!(
                     barge_in_enabled = state.config.policies.duplex.barge_in_enabled,
+                    conversational = state.config.policies.duplex.conversational,
                     "ordinary voice interruption policy ready"
                 );
                 let voice = VoiceSessionService::new(
@@ -287,6 +288,7 @@ impl ServerRuntime {
                     state.runtime_tasks.clone(),
                 )
                 .with_barge_in_enabled(state.config.policies.duplex.barge_in_enabled)
+                .with_conversational(state.config.policies.duplex.conversational)
                 .with_initiatives(
                     state.voice_initiatives.clone(),
                     state.modules.context.clone(),

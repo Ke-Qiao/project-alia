@@ -234,6 +234,7 @@ impl Fixture {
         let binding = Arc::new(BindingManager::new(store, 3, 60));
         let key = ed25519_dalek::SigningKey::from_bytes(&[27; 32]);
         let public = key.verifying_key().to_bytes();
+        binding.authorize_next_binding(&public).await.unwrap();
         let issued = alia_transport::current_unix_timestamp().unwrap();
         let payload = alia_transport::bind_payload(
             "server",

@@ -21,6 +21,7 @@ async fn bound_playback() -> (tempfile::TempDir, Arc<BindingManager>, Arc<Playba
 pub(super) async fn signed_bind(binding: &BindingManager, server: &str, endpoint: &str) {
     let key = ed25519_dalek::SigningKey::from_bytes(&[61; 32]);
     let public = key.verifying_key().to_bytes();
+    binding.authorize_next_binding(&public).await.unwrap();
     let issued = alia_transport::current_unix_timestamp().unwrap();
     let payload = alia_transport::bind_payload(server, "Server", endpoint, &public, issued);
     binding

@@ -35,8 +35,14 @@ const MAJOR_CRITERIA: &str = "明确需要复杂推理、比较、规划、技�
 const CLARIFY_CRITERIA: &str = "缺少必要对象、指代或事实，近期上下文也无法确定，先提出简短澄清，不调用工具、不猜测执行。例如没有可确定对象的‘打开它’。它不是所有不确定请求的默认选项；已有足够信息的复杂分析交major。";
 
 #[derive(Clone)]
-pub struct JevRouter {
-    client: Jev,
+enum DecisionClient {
+    Jev(Jev),
+    Magpie(super::openai::MagpieDecisions),
+}
+
+#[derive(Clone)]
+pub struct DecisionRouter {
+    client: DecisionClient,
     model: String,
     expected_model: String,
     chat_models: [Option<Arc<LlmService>>; 2],
@@ -44,6 +50,7 @@ pub struct JevRouter {
 
 #[derive(Debug, Clone)]
 pub struct JevDecision {
+    pub provider_request_id: Option<String>,
     pub choice: String,
     pub skill_name: Option<String>,
     pub confidence: f64,
@@ -76,7 +83,26 @@ impl JevError {
     }
 }
 
-impl JevRouter {
+pub type JevRouter = DecisionRouter;
+
+impl DecisionRouter {
+    pub fn magpie(base_url: &str, model: &str, expected: &str) -> Result<Self> {
+        crate::config::validate_magpie_decision(base_url, model, expected)?;
+        Ok(Self {
+            client: DecisionClient::Magpie(super::openai::MagpieDecisions::new(base_url)?),
+            model: model.into(),
+            expected_model: expected.into(),
+            chat_models: [None, None],
+        })
+    }
+
+    pub(super) fn identity(&self) -> (&'static str, &'static str) {
+        match &self.client {
+            DecisionClient::Jev(_) => ("typesafe_jev", RULES_VERSION),
+            DecisionClient::Magpie(_) => ("openai_decisions_magpie", "alia-route-openai-v2"),
+        }
+    }
+
     pub fn new(api_key: &str, endpoint: &str, model: &str, expected_model: &str) -> Result<Self> {
         let url = reqwest::Url::parse(endpoint).map_err(|_| anyhow!("invalid Jev endpoint"))?;
         let loopback = url.host_str().is_some_and(|host| {
@@ -106,10 +132,12 @@ impl JevRouter {
             .build()
             .map_err(|_| anyhow!("building Jev HTTP client failed"))?;
         Ok(Self {
-            client: JevConfig::new(api_key)
-                .model(model)
-                .with_endpoint(endpoint)
-                .connect(JevHttp(ReqwestClient::from(http))),
+            client: DecisionClient::Jev(
+                JevConfig::new(api_key)
+                    .model(model)
+                    .with_endpoint(endpoint)
+                    .connect(JevHttp(ReqwestClient::from(http))),
+            ),
             model: model.to_owned(),
             expected_model: expected_model.to_owned(),
             chat_models: [None, None],
@@ -139,7 +167,7 @@ impl JevRouter {
         input: &RouterInput,
         mode: LlmMode,
     ) -> std::result::Result<JevDecision, JevError> {
-        let (mut state, query) = request(input, mode)?;
+        let (mut state, criteria) = decision_input(input, mode)?;
         for (role, service) in ["minor_llm", "major_llm"]
             .into_iter()
             .zip(&self.chat_models)
@@ -151,8 +179,23 @@ impl JevRouter {
                 state["role_capabilities"][role]["max_output_tokens"] = json!(max_output_tokens);
             }
         }
-        let mut result = self
-            .client
+        let client = match &self.client {
+            DecisionClient::Magpie(client) => {
+                return client
+                    .decide(
+                        &self.model,
+                        &self.expected_model,
+                        state,
+                        criteria,
+                        INSTRUCTIONS,
+                        input,
+                    )
+                    .await;
+            }
+            DecisionClient::Jev(client) => client,
+        };
+        let query = jev_query(criteria)?;
+        let mut result = client
             .evaluation()
             .evaluate(&state, query)
             .await
@@ -198,6 +241,7 @@ impl JevRouter {
             None => None,
         };
         Ok(JevDecision {
+            provider_request_id: None,
             choice,
             skill_name,
             confidence,
@@ -347,10 +391,21 @@ fn compatible_cost(body: Bytes) -> Bytes {
     adapted.into()
 }
 
+type Criteria = BTreeMap<String, Option<Value>>;
+
+#[cfg(test)]
 fn request(
     input: &RouterInput,
     mode: LlmMode,
 ) -> std::result::Result<(Value, DynamicQuery), JevError> {
+    let (state, criteria) = decision_input(input, mode)?;
+    Ok((state, jev_query(criteria)?))
+}
+
+fn decision_input(
+    input: &RouterInput,
+    mode: LlmMode,
+) -> std::result::Result<(Value, Criteria), JevError> {
     if input.text.trim().is_empty() {
         return Err(JevError::InvalidRequest);
     }
@@ -401,15 +456,18 @@ fn request(
             "clarify": "由当前可用聊天角色提出简短澄清，本轮不调用工具。"
         }
     });
-    let query = DynamicQuery::new(BTreeMap::from([(
+    Ok((state, criteria))
+}
+
+fn jev_query(criteria: Criteria) -> std::result::Result<DynamicQuery, JevError> {
+    DynamicQuery::new(BTreeMap::from([(
         "route".to_owned(),
         types::Question::Choice {
             instructions: json!(INSTRUCTIONS),
             criteria,
         },
     )]))
-    .map_err(|_| JevError::InvalidRequest)?;
-    Ok((state, query))
+    .map_err(|_| JevError::InvalidRequest)
 }
 
 #[cfg(test)]

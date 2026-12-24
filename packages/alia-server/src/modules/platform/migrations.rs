@@ -69,6 +69,8 @@ pub const MIGRATIONS: &[Migration<'static>] = &[
     migration!("m20260926_000015_companion_live.sql"),
     migration!("m20261019_000001_rename_body_delivery.sql"),
     migration!("m20261019_000002_embodiment_operations.sql"),
+    migration!("m20261118_000001_session_ownership.sql"),
+    migration!("m20261118_000002_voice_tasks.sql"),
 ];
 
 pub async fn run(db: &DatabaseConnection) -> anyhow::Result<MigrationReport> {

@@ -167,9 +167,13 @@ class HttpContractTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(await asyncio.to_thread(entered.wait, 1))
                     busy = await client.post("/v1/detect", json=payload())
                     self.assertEqual(busy.status_code, 429)
-                    self.assertEqual((await client.get("/health")).status_code, 200)
+                    live = await client.get("/health")
+                    self.assertEqual((live.status_code, live.json()["status"]), (200, "busy"))
                     timed_out = await first
                     self.assertEqual(timed_out.status_code, 504)
+                    overdue = await client.get("/health")
+                    self.assertEqual((overdue.status_code, overdue.json()["status"]), (503, "overdue"))
+                    self.assertGreaterEqual(overdue.json()["inference_elapsed_ms"], 100)
                     still_busy = await client.post("/v1/detect", json=payload())
                     self.assertEqual(still_busy.status_code, 429)
                     self.assertEqual(sum("accepted" in line for line in logs.output), 1)
@@ -184,6 +188,8 @@ class HttpContractTests(unittest.IsolatedAsyncioTestCase):
                     if recovered.status_code != 429:
                         break
                 self.assertEqual(recovered.status_code, 200)
+                ready = await client.get("/health")
+                self.assertEqual((ready.status_code, ready.json()["status"]), (200, "ready"))
                 finishes = [line for line in logs.output if "native_finished" in line]
                 self.assertEqual(len(finishes), 2)
                 self.assertTrue(all("status=success state=complete" in line for line in finishes))

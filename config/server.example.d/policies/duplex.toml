@@ -1,5 +1,8 @@
 [policies.duplex]
-# Default: finish the current ordinary voice reply before accepting a new utterance.
+# Opt in to continuous conversational input, overriding the legacy switch below.
+conversational = true
+# Legacy policy only (conversational disabled, or peer lacks dialogue task support):
+# finish the current ordinary voice reply before accepting a new utterance.
 # System Stop/cancel remains available. Microphone speech (including spoken Stop)
 # is ignored during that reply; wait for its end before starting the next sentence.
 # true restores speech pause/resume and replacement of the unfinished reply.

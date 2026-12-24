@@ -337,7 +337,7 @@ curl --fail --silent --show-error \
 
 ## 账号与现有管理入口
 
-通过 `POST /api/v1/auth/register` 建立账号，`POST /api/v1/auth/login` 获得 token，后续请求使用 `Authorization: Bearer …`。首个账号的管理员分配规则以 [认证实现](../../packages/alia-server/src/api/auth.rs)为准；不要在命令历史中直接放入真实密码或 token。下列示例假定 `ALIA_URL` 和 `ALIA_TOKEN` 已指向本人的隔离开发实例。
+新库先通过[本机安装命令](local-development.md)认领管理员；认领后 `POST /api/v1/auth/register` 只创建普通账号。`POST /api/v1/auth/login` 获得 token，后续请求使用 `Authorization: Bearer …`。不要在命令历史中直接放入真实密码或 token。下列示例假定 `ALIA_URL` 和 `ALIA_TOKEN` 已指向本人的隔离开发实例。
 
 ```sh
 curl --fail --silent --show-error \

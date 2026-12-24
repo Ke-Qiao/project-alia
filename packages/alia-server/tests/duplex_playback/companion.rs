@@ -628,6 +628,7 @@ async fn complete_invitation(scenario: Scenario) {
             let (tx,rx)=mpsc::channel(8);
             let boot=Uuid::new_v4();
             tx.send(voice::DeviceFrame{payload:Some(device_frame::Payload::Open(voice::OpenSession{
+                dialogue_tasks:false,
                 protocol_version:VOICE_CONTRACT_VERSION,device_boot_id:boot.to_string(),channel_id:"test-device".into(),software_hold:true,max_hold_ms:MAX_HOLD_MS,initiative_admission:true,initiative_capture_gate_version:INITIATIVE_CAPTURE_GATE_VERSION,
             }))}).await.unwrap();
             let key=ed25519_dalek::SigningKey::from_bytes(&[19;32]);

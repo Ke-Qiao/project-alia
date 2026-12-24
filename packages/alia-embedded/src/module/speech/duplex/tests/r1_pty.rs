@@ -62,6 +62,11 @@ async fn real_r1_pty_owner_delivers_once_through_speech_and_authenticated_voice(
     runtime.binding.unbind("test").await.unwrap();
     let key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
     let public = key.verifying_key().to_bytes();
+    runtime
+        .binding
+        .authorize_next_binding(&public)
+        .await
+        .unwrap();
     let issued = alia_transport::current_unix_timestamp().unwrap();
     let payload = alia_transport::bind_payload("r1-fixture", "Fixture", &endpoint, &public, issued);
     runtime

@@ -778,6 +778,8 @@ pub struct PoliciesSection {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DuplexPolicySection {
+    #[serde(default)]
+    pub conversational: bool,
     /// Allow speech to pause or replace an unfinished ordinary voice reply.
     #[serde(default)]
     pub barge_in_enabled: bool,
@@ -791,6 +793,7 @@ impl Default for DuplexPolicySection {
     fn default() -> Self {
         Self {
             barge_in_enabled: false,
+            conversational: false,
             hold_budget_ms: default_duplex_hold_budget_ms(),
         }
     }
@@ -2292,10 +2295,17 @@ impl ServerConfig {
                 id != "legacy",
                 "'legacy' is reserved for the existing router"
             );
-            let LlmProviderProfileRef::TypeSafe(provider) =
-                self.llm_provider_profile(&profile.provider)?
-            else {
-                anyhow::bail!("decision profile requires a TypeSafe provider");
+            let provider = match self.llm_provider_profile(&profile.provider)? {
+                LlmProviderProfileRef::OpenAi(provider) => {
+                    validate_magpie_decision(
+                        &provider.base_url,
+                        &profile.model,
+                        profile.expected_decision_model()?,
+                    )?;
+                    continue;
+                }
+                LlmProviderProfileRef::TypeSafe(provider) => provider,
+                _ => anyhow::bail!("unsupported decision provider"),
             };
             validate_jev_identity(&profile.model, profile.expected_decision_model()?)?;
             validate_typesafe_endpoint(&provider.base_url)?;
@@ -2468,6 +2478,29 @@ fn fixed_version(version: &str, fields: usize) -> bool {
                 && (*part == "0" || !part.starts_with('0'))
                 && part.parse::<u32>().is_ok()
         })
+}
+
+pub(crate) fn validate_magpie_decision(
+    base_url: &str,
+    model: &str,
+    expected: &str,
+) -> anyhow::Result<()> {
+    let url = rig_reqwest::reqwest::Url::parse(base_url)?;
+    anyhow::ensure!(
+        url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path().trim_end_matches('/') == "/v1",
+        "Magpie Decisions requires a local 127.0.0.1 /v1 gateway"
+    );
+    anyhow::ensure!(
+        model == "openai/gpt-6-luna" && expected == "gpt-6-luna",
+        "Magpie Decisions requires the explicit OpenAI provider and gpt-6-luna response identity"
+    );
+    Ok(())
 }
 
 pub(crate) fn validate_jev_identity(model: &str, expected: &str) -> anyhow::Result<()> {

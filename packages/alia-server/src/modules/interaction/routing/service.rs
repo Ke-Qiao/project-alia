@@ -13,7 +13,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use super::super::persona::sanitize_assistant_name;
 use super::super::skills::SkillCandidate;
-use super::{JevRouter, RouteDecision, RouterInput, ToolSelectionInput};
+use super::{DecisionRouter, RouteDecision, RouterInput, ToolSelectionInput};
 use crate::modules::platform::lifecycle::{ModuleHealth, ModuleLifecycle};
 use crate::providers::adapter::ChatMessage;
 use crate::settings::values::{bool_setting, u64_setting};
@@ -71,6 +71,8 @@ struct RouterState {
 /// Contains decision metadata only; no user text, history or provider error body.
 #[derive(Debug, Clone, Serialize)]
 pub struct RouteObservation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_request_id: Option<String>,
     pub backend: &'static str,
     pub configured_model: Option<String>,
     pub expected_model: Option<String>,
@@ -176,7 +178,7 @@ Guidelines:
 - Pronouns, visible recent history, simple preferences, or everyday emotional replies alone are not reasons to escalate.
 - If an object or fact is missing, ask one brief clarification question. Never invent a device or act on an unresolved reference; a stronger model cannot supply missing facts either.
 - Escalate only tasks beyond your reliable ability, such as multi-step reasoning, complex root-cause analysis, substantial code, or synthesis of long material. A request for one sentence may still be complex.
-- For such tasks, respond with exactly [ESCALATE] followed by one sentence describing the limitation. Do not escalate a simple capability follow-up such as "What else can you help me with?".
+- For such tasks, respond with exactly [ESCALATE] followed by one sentence describing the limitation. The application will route it automatically; never tell the user to switch models. Do not escalate a simple capability follow-up such as "What else can you help me with?".
 - If tools are available, use tool calls instead of writing tool JSON or hidden arguments.
 - Answer in the same language the user uses."#;
 
@@ -302,7 +304,7 @@ fn tool_selection_prompt(assistant_name: &str) -> String {
 
 pub struct RouterService {
     state: RwLock<RouterState>,
-    decision_model: Option<Arc<JevRouter>>,
+    decision_model: Option<Arc<DecisionRouter>>,
 }
 
 impl RouterService {
@@ -325,18 +327,21 @@ impl RouterService {
         })
     }
 
-    pub fn with_decision_model(mut self, model: Option<Arc<JevRouter>>) -> Self {
+    pub fn with_decision_model(mut self, model: Option<Arc<DecisionRouter>>) -> Self {
         self.decision_model = model;
         self
     }
 
     pub fn decision_observation(&self) -> RouteObservation {
+        let (backend, rules_version) = self
+            .decision_model
+            .as_ref()
+            .map_or(("legacy_minor", "legacy-intent-v1"), |model| {
+                model.identity()
+            });
         RouteObservation {
-            backend: if self.decision_model.is_some() {
-                "typesafe_jev"
-            } else {
-                "legacy_minor"
-            },
+            provider_request_id: None,
+            backend,
             configured_model: self
                 .decision_model
                 .as_ref()
@@ -346,11 +351,7 @@ impl RouterService {
                 .as_ref()
                 .map(|model| model.expected_model().to_string()),
             model: None,
-            rules_version: if self.decision_model.is_some() {
-                super::JEV_RULES_VERSION
-            } else {
-                "legacy-intent-v1"
-            },
+            rules_version,
             elapsed_ms: 0.0,
             choice: None,
             confidence: None,
@@ -591,6 +592,7 @@ impl RouterService {
                 }
             };
             observation.model = Some(selected.model);
+            observation.provider_request_id = selected.provider_request_id;
             observation.choice = Some(selected.choice.clone());
             observation.confidence = Some(selected.confidence);
             observation.probabilities = Some(selected.probabilities);

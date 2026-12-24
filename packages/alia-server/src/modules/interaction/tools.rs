@@ -1021,6 +1021,13 @@ pub(super) async fn execute_turn_tool_call(
         ctx.context_id == Some(original.lease().id()),
         "tool invocation changed its original context"
     );
+    if let Some(producer) = turn
+        .output
+        .as_ref()
+        .filter(|producer| producer.dialogue_task.is_some())
+    {
+        producer.claim_tool_dispatch().await?;
+    }
     let result = modules
         .tools
         .execute(

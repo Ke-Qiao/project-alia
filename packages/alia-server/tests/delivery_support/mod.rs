@@ -445,9 +445,17 @@ where
     F: FnOnce(Fixture) -> Fut,
     Fut: Future<Output = ()>,
 {
+    with_db_timeout(CASE_TIMEOUT, test).await;
+}
+
+pub async fn with_db_timeout<F, Fut>(timeout: Duration, test: F)
+where
+    F: FnOnce(Fixture) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let mut owner = FixtureInitialization::start();
     let f = owner.ready().await;
-    let result = AssertUnwindSafe(tokio::time::timeout(CASE_TIMEOUT, async {
+    let result = AssertUnwindSafe(tokio::time::timeout(timeout, async {
         test(f.clone()).await
     }))
     .catch_unwind()

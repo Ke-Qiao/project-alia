@@ -15,6 +15,7 @@ pub enum HoldReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResumeKind {
     FreshBackchannel,
+    RetainedTask,
     ExplicitContinue,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

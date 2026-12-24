@@ -6,6 +6,8 @@ local edge STT decision path and Expression RPC have been removed.
 
 ## Current flow
 
+For conversational admission, clarification during playback, and receipt-only recovery after disconnect, see the [implementation and verification record](../operations/session-recovery-2026-11-18.md).
+
 1. Embedded continuously captures microphone frames. Wake word detection starts
    a session; local VAD supplies evidence without choosing server turn boundaries.
 2. The device authenticates its connection, validates Ready and activates that
@@ -46,6 +48,40 @@ reference location for future AEC; **mixing is not echo cancellation**. Hardware
 latency, clock drift and real acoustic echo performance still require R02 work.
 
 ## Pause, cancellation and errors
+
+With `[policies.duplex] conversational = true` and an Embedded peer advertising
+`dialogue_tasks`, an ordinary reply no longer discards microphone speech or pauses
+on VAD alone. Explicit holds and proactive speech still use the original native
+control path. Both binaries must support the negotiated extension; otherwise the
+server uses `barge_in_enabled`. The switch is read at server start.
+
+The session admits additions while the preceding answer is generating or playing.
+It keeps up to eight pending entries plus one overflow notice. Accepted tasks are
+journaled under the user, channel and source privacy and relationship epochs.
+On reconnect the session recovers pending tasks and looks up already-dispatched
+operations using the original request. On normal
+completion the next task starts after the previous producer and media tail finish.
+A correction with a single matching target retains the task ID, increments its
+revision and fences the old output before admitting the replacement. It bypasses
+answer cache reuse. If tool dispatch has started, it reports that it did not
+repeat the action. An ambiguous correction asks for clarification rather than
+changing either task. This first version recognizes explicit correction wording
+and topic mentions; it is not unrestricted semantic intent recognition.
+
+The server checks the opening audio during overlap. A recognized negative lead
+can briefly hold the first outgoing audio packet. After a pause, a standalone
+“不对” or “不对改成” still lacks a replacement value. That evidence keeps the
+first packet blocked or requests a pause on the original playback owner. Further
+silence does not renew the confirmed hold budget. Its expiry retires the old
+output. A fresh endpoint with the replacement value revises the same task.
+The answering model receives the full request with its amendments and uses the
+latest conditions from the first spoken sentence.
+
+If the speaker follows an unfinished correction with an explicit addition, the
+session retains the original task and admits the addition. A previously paused
+playback resumes on the same owner. When the window already contains a complete
+correction and a separate addition, both inherit its original source time.
+In conversational mode a detector timeout gets one retry per speech revision.
 
 Temporary acoustic yielding and explicit waiting remain separate policies.
 An explicit wait resumes only with authorized continuation evidence. Resume

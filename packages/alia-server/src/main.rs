@@ -24,6 +24,29 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("pairing-public-key") {
+        use base64::Engine;
+        let config = ServerConfig::load(Path::new(&ServerConfig::discover_config_path()))?;
+        let key = alia_server::auth::load_server_keypair(&config.auth.server_keypair_path)?;
+        println!(
+            "{}",
+            base64::engine::general_purpose::STANDARD.encode(key.public_key_bytes())
+        );
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("claim-admin") {
+        use std::io::{IsTerminal, Read};
+        anyhow::ensure!(
+            !std::io::stdin().is_terminal(),
+            "pipe a private JSON registration document to stdin"
+        );
+        let request = serde_json::from_reader(std::io::stdin().take(8192))?;
+        let config = ServerConfig::load(Path::new(&ServerConfig::discover_config_path()))?;
+        let db = sea_orm::Database::connect(&config.database.url).await?;
+        alia_server::modules::platform::migrations::run(&db).await?;
+        alia_server::api::auth::claim_installation(&db, request).await?;
+        return Ok(());
+    }
     let needs_setup = oobe::bootstrap::needs_setup();
     let config_path = ServerConfig::discover_config_path();
     let preloaded_config = if needs_setup {

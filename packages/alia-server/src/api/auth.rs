@@ -5,7 +5,7 @@ use axum::{Json, Router};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{Duration, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set,
     TransactionTrait, sea_query::Expr,
 };
 use serde::{Deserialize, Serialize};
@@ -120,6 +120,7 @@ async fn issue_refresh_token(
     state: &AppState,
     db: &impl ConnectionTrait,
     user_id: Uuid,
+    session_id: Uuid,
     headers: &HeaderMap,
 ) -> Result<String> {
     let refresh = random_refresh_token();
@@ -129,6 +130,7 @@ async fn issue_refresh_token(
     refresh_token::ActiveModel {
         id: Set(Uuid::new_v4()),
         user_id: Set(user_id),
+        session_id: Set(Some(session_id)),
         token_hash: Set(hash_refresh_token(&refresh)),
         user_agent: Set(request_user_agent(headers)),
         ip_address: Set(None),
@@ -148,17 +150,25 @@ async fn issue_auth_response(
     user: &user::Model,
     headers: &HeaderMap,
 ) -> Result<AuthResponse> {
+    let session_id = Uuid::new_v4();
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "INSERT INTO account_sessions (id,user_id) VALUES ($1,$2)",
+        [session_id.into(), user.id.into()],
+    ))
+    .await?;
     let access_token = state
         .jwt_keys
-        .encode(
+        .encode_session(
             user.id,
             &user.email,
             &user.name,
             &user.role,
             state.config.auth.jwt_expiry_hours,
+            session_id,
         )
         .map_err(AppError::Internal)?;
-    let refresh_token = issue_refresh_token(state, db, user.id, headers).await?;
+    let refresh_token = issue_refresh_token(state, db, user.id, session_id, headers).await?;
 
     Ok(AuthResponse {
         access_token,
@@ -211,11 +221,11 @@ pub async fn login(
     let mut active: user::ActiveModel = user.clone().into();
     active.last_login_at = Set(Some(now.into()));
     active.updated_at = Set(now.into());
-    let user = active.update(&state.db).await?;
-
-    Ok(Json(
-        issue_auth_response(&state, &state.db, &user, &headers).await?,
-    ))
+    let tx = state.db.begin().await?;
+    let user = active.update(&tx).await?;
+    let response = issue_auth_response(&state, &tx, &user, &headers).await?;
+    tx.commit().await?;
+    Ok(Json(response))
 }
 
 #[utoipa::path(
@@ -225,6 +235,7 @@ pub async fn login(
     request_body = RegisterRequest,
     responses(
         (status = 200, description = "Registration successful", body = AuthResponse),
+        (status = 403, description = "Installation has not been claimed locally", body = ErrorResponse),
         (status = 400, description = "Invalid email, name or password: JSON error; malformed JSON or body read failure: plain text", content((ErrorResponse = "application/json"), (String = "text/plain"))),
         (status = 409, description = "Email already registered", body = ErrorResponse),
         (status = 413, description = "JSON body exceeds the 2 MiB limit", body = String, content_type = "text/plain"),
@@ -238,6 +249,28 @@ pub async fn register(
     headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<AuthResponse>> {
+    let tx = state.db.begin().await?;
+    let new_user = create_account(&tx, req, false).await?;
+    let response = issue_auth_response(&state, &tx, &new_user, &headers).await?;
+    tx.commit().await?;
+    Ok(Json(response))
+}
+
+pub async fn claim_installation(
+    db: &sea_orm::DatabaseConnection,
+    req: RegisterRequest,
+) -> Result<()> {
+    let tx = db.begin().await?;
+    create_account(&tx, req, true).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn create_account(
+    tx: &sea_orm::DatabaseTransaction,
+    req: RegisterRequest,
+    local_claim: bool,
+) -> Result<user::Model> {
     let email = normalize_email(&req.email)?;
     let name = validate_name(&req.name)?;
     validate_password(&req.password)?;
@@ -245,22 +278,32 @@ pub async fn register(
         .await
         .map_err(AppError::Internal)?;
 
-    let tx = state.db.begin().await?;
     // The empty users table has no row to lock for first-administrator election.
     tx.execute_unprepared("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")
         .await?;
 
     if user::Entity::find()
         .filter(user::Column::Email.eq(&email))
-        .one(&tx)
+        .one(tx)
         .await?
         .is_some()
     {
         return Err(AppError::EmailAlreadyRegistered);
     }
 
-    let existing_users = user::Entity::find().count(&tx).await?;
-    let role = if existing_users == 0 {
+    let claimed = tx
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT singleton FROM installation_claim".to_owned(),
+        ))
+        .await?
+        .is_some();
+    if local_claim == claimed {
+        return Err(AppError::Forbidden);
+    }
+    let role = if local_claim {
+        tx.execute_unprepared("INSERT INTO installation_claim VALUES (TRUE)")
+            .await?;
         ROLE_ADMIN
     } else {
         ROLE_USER
@@ -278,7 +321,7 @@ pub async fn register(
         created_at: Set(now.into()),
         updated_at: Set(now.into()),
     }
-    .insert(&tx)
+    .insert(tx)
     .await?;
 
     user_identity_link::ActiveModel {
@@ -293,12 +336,10 @@ pub async fn register(
         created_at: Set(now.into()),
         updated_at: Set(now.into()),
     }
-    .insert(&tx)
+    .insert(tx)
     .await?;
 
-    let response = issue_auth_response(&state, &tx, &new_user, &headers).await?;
-    tx.commit().await?;
-    Ok(Json(response))
+    Ok(new_user)
 }
 
 #[utoipa::path(
@@ -346,17 +387,32 @@ pub async fn refresh(
         return Err(AppError::Unauthenticated(AuthFailure::AccountInactive));
     }
 
+    let session_id = stored
+        .session_id
+        .ok_or(AppError::Unauthenticated(AuthFailure::RefreshTokenInvalid))?;
+    if tx
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM account_sessions WHERE id=$1 AND NOT revoked FOR UPDATE",
+            [session_id.into()],
+        ))
+        .await?
+        .is_none()
+    {
+        return Err(AppError::Unauthenticated(AuthFailure::RefreshTokenInvalid));
+    }
     let access_token = state
         .jwt_keys
-        .encode(
+        .encode_session(
             user.id,
             &user.email,
             &user.name,
             &user.role,
             state.config.auth.jwt_expiry_hours,
+            session_id,
         )
         .map_err(AppError::Internal)?;
-    let refresh_token = issue_refresh_token(&state, &tx, user.id, &headers).await?;
+    let refresh_token = issue_refresh_token(&state, &tx, user.id, session_id, &headers).await?;
     tx.commit().await?;
 
     Ok(Json(TokenResponse {
@@ -390,17 +446,7 @@ pub async fn logout(
     Json(req): Json<RefreshRequest>,
 ) -> Result<Json<LogoutResult>> {
     let token_hash = hash_refresh_token(req.refresh_token.trim());
-    if let Some(stored) = refresh_token::Entity::find()
-        .filter(refresh_token::Column::TokenHash.eq(token_hash))
-        .one(&state.db)
-        .await?
-    {
-        if stored.revoked_at.is_none() {
-            let mut revoke: refresh_token::ActiveModel = stored.into();
-            revoke.revoked_at = Set(Some(Utc::now().into()));
-            revoke.update(&state.db).await?;
-        }
-    }
+    state.db.execute(sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres, "UPDATE account_sessions SET revoked=TRUE WHERE id=(SELECT session_id FROM refresh_tokens WHERE token_hash=$1)", [token_hash.into()])).await?;
 
     Ok(Json(LogoutResult { success: true }))
 }

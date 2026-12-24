@@ -58,7 +58,7 @@ pub fn create_llm(config: &ServerConfig, profile_id: &str) -> anyhow::Result<Box
 pub fn create_router_decision(
     config: &ServerConfig,
     role: &str,
-) -> anyhow::Result<Option<Arc<crate::modules::interaction::routing::JevRouter>>> {
+) -> anyhow::Result<Option<Arc<crate::modules::interaction::routing::DecisionRouter>>> {
     config.validate_routing_profile()?;
     if role == "legacy" {
         return Ok(None);
@@ -68,10 +68,18 @@ pub fn create_router_decision(
         profile.kind == LlmProfileKind::Decision,
         "routing requires a decision profile"
     );
-    let LlmProviderProfileRef::TypeSafe(provider) =
-        config.llm_provider_profile(&profile.provider)?
-    else {
-        anyhow::bail!("decision profile requires a TypeSafe provider");
+    let provider = match config.llm_provider_profile(&profile.provider)? {
+        LlmProviderProfileRef::OpenAi(provider) => {
+            return Ok(Some(Arc::new(
+                crate::modules::interaction::routing::DecisionRouter::magpie(
+                    &provider.base_url,
+                    &profile.model,
+                    profile.expected_decision_model()?,
+                )?,
+            )));
+        }
+        LlmProviderProfileRef::TypeSafe(provider) => provider,
+        _ => anyhow::bail!("unsupported decision provider"),
     };
     let api_key = provider.resolved_api_key();
     Ok(Some(Arc::new(
