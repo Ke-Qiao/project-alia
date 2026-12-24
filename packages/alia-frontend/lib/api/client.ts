@@ -1,10 +1,16 @@
-import { ApiError, type JsonValue } from '@/lib/api/types';
-import type { SessionContextShape } from '@/lib/api/session-shape';
+// Runtime-neutral request helpers (no React Native / `@/` imports, testable with node:test).
+import { ApiError, type JsonValue } from './errors.ts';
 
-type RequestOptions = Omit<RequestInit, 'body'> & {
+export type RequestOptions = Omit<RequestInit, 'body'> & {
   body?: unknown;
   token?: string | null;
 };
+
+export type Transport = <T>(
+  baseUrl: string | null,
+  path: string,
+  options?: RequestOptions
+) => Promise<T>;
 
 export function normalizeApiPath(
   path: string,
@@ -68,8 +74,4 @@ export async function apiRequest<T>(
   }
 
   return payload as T;
-}
-
-export function authedFetcher<T>(session: SessionContextShape, path: string) {
-  return apiRequest<T>(session.effectiveBaseUrl, path, { token: session.accessToken });
 }

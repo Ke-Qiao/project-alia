@@ -5,6 +5,7 @@ import { Icon } from '@/components/ui/icon';
 import { Text } from '@/components/ui/text';
 import { ApiError } from '@/lib/api/types';
 import { useBindDevice, useDeviceCandidate } from '@/lib/api/hooks';
+import { useRealtimeRevalidate } from '@/lib/realtime/provider';
 import { useSession } from '@/lib/session/provider';
 import { Cable, Link2 } from 'lucide-react-native';
 import { Platform, View } from 'react-native';
@@ -13,6 +14,8 @@ export function PendingEmbeddedCard() {
   const session = useSession();
   const device = useDeviceCandidate();
   const bind = useBindDevice();
+  // Discovery and online/offline events refresh the candidate without waiting for a reload.
+  useRealtimeRevalidate(['device'], () => device.mutate());
 
   if (device.error instanceof ApiError && device.error.status === 404) {
     return null;

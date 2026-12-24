@@ -2,6 +2,8 @@
   "extends": "expo/tsconfig.base",
   "compilerOptions": {
     "strict": true,
+    // Runtime-neutral modules import siblings as `./x.ts` so node:test can load them directly.
+    "allowImportingTsExtensions": true,
     "baseUrl": ".",
     // fix baseUrl deprecation error
     "ignoreDeprecations": "5.0",

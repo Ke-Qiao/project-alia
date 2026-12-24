@@ -77,7 +77,7 @@ function LocalSettingsSection({ section }: { section: SettingsSection }) {
                 {session.user?.email || 'No email in session'}
               </Text>
             </View>
-            <Button variant="outline" onPress={() => session.clearAuth()}>
+            <Button variant="outline" onPress={() => session.signOut()}>
               <Icon as={LogOut} className="size-4" />
               <Text>{tr('auth.logout')}</Text>
             </Button>

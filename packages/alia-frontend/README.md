@@ -38,8 +38,14 @@ alia-frontend/
 ├── assets/             # Static assets (images, fonts)
 ├── components/
 │   └── ui/             # Reusable UI components (React Native Reusables)
-├── lib/                # Utilities, API clients, discovery adapter
+├── lib/
+│   ├── api/            # Request layer, auth refresh, hooks, types
+│   │   └── generated/  # openapi.json + schema.ts (generated, do not edit)
+│   ├── realtime/       # /api/v1/ws connection manager and React hooks
+│   ├── session/        # Session persistence and provider
+│   └── discovery/      # Native discovery adapter
 ├── modules/            # Local Expo native modules
+├── scripts/            # OpenAPI -> TypeScript generator (zero dependencies)
 ├── app.json            # Expo configuration
 ├── metro.config.js     # Metro bundler config
 └── tsconfig.json       # TypeScript config

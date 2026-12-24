@@ -97,7 +97,7 @@ export default function SkillsScreen() {
               <Text className="text-muted-foreground text-sm leading-5">{skill.description}</Text>
             ) : null}
             <View className="flex-row flex-wrap gap-2">
-              {skill.tools.map((tool) => (
+              {skill.preferred_tools.map((tool) => (
                 <StatusBadge key={tool} status={tool} />
               ))}
             </View>

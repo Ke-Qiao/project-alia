@@ -8,6 +8,10 @@
     "ios": "expo start -c --ios",
     "web": "expo start -c --web",
     "typecheck": "tsc --noEmit",
+    "test": "node --test \"lib/**/*.test.mjs\" \"scripts/**/*.test.mjs\"",
+    "api:types": "bash ../../scripts/generate-frontend-api-types.sh",
+    "api:types:check": "bash ../../scripts/generate-frontend-api-types.sh --check",
+    "api:types:from-json": "node scripts/generate-api-types.mjs",
     "build:web": "expo export --platform web",
     "clean": "rm -rf .expo node_modules"
   },

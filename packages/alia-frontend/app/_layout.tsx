@@ -7,6 +7,7 @@ import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SWRConfig } from 'swr';
 import { useUniwind } from 'uniwind';
+import { RealtimeProvider } from '@/lib/realtime/provider';
 import { SessionProvider } from '@/lib/session/provider';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
@@ -23,9 +24,11 @@ export default function RootLayout() {
       <ThemeProvider value={NAV_THEME[theme ?? 'light']}>
         <SessionProvider>
           <SWRConfig value={{ shouldRetryOnError: false }}>
-            <StatusBar style={theme === 'dark' ? 'light' : 'dark'} />
-            <Stack screenOptions={{ headerShown: false }} />
-            <PortalHost />
+            <RealtimeProvider>
+              <StatusBar style={theme === 'dark' ? 'light' : 'dark'} />
+              <Stack screenOptions={{ headerShown: false }} />
+              <PortalHost />
+            </RealtimeProvider>
           </SWRConfig>
         </SessionProvider>
       </ThemeProvider>

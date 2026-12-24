@@ -17,6 +17,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { useApiAction, useExecuteTool, useTools } from '@/lib/api/hooks';
 import {
   ApiError,
+  asToolResult,
   type EffectRecord,
   type ExecuteToolRequest,
   type JsonValue,
@@ -221,7 +222,9 @@ function ToolsContents() {
 }
 
 function ToolResultCard({ result }: { result: EffectRecord }) {
-  const receipt = result.completion?.status === 'succeeded' ? result.completion.receipt : null;
+  // OpenAPI types the receipt as free-form JSON; narrow it before reading fields.
+  const receipt =
+    result.completion?.status === 'succeeded' ? asToolResult(result.completion.receipt) : null;
   return (
     <View className="border-border bg-muted/40 gap-3 rounded-md border p-3">
       <View className="flex-row items-start justify-between gap-3">

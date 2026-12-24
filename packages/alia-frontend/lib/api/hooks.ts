@@ -1,9 +1,12 @@
-import { apiRequest, authedFetcher, normalizeApiPath } from '@/lib/api/client';
+import { authSession } from '@/lib/api/auth-session';
+import { apiRequest, normalizeApiPath, type RequestOptions } from '@/lib/api/client';
 import { executeToolRequest } from '@/lib/api/tool-recovery';
 import type {
   AuthResponse,
   ChannelsResponse,
   DeviceInfo,
+  EffectRecord,
+  ExecuteToolRequest,
   HealthResponse,
   MatchSkillResponse,
   MemoryCapabilities,
@@ -16,21 +19,36 @@ import type {
   SettingsUpdateResponse,
   Skill,
   ToolDefinition,
-  EffectRecord,
-  ExecuteToolRequest,
 } from '@/lib/api/types';
 import { useSession } from '@/lib/session/provider';
-import useSWR from 'swr';
+import useSWR, { type SWRConfiguration } from 'swr';
 import useSWRMutation from 'swr/mutation';
 
 type MutationArg<TBody> = {
   arg: TBody;
 };
 
-function keyFor(baseUrl: string | null, token: string | null, path: string, auth = true) {
-  if (baseUrl === null) return null;
-  if (auth && !token) return null;
-  return [baseUrl, auth ? token : 'public', path] as const;
+/**
+ * Authenticated cache keys are scoped by server and account, not by access token:
+ * a refreshed token must not discard cached data or refetch every query.
+ */
+function authKey(session: ReturnType<typeof useSession>, path: string) {
+  if (session.effectiveBaseUrl === null || !session.accessToken || !session.user) return null;
+  return [session.effectiveBaseUrl, session.user.id, path] as const;
+}
+
+/** Authenticated request with shared token refresh, one retry on 401 and sign-out on rejection. */
+export function authorizedRequest<T>(path: string, options?: Omit<RequestOptions, 'token'>) {
+  return authSession.authorizedRequest<T>(path, options);
+}
+
+function useAuthedQuery<T>(path: string, config?: SWRConfiguration<T>) {
+  const session = useSession();
+  return useSWR<T>(
+    authKey(session, path),
+    ([, , endpoint]: readonly [string, string, string]) => authorizedRequest<T>(endpoint),
+    config
+  );
 }
 
 export function useHealth() {
@@ -62,22 +80,18 @@ export function usePublicMutation<TBody, TResponse>(path: string, method = 'POST
 export function useApiMutation<TBody, TResponse>(path: string, method = 'POST') {
   const session = useSession();
   return useSWRMutation(
-    keyFor(session.effectiveBaseUrl, session.accessToken, path),
-    ([baseUrl, token, endpoint], { arg }: MutationArg<TBody>) =>
-      apiRequest<TResponse>(baseUrl, endpoint, { method, body: arg, token })
+    authKey(session, path),
+    ([, , endpoint], { arg }: MutationArg<TBody>) =>
+      authorizedRequest<TResponse>(endpoint, { method, body: arg })
   );
 }
 
 export function useApiAction<TResponse = unknown>() {
   const session = useSession();
   return useSWRMutation(
-    keyFor(session.effectiveBaseUrl, session.accessToken, '__action__'),
-    ([baseUrl, token], { arg }: MutationArg<{ path: string; method?: string; body?: unknown }>) =>
-      apiRequest<TResponse>(baseUrl, arg.path, {
-        method: arg.method ?? 'POST',
-        body: arg.body,
-        token,
-      })
+    authKey(session, '__action__'),
+    (_key, { arg }: MutationArg<{ path: string; method?: string; body?: unknown }>) =>
+      authorizedRequest<TResponse>(arg.path, { method: arg.method ?? 'POST', body: arg.body })
   );
 }
 
@@ -103,19 +117,11 @@ export function useSaveSetupConfig() {
 }
 
 export function useChannels() {
-  const session = useSession();
-  return useSWR(
-    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/channels'),
-    ([, , path]) => authedFetcher<ChannelsResponse>(session, path)
-  );
+  return useAuthedQuery<ChannelsResponse>('/api/v1/channels');
 }
 
 export function useDeviceCandidate() {
-  const session = useSession();
-  return useSWR(
-    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/device'),
-    ([, , path]) => authedFetcher<DeviceInfo | null>(session, path)
-  );
+  return useAuthedQuery<DeviceInfo | null>('/api/v1/device');
 }
 
 export function useBindDevice() {
@@ -132,11 +138,7 @@ export function useBindDevice() {
 }
 
 export function useSettings(prefix?: string) {
-  const session = useSession();
-  const path = normalizeApiPath('/api/v1/settings', { prefix });
-  return useSWR(keyFor(session.effectiveBaseUrl, session.accessToken, path), ([, , endpoint]) =>
-    authedFetcher<SettingsResponse>(session, endpoint)
-  );
+  return useAuthedQuery<SettingsResponse>(normalizeApiPath('/api/v1/settings', { prefix }));
 }
 
 export function usePatchSettings() {
@@ -147,11 +149,7 @@ export function usePatchSettings() {
 }
 
 export function useSkills() {
-  const session = useSession();
-  return useSWR(
-    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/skills'),
-    ([, , path]) => authedFetcher<Skill[]>(session, path)
-  );
+  return useAuthedQuery<Skill[]>('/api/v1/skills');
 }
 
 export function useMatchSkill() {
@@ -159,62 +157,43 @@ export function useMatchSkill() {
 }
 
 export function useTools() {
-  const session = useSession();
-  return useSWR(
-    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/tools'),
-    ([, , path]) => authedFetcher<ToolDefinition[]>(session, path)
-  );
+  return useAuthedQuery<ToolDefinition[]>('/api/v1/tools');
 }
 
 export function useExecuteTool() {
   const session = useSession();
   return useSWRMutation(
-    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/tools/execute'),
+    authKey(session, '/api/v1/tools/execute'),
     (
-      [baseUrl, token, endpoint],
+      [, , endpoint],
       { arg }: MutationArg<{ request: ExecuteToolRequest; reconcile: boolean }>
     ) =>
       executeToolRequest(
         arg.request,
         arg.reconcile,
         (before) =>
-          apiRequest<EffectRecord[]>(
-            baseUrl,
+          authorizedRequest<EffectRecord[]>(
             normalizeApiPath('/api/v1/effects', {
               request_id: arg.request.request_id,
               before,
               limit: 100,
-            }),
-            { token }
+            })
           ),
-        () =>
-          apiRequest<EffectRecord>(baseUrl, endpoint, { method: 'POST', body: arg.request, token })
+        () => authorizedRequest<EffectRecord>(endpoint, { method: 'POST', body: arg.request })
       )
   );
 }
 
 export function useMemories(layer?: string) {
-  const session = useSession();
-  const path = normalizeApiPath('/api/v1/memories', { layer, limit: 100 });
-  return useSWR(keyFor(session.effectiveBaseUrl, session.accessToken, path), ([, , endpoint]) =>
-    authedFetcher<MemoryInfo[]>(session, endpoint)
-  );
+  return useAuthedQuery<MemoryInfo[]>(normalizeApiPath('/api/v1/memories', { layer, limit: 100 }));
 }
 
 export function useMemoryPrivacy() {
-  const session = useSession();
-  return useSWR(
-    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/memories/privacy'),
-    ([, , path]) => authedFetcher<MemoryPrivacy>(session, path)
-  );
+  return useAuthedQuery<MemoryPrivacy>('/api/v1/memories/privacy');
 }
 
 export function useMemoryCapabilities() {
-  const session = useSession();
-  return useSWR(
-    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/memories/capabilities'),
-    ([, , path]) => authedFetcher<MemoryCapabilities>(session, path)
-  );
+  return useAuthedQuery<MemoryCapabilities>('/api/v1/memories/capabilities');
 }
 
 export function useCreateMemory() {
@@ -254,17 +233,9 @@ export function useConsolidateMemories() {
 }
 
 export function useRelationshipProfile() {
-  const session = useSession();
-  return useSWR(
-    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/expression/relationship'),
-    ([, , path]) => authedFetcher<RelationshipProfile>(session, path)
-  );
+  return useAuthedQuery<RelationshipProfile>('/api/v1/expression/relationship');
 }
 
 export function useSensors() {
-  const session = useSession();
-  return useSWR(
-    keyFor(session.effectiveBaseUrl, session.accessToken, '/api/v1/sensors'),
-    ([, , path]) => authedFetcher<SensorSummary[]>(session, path)
-  );
+  return useAuthedQuery<SensorSummary[]>('/api/v1/sensors');
 }

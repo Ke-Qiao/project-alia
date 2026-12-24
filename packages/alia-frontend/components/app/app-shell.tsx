@@ -5,6 +5,7 @@ import { Icon } from '@/components/ui/icon';
 import { Separator } from '@/components/ui/separator';
 import { Text } from '@/components/ui/text';
 import { useHealth } from '@/lib/api/hooks';
+import { useRealtimeStatus } from '@/lib/realtime/provider';
 import { useSession } from '@/lib/session/provider';
 import { useTranslation } from '@/lib/session/use-translation';
 import { cn } from '@/lib/utils';
@@ -125,16 +126,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 status={health.data?.status ?? (health.isLoading ? 'checking' : 'offline')}
               />
             ) : null}
+            {desktop ? <RealtimeIndicator /> : null}
             {desktop ? <ThemeToggle /> : null}
-            {desktop ? (
-              <Button
-                variant="ghost"
-                size="icon"
-                onPress={() => session.clearAuth()}
-                className="rounded-full">
-                <Icon as={LogOut} className="size-5" />
-              </Button>
-            ) : null}
+            {!desktop ? <SignOutButton compact /> : null}
           </View>
         </View>
         <View className="flex-1">{children}</View>
@@ -173,14 +167,89 @@ function Sidebar() {
       </View>
       <View className="mt-auto gap-3">
         <Separator />
+        {session.user ? (
+          <View className="min-w-0 gap-0.5 px-1">
+            <Text className="text-sm font-medium" numberOfLines={1}>
+              {session.user.name || session.user.email}
+            </Text>
+            <Text className="text-muted-foreground text-xs" numberOfLines={1}>
+              {session.user.email}
+            </Text>
+          </View>
+        ) : null}
+        <SignOutButton />
         <Button
           variant="outline"
           onPress={() => session.resetConnection()}
           className="justify-start">
           <Icon as={SlidersHorizontal} className="size-4" />
-          <Text>Server</Text>
+          <Text>{tr('nav.server')}</Text>
         </Button>
       </View>
+    </View>
+  );
+}
+
+/** Revokes the refresh token on the server, clears local credentials; the shell then redirects. */
+function SignOutButton({ compact = false }: { compact?: boolean }) {
+  const session = useSession();
+  const tr = useTranslation();
+  const [pending, setPending] = React.useState(false);
+
+  async function signOut() {
+    setPending(true);
+    try {
+      await session.signOut();
+    } finally {
+      setPending(false);
+    }
+  }
+
+  if (compact) {
+    return (
+      <Button
+        accessibilityLabel={tr('auth.logout')}
+        variant="ghost"
+        size="icon"
+        onPress={signOut}
+        disabled={pending}
+        className="rounded-full">
+        <Icon as={LogOut} className="size-5" />
+      </Button>
+    );
+  }
+
+  return (
+    <Button variant="outline" onPress={signOut} disabled={pending} className="justify-start">
+      <Icon as={LogOut} className="size-4" />
+      <Text>{pending ? tr('auth.signingOut') : tr('auth.logout')}</Text>
+    </Button>
+  );
+}
+
+function RealtimeIndicator() {
+  const tr = useTranslation();
+  const { status, permitted } = useRealtimeStatus();
+  if (!permitted) return null;
+  const label =
+    status === 'open'
+      ? tr('realtime.live')
+      : status === 'connecting' || status === 'reconnecting'
+        ? tr('realtime.connecting')
+        : tr('realtime.idle');
+  return (
+    <View className="flex-row items-center gap-1.5 px-1" accessibilityLabel={label}>
+      <View
+        className={cn(
+          'size-2 rounded-full',
+          status === 'open'
+            ? 'bg-emerald-500'
+            : status === 'connecting' || status === 'reconnecting'
+              ? 'bg-amber-500'
+              : 'bg-muted-foreground/40'
+        )}
+      />
+      <Text className="text-muted-foreground text-xs">{label}</Text>
     </View>
   );
 }

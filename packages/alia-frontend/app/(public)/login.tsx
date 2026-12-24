@@ -86,6 +86,13 @@ export default function LoginScreen() {
             </CardDescription>
           </CardHeader>
           <CardContent className="gap-4">
+            {session.signOutReason === 'expired' ? (
+              <View className="rounded-md border border-amber-300 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-950/30">
+                <Text className="text-sm text-amber-800 dark:text-amber-200">
+                  {tr('auth.sessionExpired')}
+                </Text>
+              </View>
+            ) : null}
             <View className="bg-muted flex-row rounded-md p-1">
               {(['login', 'register'] as const).map((item) => (
                 <Pressable

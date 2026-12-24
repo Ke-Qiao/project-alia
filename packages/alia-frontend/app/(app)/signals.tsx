@@ -1,10 +1,12 @@
 import { ListPage } from '@/components/app/page';
 import { EmptyState } from '@/components/data/empty-state';
-import { FriendlyRecord, InfoRows, formatFriendlyValue } from '@/components/data/friendly-data';
+import { InfoRows, formatFriendlyValue } from '@/components/data/friendly-data';
 import { StatusBadge } from '@/components/data/status-badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Text } from '@/components/ui/text';
 import { useSensors } from '@/lib/api/hooks';
+import type { JsonValue } from '@/lib/api/types';
+import { useRealtimeRevalidate } from '@/lib/realtime/provider';
 import { useTranslation } from '@/lib/session/use-translation';
 import { Radar } from 'lucide-react-native';
 import { View } from 'react-native';
@@ -13,6 +15,11 @@ export default function SignalsScreen() {
   const tr = useTranslation();
   const sensors = useSensors();
   const rows = sensors.data ?? [];
+  // Ingest can be bursty: refetch the summary at most every two seconds.
+  useRealtimeRevalidate(['other'], () => sensors.mutate(), {
+    types: ['SensorDataIngested'],
+    throttleMs: 2_000,
+  });
 
   return (
     <ListPage
@@ -40,32 +47,29 @@ export default function SignalsScreen() {
                 <CardTitle numberOfLines={1}>{sensor.display_name}</CardTitle>
                 <CardDescription>{sensor.sensor_id}</CardDescription>
               </View>
-              <StatusBadge status={sensor.last_seen_at ? 'active' : 'inactive'} />
+              <StatusBadge status={sensor.online ? 'online' : 'offline'} />
             </View>
           </CardHeader>
           <CardContent className="gap-3">
-            <View className="flex-row flex-wrap gap-2">
-              <StatusBadge status={sensor.source} />
-              <StatusBadge status={sensor.value_type} />
-              {sensor.unit ? <StatusBadge status={sensor.unit} /> : null}
-            </View>
+            {sensor.unit ? (
+              <View className="flex-row flex-wrap gap-2">
+                <StatusBadge status={sensor.unit} />
+              </View>
+            ) : null}
             <InfoRows
               rows={[
                 {
                   label: 'Current value',
-                  value: sensor.latest ? formatFriendlyValue(sensor.latest.value) : undefined,
+                  value:
+                    sensor.latest_value === undefined || sensor.latest_value === null
+                      ? undefined
+                      : formatFriendlyValue(sensor.latest_value as JsonValue),
                 },
-                { label: 'Last seen', value: sensor.latest?.timestamp ?? sensor.last_seen_at },
-                {
-                  label: 'Quality',
-                  value: sensor.latest ? `${Math.round(sensor.latest.quality * 100)}%` : undefined,
-                },
+                { label: 'Last reading', value: sensor.latest_timestamp ?? undefined },
+                { label: 'Readings', value: String(sensor.reading_count) },
               ]}
               empty="No reading has been received yet."
             />
-            {sensor.metadata ? (
-              <FriendlyRecord value={sensor.metadata} empty="No metadata available." />
-            ) : null}
           </CardContent>
         </Card>
       )}

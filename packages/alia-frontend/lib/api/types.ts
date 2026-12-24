@@ -1,46 +1,69 @@
-import type { SessionUser } from '@/lib/session/provider';
+// API types used by the app.
+//
+// 1. Types the server documents in OpenAPI are re-exported from ./generated/schema
+//    (regenerate with `bash scripts/generate-frontend-api-types.sh`). Do not redefine them.
+// 2. Endpoints that are not yet in the OpenAPI document keep a hand-written type in the
+//    "Manual" section below. Each one is a candidate for a `#[utoipa::path]` annotation
+//    on the server; once added, move the type to section 1.
+import type { JsonValue } from './errors';
+import type * as Api from './generated/schema';
 
-export type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+export { ApiError, AuthExpiredError, type ApiErrorPayload, type JsonValue } from './errors';
+export type { Api };
+export type {
+  ApiOperationKey,
+  ApiOperations,
+  ApiPathParams,
+  ApiQuery,
+  ApiRequestBody,
+  ApiResponse,
+} from './generated/schema';
 
-export type ApiErrorPayload = {
-  error?: string;
-  message?: string;
-  code?: string;
+// ---------------------------------------------------------------------------
+// 1. Generated from OpenAPI
+// ---------------------------------------------------------------------------
+
+export type AuthResponse = Api.AuthResponse;
+export type TokenResponse = Api.TokenResponse;
+export type UserInfo = Api.UserInfo;
+export type Skill = Api.SkillResponse;
+export type SensorSummary = Api.SensorSummary;
+export type EffectRecord = Api.EffectRecord;
+export type EffectStatus = Api.EffectStatus;
+export type ExecuteToolRequest = Api.ExecuteToolRequest;
+
+/**
+ * `/health` in normal mode is `Api.HealthResponse`. The OOBE router answers the same
+ * path with `{ status: "setup", mode: "oobe" }`, which is not part of the document.
+ */
+export type HealthResponse =
+  | (Api.HealthResponse & { mode?: undefined })
+  | { status: string; mode: string; version?: undefined; modules?: undefined };
+
+// ---------------------------------------------------------------------------
+// 2. Manual: endpoints not yet documented in OpenAPI
+//    (channels, devices, settings, skills/match, tools list, memories, expression)
+// ---------------------------------------------------------------------------
+
+/** Receipt carried by a succeeded effect (`Completion.receipt` is untyped JSON in OpenAPI). */
+export type ToolResult = {
+  call_id: string;
+  success: boolean;
+  output: JsonValue;
+  // Opaque typed content is untrusted; clients must not dereference resource URIs.
+  presentation?: JsonValue[] | null;
+  display?: string | null;
 };
 
-export class ApiError extends Error {
-  status: number;
-  payload: ApiErrorPayload | JsonValue | null;
-
-  constructor(status: number, message: string, payload: ApiErrorPayload | JsonValue | null = null) {
-    super(message);
-    this.name = 'ApiError';
-    this.status = status;
-    this.payload = payload;
-  }
+export function asToolResult(value: unknown): ToolResult | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Partial<ToolResult>;
+  return typeof record.success === 'boolean' && 'output' in record ? (record as ToolResult) : null;
 }
-
-export type HealthResponse = {
-  status: string;
-  version?: string;
-  mode?: string;
-  modules?: Record<string, { status: string; message?: string }>;
-};
-
-export type AuthResponse = {
-  access_token: string;
-  refresh_token: string;
-  user: SessionUser;
-};
 
 export type ChannelInfo = {
   id: string;
+  owner_user_id?: string | null;
   channel_type: string;
   active: boolean;
   health: string;
@@ -98,23 +121,6 @@ export type SettingsUpdateResponse = {
   errors: string[];
 };
 
-export type Skill = {
-  id: string;
-  name: string;
-  display_name: string;
-  description?: string | null;
-  category: string;
-  intent_patterns: JsonValue;
-  tools: string[];
-  prompt_template?: string | null;
-  cacheable: boolean;
-  enabled: boolean;
-  priority: number;
-  source: string;
-  created_at: string;
-  updated_at: string;
-};
-
 export type MatchSkillResponse = {
   matched: boolean;
   skill?: string;
@@ -129,38 +135,6 @@ export type ToolDefinition = {
   source: string;
   require_confirmation: boolean;
   required_role?: string | null;
-};
-
-export type ToolResult = {
-  call_id: string;
-  success: boolean;
-  output: JsonValue;
-  // Opaque typed content is untrusted; clients must not dereference resource URIs.
-  presentation?: JsonValue[] | null;
-  display?: string | null;
-};
-
-export type EffectRecord = {
-  effect_id: string;
-  key: { user_id: string; request_id: string; invocation_key: string };
-  model_call_id: string;
-  tool_name: string;
-  arguments: JsonValue;
-  intent_digest: string;
-  status: 'proposed' | 'approved' | 'dispatched' | 'succeeded' | 'failed' | 'unknown' | 'cancelled';
-  requires_confirmation: boolean;
-  completion?:
-    | { status: 'succeeded'; receipt: ToolResult }
-    | { status: 'failed'; evidence: JsonValue }
-    | { status: 'unknown'; reason: string }
-    | null;
-};
-
-export type ExecuteToolRequest = {
-  request_id: string;
-  tool_name: string;
-  arguments: Record<string, JsonValue>;
-  call_id?: string;
 };
 
 export type MemoryInfo = {
@@ -225,6 +199,7 @@ export type MemoryConsolidationResult = {
 };
 
 export type RelationshipProfile = {
+  relationship_epoch?: number;
   user_id: string;
   trust: number;
   familiarity: number;
@@ -239,20 +214,4 @@ export type RelationshipProfile = {
     clearable: boolean;
   };
   updated_at: string;
-};
-
-export type SensorSummary = {
-  sensor_id: string;
-  display_name: string;
-  source: string;
-  unit: string;
-  value_type: string;
-  last_seen_at?: string | null;
-  latest?: {
-    sensor_id: string;
-    value: JsonValue;
-    timestamp: string;
-    quality: number;
-  } | null;
-  metadata?: JsonValue;
 };
