@@ -13,6 +13,7 @@ import tempfile
 
 
 REMOVED_PATHS = (
+    "src/harness",
     "src/modules/body_delivery.rs",
     "src/modules/body_delivery",
     "src/channels/embedded/body.rs",
@@ -46,6 +47,11 @@ REQUIRED_PATHS = (
     "src/modules/embodiment/motion_delivery/repository.rs",
     "src/channels/embedded/motion.rs",
     "src/api/motion_deliveries.rs",
+    "src/agent_runner/mod.rs",
+    "src/deployment.rs",
+    "src/providers/llm/native.rs",
+    "src/agent_runner/noop.rs",
+    "src/agent_runner/rig.rs",
     "src/providers/llm/service.rs",
     "src/tools/entry.rs",
     "src/tools/fetch.rs",
@@ -70,7 +76,6 @@ REQUIRED_PATHS = (
     "src/modules/interaction/conversation/service.rs",
     "src/modules/interaction/cache/store.rs",
     "src/modules/interaction/cache/types.rs",
-    "src/modules/interaction/routing/service.rs",
     "src/modules/interaction/persona/service.rs",
     "src/modules/interaction/skills/registry.rs",
     "src/modules/platform/insights/service.rs",
@@ -134,9 +139,10 @@ NARROW_INITIALIZATION_FILES = (
     "src/modules/memory/service.rs",
     "src/modules/interaction/conversation/service.rs",
     "src/modules/interaction/cache/store.rs",
-    "src/modules/interaction/routing/service.rs",
     "src/modules/interaction/persona/service.rs",
     "src/modules/interaction/skills/registry.rs",
+    "src/agent_runner/noop.rs",
+    "src/agent_runner/rig.rs",
     "src/providers/llm/service.rs",
     "src/providers/embedding/openai.rs",
     "src/providers/stt/whisper.rs",
@@ -195,10 +201,7 @@ def check(server: Path) -> list[str]:
             if relative == "src/api/skills.rs" and re.search(r"\bTransactionTrait\b", text):
                 errors.append(f"{relative}: Skills HTTP bypasses the registry change owner")
             if relative.startswith("src/modules/interaction/routing/"):
-                if re.search(r"\b(?:SkillRegistry|SkillResolution|DatabaseConnection)\b", text):
-                    errors.append(f"{relative}: Router owns registry resolution or database access")
-                if re.search(r"\|\s*skill_name\s*\|\s*When to use\s*\|", text):
-                    errors.append(f"{relative}: Router embeds a static skill catalog")
+                errors.append(f"{relative}: retired model routing module")
             if relative.startswith("src/modules/delivery/"):
                 if re.search(r"\b(?:channels|providers)\s*::|\bChannelAdapter\b", text):
                     errors.append(f"{relative}: Delivery depends on a Channel or provider implementation contract")
@@ -231,11 +234,36 @@ def check(server: Path) -> list[str]:
                     for export in exports
                 ):
                     errors.append(f"{relative}: fixed core contract must be owned by its domain")
-            if relative.startswith(("src/modules/memory/", "src/modules/interaction/")):
+            if relative.startswith(("src/modules/memory/", "src/modules/interaction/", "src/agent_runner/")):
                 match = ASSEMBLY_DEPENDENCY.search(text)
                 if match:
                     line = text.count("\n", 0, match.start()) + 1
                     errors.append(f"{relative}:{line}: domain depends on assembly {match.group()}")
+            match = re.search(r"\brig_agent\b", text)
+            if match:
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{relative}:{line}: retired rig_agent loop bypasses the turn host")
+            is_test_file = (
+                relative.startswith("tests/")
+                or "/integration_tests" in relative
+                or path.name in ("tests.rs", "fixture.rs")
+                or path.name.endswith("_tests.rs")
+            )
+            if not is_test_file and (
+                relative.startswith((
+                    "src/tools/",
+                    "src/modules/execution/",
+                    "src/modules/embodiment/",
+                    "src/plugins/",
+                    "src/channels/",
+                ))
+                or relative == "src/providers/adapter.rs"
+                or relative.startswith("src/modules/interaction/")
+            ):
+                match = re.search(r"\brig_core\b", text)
+                if match:
+                    line = text.count("\n", 0, match.start()) + 1
+                    errors.append(f"{relative}:{line}: rig_core leaked outside runner/llm boundary")
             if relative == "src/modules/memory/capture.rs":
                 match = CAPTURE_DEPENDENCY.search(text)
                 if match:
@@ -284,6 +312,8 @@ def self_test() -> None:
             ("use crate::memory_policy::merge_memory_patch;", "retired symbol/path"),
             ("use crate::bootstrap::ModuleRegistry;", "domain depends on assembly"),
             ("use crate::adapters::easy_turn::EasyTurnDetector;", "domain depends on assembly"),
+            ("use rig_agent::run::AgentRun;", "retired rig_agent loop"),
+            ("use rig_core::tool::Tool;", "rig_core leaked outside runner/llm boundary"),
         ):
             fixture.write_text(invalid)
             assert any(expected in error for error in check(server)), invalid
@@ -332,15 +362,11 @@ def self_test() -> None:
         skills_registry.write_text("pub async fn begin_change(&self) {} pub async fn reload(&self) {}")
         assert not check(server)
         skills_registry.write_text("")
-        routing_service = server / "src/modules/interaction/routing/service.rs"
-        for source in ("use skills::SkillRegistry;", "let value: SkillResolution;", "let db: DatabaseConnection;"):
-            routing_service.write_text(source)
-            assert any("Router owns registry" in error for error in check(server)), source
-        routing_service.write_text("| skill_name | When to use |")
-        assert any("static skill catalog" in error for error in check(server))
-        routing_service.write_text("let candidates: Vec<SkillCandidate> = input.available_skills;")
-        assert not check(server)
-        routing_service.write_text("")
+        retired = server / "src/modules/interaction/routing/service.rs"
+        retired.parent.mkdir(parents=True, exist_ok=True)
+        retired.write_text("pub struct RouterService;")
+        assert any("retired model routing" in error for error in check(server))
+        retired.unlink()
         adapter = server / "src/providers/adapter.rs"
         adapter.parent.mkdir(parents=True, exist_ok=True)
         for invalid in (

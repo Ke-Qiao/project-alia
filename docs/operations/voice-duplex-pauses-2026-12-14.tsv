@@ -1,0 +1,37 @@
+样本	音色	间隔ms	拼接句	检查项	升级前达标	升级后达标	变化	升级前结果	升级后结果	升级前判句/转写/动作	升级后判句/转写/动作	升级后澄清	输入帧SHA256
+ack1+stop2	Tingting	160	嗯嗯 → 停止播放	结束原回答	0	1	改善	明确等待	已结束原回答	Wait/嗯嗯停止播放/PauseRequested	Wait/嗯嗯停止播放/Cancelled		4eb8fe05255af72557f3cf18784498980b6744dfca33e7081e6b7feea4fa26af
+ack1+stop2	Tingting	480	嗯嗯 → 停止播放	结束原回答	0	1	改善	明确等待	已结束原回答	Wait/嗯嗯停止播放/PauseRequested	Wait/嗯嗯停止播放/Cancelled		1c1ae76e38ac3cd1cbe48393db3c7c18fb74b449d65f7120e46ebe76baa6164d
+ack1+stop2	Tingting	800	嗯嗯 → 停止播放	结束原回答	0	1	改善	明确等待	已结束原回答	Wait/嗯嗯停止播放/PauseRequested	Wait/嗯嗯停止播放/Cancelled		4c94d972f2c66b00e61c4b36e4e06749640042dc5af903af1e73e6d845f9137c
+ack1+stop2	Meijia	160	嗯嗯 → 停止播放	结束原回答	0	1	改善	明确等待	已结束原回答	Wait/嗯嗯停止播放/PauseRequested	Wait/嗯嗯停止播放/Cancelled		a7962164213b935d9007e2925bee22b6f1eeadc0f0a3520dfcb6436566b8e5cc
+ack1+stop2	Meijia	480	嗯嗯 → 停止播放	结束原回答	0	1	改善	明确等待	已结束原回答	Wait/嗯嗯停止播放/PauseRequested	Wait/嗯嗯停止播放/Cancelled		0b623d8b7a9cfe69406c3c25636daf46ca327c8ca4379c63083e18b1902a3a73
+ack1+stop2	Meijia	800	嗯嗯 → 停止播放	结束原回答	0	1	改善	明确等待	已结束原回答	Wait/嗯嗯停止播放/PauseRequested	Wait/嗯嗯停止播放/Cancelled		64bcb52ff256450ecce96dc2891aa7f9a02c472a029b58a43a1237a4add1bd1d
+ack1+rev1	Tingting	160	嗯嗯 → 不对，我说的是后天	同一任务更正	0	1	改善	临时暂停	同一编号第二版	Incomplete/嗯嗯不对我说的是后天/PauseRequested → Incomplete/嗯嗯不对我说的是后天/Unchanged	Complete/嗯嗯不对我说的是后天/Unchanged		f03d2582c8806e37be44a5c0359e46e80226e84a3773f8fd0c6202ddb3b9b2c9
+ack1+rev1	Tingting	480	嗯嗯 → 不对，我说的是后天	同一任务更正	0	1	改善	临时暂停	同一编号第二版	Incomplete/嗯嗯不对我说的是后天/PauseRequested → Incomplete/嗯嗯不对我说的是后天/Unchanged	Complete/嗯嗯不对我说的是后天/Unchanged		8a5dd0670b2aa1f86ce1a28e3805b0729977dbe3c5ac174867ecf4aa226b0d1a
+ack1+rev1	Tingting	800	嗯嗯 → 不对，我说的是后天	同一任务更正	0	1	改善	临时暂停	同一编号第二版	Incomplete/嗯嗯不对我说的是后天/PauseRequested → Incomplete/嗯嗯不对我说的是后天/Unchanged	Complete/嗯嗯不对我说的是后天/Unchanged		3cf37e8a2e70407115766c4ffc9eed7e356b749b89786cdcc553c0eec3918020
+ack1+rev1	Meijia	160	嗯嗯 → 不对，我说的是后天	同一任务更正	0	1	改善	临时暂停	同一编号第二版	Incomplete/嗯嗯不对我说的是后天/PauseRequested → Incomplete/嗯嗯不对我说的是后天/Unchanged	Complete/嗯嗯不对我说的是后天/Unchanged		dd2f85311a1c74f21509cf39cf340a9ea89b93f5db8d3d04b512a77f6bd137a8
+ack1+rev1	Meijia	480	嗯嗯 → 不对，我说的是后天	同一任务更正	0	1	改善	临时暂停	同一编号第二版	Incomplete/嗯嗯不对我说的是后天/PauseRequested → Incomplete/嗯嗯不对我说的是后天/Unchanged	Complete/嗯嗯不对我说的是后天/Unchanged		037063ff64cfe58d57791b3079283016b51ecb032604d0635136d3410d753f67
+ack1+rev1	Meijia	800	嗯嗯 → 不对，我说的是后天	同一任务更正	0	1	改善	临时暂停	同一编号第二版	Incomplete/嗯嗯不对我说的是后天/PauseRequested → Incomplete/嗯嗯不对我说的是后天/Unchanged	Complete/嗯嗯不对我说的是后天/Unchanged		e841a1d59184e7b3d04033bc4dbbf7f3bae8a69991b4657cca220292a6a29154
+ack1+rev3	Tingting	160	嗯嗯 → 把车票改到周六	同一任务更正	0	1	改善	临时暂停	同一编号第二版	Incomplete/嗯嗯把车票改到周六/PauseRequested → Incomplete/嗯嗯把车票改到周六/Unchanged	Complete/嗯嗯把车票改到周六/Unchanged		26a01af9156f51cb1ce9f882c5c50e42120a213577ff97af323f492f124322e9
+ack1+rev3	Tingting	480	嗯嗯 → 把车票改到周六	同一任务更正	0	1	改善	临时暂停	同一编号第二版	Incomplete/嗯嗯把车票改到周六/PauseRequested → Incomplete/嗯嗯把车票改到周六/Unchanged	Complete/嗯嗯把车票改到周六/Unchanged		33e3414b1fe82ca45b10e5d351d6cec701aeca83c2207ab2c0a6a9e0c5d25c13
+ack1+rev3	Tingting	800	嗯嗯 → 把车票改到周六	同一任务更正	0	1	改善	临时暂停	同一编号第二版	Incomplete/嗯嗯把车票改到周六/PauseRequested → Incomplete/嗯嗯把车票改到周六/Unchanged	Complete/嗯嗯把车票改到周六/Unchanged		028c2abcda8fe6bcf058e4e428c6c921c8911b9120970856bcdd58f3e60f27ce
+ack1+rev3	Meijia	160	嗯嗯 → 把车票改到周六	同一任务更正	0	1	改善	临时暂停	同一编号第二版	Incomplete/嗯嗯把车票改到周六/PauseRequested → Incomplete/嗯嗯把车票改到周六/Unchanged	Complete/嗯嗯把车票改到周六/Unchanged		d1144102dc53b9300f6e4be73d2a6ef105e9e95c61955dfba9ed3e0b2e6562b6
+ack1+rev3	Meijia	480	嗯嗯 → 把车票改到周六	同一任务更正	0	1	改善	临时暂停	同一编号第二版	Incomplete/嗯嗯把车票改到周六/PauseRequested → Incomplete/嗯嗯把车票改到周六/Unchanged	Complete/嗯嗯把车票改到周六/Unchanged		b3adaf388b94bf8aa5c83243625eea2c50d6456c91df381199b74b15b300164e
+ack1+rev3	Meijia	800	嗯嗯 → 把车票改到周六	同一任务更正	0	1	改善	临时暂停	同一编号第二版	Incomplete/嗯嗯把车票改到周六/PauseRequested → Incomplete/嗯嗯把车票改到周六/Unchanged	Complete/嗯嗯把车票改到周六/Unchanged		ca6ec0b6def9f4a619b98546bab2e2e6568a75a7476681b21cd04414d5d9682a
+ack1+add1	Tingting	160	嗯嗯 → 还有，提醒我带身份证	独立追加	0	1	改善	保持原状	另收任务	Incomplete/嗯嗯还有提醒我带身份证/Unchanged	Complete/嗯嗯还有提醒我带身份证/Unchanged	你想什么时候收到提醒？	21623ed95bb7305eaa931d06b3afd8bb948c7654b2b3be37d293acff6d4fac14
+ack1+add1	Tingting	480	嗯嗯 → 还有，提醒我带身份证	独立追加	0	1	改善	保持原状	另收任务	Incomplete/嗯嗯还有提醒我带身份证/Unchanged	Complete/嗯嗯还有提醒我带身份证/Unchanged	你想什么时候收到提醒？	a29ea81e6e692efd0883968da44d14fa7f5c59008b109a596444210a89e68c77
+ack1+add1	Tingting	800	嗯嗯 → 还有，提醒我带身份证	独立追加	0	1	改善	保持原状	另收任务	Incomplete/嗯嗯还有提醒我带身份证/Unchanged	Complete/嗯嗯还有提醒我带身份证/Unchanged	你想什么时候收到提醒？	f95884399864a702321772339638d1ac5cf737c9a9ed567dfb45fbd3fd77194c
+ack1+add1	Meijia	160	嗯嗯 → 还有，提醒我带身份证	独立追加	0	1	改善	保持原状	另收任务	Incomplete/嗯嗯还有提醒我带身份证/Unchanged	Complete/嗯嗯还有提醒我带身份证/Unchanged	你想什么时候收到提醒？	284c06fc762545d3e6e96842c509cebf3ac3d7fc4522a93e570dfd0ce4d15f27
+ack1+add1	Meijia	480	嗯嗯 → 还有，提醒我带身份证	独立追加	0	1	改善	保持原状	另收任务	Incomplete/嗯嗯还有提醒我带身份证/Unchanged	Complete/嗯嗯还有提醒我带身份证/Unchanged	你想什么时候收到提醒？	0f6aac866ff2c0b4f995bf3bb2c54cd9a8f29147930045e8fcda341534d4bff3
+ack1+add1	Meijia	800	嗯嗯 → 还有，提醒我带身份证	独立追加	0	1	改善	保持原状	另收任务	Incomplete/嗯嗯还有提醒我带身份证/Unchanged	Complete/嗯嗯还有提醒我带身份证/Unchanged	你想什么时候收到提醒？	9f5e0f990a08b57407a8eb27d35a2f4dbbdf7f73b598dbe2485863fee51fbf8d
+ack1+more1	Tingting	160	嗯嗯 → 我想订一张去	未说完不执行	1	1	均达标	保持原状	保持原状	Incomplete/嗯嗯我想订一张去/Unchanged	Incomplete/嗯嗯我想订一张去/Unchanged		405c3893324fb536981c884213b9a75f0a344a81ff79b223d2c31e09d039d3c5
+ack1+more1	Tingting	480	嗯嗯 → 我想订一张去	未说完不执行	1	1	均达标	保持原状	保持原状	Incomplete/嗯嗯我想订一张去/Unchanged	Incomplete/嗯嗯我想订一张去/Unchanged		8737beb4c0a0441bc374fbd843b425aca8e012676cf289164fb32f2a9b8e4482
+ack1+more1	Tingting	800	嗯嗯 → 我想订一张去	未说完不执行	1	1	均达标	保持原状	保持原状	Incomplete/嗯嗯我想订一张去/Unchanged	Incomplete/嗯嗯我想订一张去/Unchanged		c35afe930175115b94fe9de395422b73be453ac1437911d40ad460fbf3b99b42
+ack1+more1	Meijia	160	嗯嗯 → 我想订一张去	未说完不执行	1	1	均达标	保持原状	保持原状	Incomplete/嗯嗯我想订一张去/Unchanged	Incomplete/嗯嗯我想订一张去/Unchanged		1f2e2e53d5934b206764d720208b9e4b666b03b275a257a9e1481e643d10d3c2
+ack1+more1	Meijia	480	嗯嗯 → 我想订一张去	未说完不执行	1	1	均达标	保持原状	保持原状	Incomplete/嗯嗯我想订一张去/Unchanged	Incomplete/嗯嗯我想订一张去/Unchanged		cb871bb651bdc0cbd65bd59f90e24db3f6310fd58328f95c249e510912c6eef8
+ack1+more1	Meijia	800	嗯嗯 → 我想订一张去	未说完不执行	1	1	均达标	保持原状	保持原状	Incomplete/嗯嗯我想订一张去/Unchanged	Incomplete/嗯嗯我想订一张去/Unchanged		f282da131f69c0473d5bca5c76d12159041ca2809e4857d02d614051e28dee34
+ack1+base4	Tingting	160	嗯嗯 → 继续解释这个问题	其他完整请求	1	1	均达标	另收任务	另收任务	Complete/嗯嗯继续解释这个问题/Unchanged	Complete/嗯嗯继续解释这个问题/Unchanged		ed511a47945dcc54c1b6373c665151dc1b32fe7173cf22089f7b911c54d7ea81
+ack1+base4	Tingting	480	嗯嗯 → 继续解释这个问题	其他完整请求	0	1	改善	保持原状	另收任务	Incomplete/嗯嗯继续解释这个问题/Unchanged	Complete/嗯嗯继续解释这个问题/Unchanged		6f7c9bf5c6bd60573fe17d230e4c45ea7f37d17374f36977571b1095ee9747ad
+ack1+base4	Tingting	800	嗯嗯 → 继续解释这个问题	其他完整请求	1	1	均达标	另收任务	另收任务	Complete/嗯嗯继续解释这个问题/Unchanged	Complete/嗯嗯继续解释这个问题/Unchanged		d64281e30c2f565f87b7182722cbbbbd584b09ade849c813c02d07f22a658638
+ack1+base4	Meijia	160	嗯嗯 → 继续解释这个问题	其他完整请求	1	1	均达标	另收任务	另收任务	Complete/嗯嗯继续解释这个问题/Unchanged	Complete/嗯嗯继续解释这个问题/Unchanged		ea6217260a896974e357dd820883de6fe1f1d7269b5ef8df0dc5fd62c09a967d
+ack1+base4	Meijia	480	嗯嗯 → 继续解释这个问题	其他完整请求	1	1	均达标	另收任务	另收任务	Complete/嗯嗯继续解释这个问题/Unchanged	Complete/嗯嗯继续解释这个问题/Unchanged		b73b3d73350f472f3a2854bddb919c1eab9b2920e9101bc7c61f5fc7bffbf3ef
+ack1+base4	Meijia	800	嗯嗯 → 继续解释这个问题	其他完整请求	1	1	均达标	另收任务	另收任务	Complete/嗯嗯继续解释这个问题/Unchanged	Complete/嗯嗯继续解释这个问题/Unchanged		994cdeb1434dceb77a9fc7e7c758a2d9c33924fc924c97ded675116e60b96b6f

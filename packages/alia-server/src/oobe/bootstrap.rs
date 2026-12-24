@@ -141,36 +141,8 @@ pub fn needs_setup() -> bool {
 const EXAMPLE_CONFIG: &str = include_str!("../../../../config/server.example.toml");
 const EXAMPLE_CONFIG_FRAGMENTS: &[(&str, &str)] = &[
     (
-        "providers/easy_turn.toml",
-        include_str!("../../../../config/server.example.d/providers/easy_turn.toml"),
-    ),
-    (
-        "providers/typesafe.toml",
-        include_str!("../../../../config/server.example.d/providers/typesafe.toml"),
-    ),
-    (
-        "providers/openai.toml",
-        include_str!("../../../../config/server.example.d/providers/openai.toml"),
-    ),
-    (
-        "providers/anthropic.toml",
-        include_str!("../../../../config/server.example.d/providers/anthropic.toml"),
-    ),
-    (
-        "providers/gemini.toml",
-        include_str!("../../../../config/server.example.d/providers/gemini.toml"),
-    ),
-    (
-        "providers/whisper_cpp.toml",
-        include_str!("../../../../config/server.example.d/providers/whisper_cpp.toml"),
-    ),
-    (
-        "providers/gpt_sovits.toml",
-        include_str!("../../../../config/server.example.d/providers/gpt_sovits.toml"),
-    ),
-    (
-        "policies/routing.toml",
-        include_str!("../../../../config/server.example.d/policies/routing.toml"),
+        "policies/duplex.toml",
+        include_str!("../../../../config/server.example.d/policies/duplex.toml"),
     ),
     (
         "policies/conversation.toml",
@@ -211,10 +183,6 @@ const EXAMPLE_CONFIG_FRAGMENTS: &[(&str, &str)] = &[
     (
         "policies/tools.toml",
         include_str!("../../../../config/server.example.d/policies/tools.toml"),
-    ),
-    (
-        "profiles/llm.toml",
-        include_str!("../../../../config/server.example.d/profiles/llm.toml"),
     ),
     (
         "profiles/voice.default.toml",

@@ -264,6 +264,7 @@ fn explicit_hold_records_real_silence_and_resume_retains_only_voice_tail() {
     assert_eq!(held, [0; 2]);
     assert_eq!(voice.snapshot(1).submitted_source_frames, Some(0));
     assert_eq!(cue.snapshot(1).submitted_source_frames, Some(0));
+    control.observe_capture(1, true).unwrap();
     let resume = ControlCommand {
         command_id: uuid::Uuid::from_u128(302),
         sequence: 2,
@@ -271,7 +272,7 @@ fn explicit_hold_records_real_silence_and_resume_retains_only_voice_tail() {
             authorization: ResumeAuthorization {
                 kind: ResumeKind::ExplicitContinue,
                 detection_id: uuid::Uuid::from_u128(303),
-                through_sequence: 0,
+                through_sequence: 1,
             },
         },
         ..pause

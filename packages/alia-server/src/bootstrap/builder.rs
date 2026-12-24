@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent_runner::AgentRunner;
 use crate::auth::JwtKeys;
 use crate::bootstrap::factory;
 use crate::bootstrap::registry::ModuleRegistry;
@@ -21,12 +22,11 @@ use crate::event::EventBus;
 use crate::expression::ExpressionRuntime;
 use crate::modules::embodiment::operations::{EmbodimentService, PhysicalAdapter};
 use crate::modules::embodiment::sensors::{SensorRegistry, SensorRegistryConfig};
-use crate::modules::interaction::{InteractionPolicies, InteractionServices, spawn_interaction};
 use crate::modules::interaction::{
-    cache::CacheService,
-    conversation::ConversationService,
-    persona::PersonaService,
-    routing::{RouterConfig, RouterService},
+    InteractionPolicies, InteractionServices, spawn_interaction_with_web,
+};
+use crate::modules::interaction::{
+    cache::CacheService, conversation::ConversationService, persona::PersonaService,
     skills::SkillRegistry,
 };
 use crate::modules::platform::insights::{InsightDependencies, InsightService};
@@ -65,10 +65,9 @@ pub struct ServerBuilder {
 
     // Provider override slots (None = use config selection). Core domain
     // systems such as memory are built in below, not selected through slots.
-    minor_llm: Option<Box<LlmService>>,
-    major_llm: Option<Box<LlmService>>,
+    runner: Option<Box<dyn AgentRunner>>,
+    conversation_llm: Option<Box<LlmService>>,
     memory_capture_llm: Option<Box<LlmService>>,
-    sentence_expression_llm: Option<Box<LlmService>>,
     stt: Option<Box<dyn SttAdapter>>,
     tts: Option<Box<dyn TtsAdapter>>,
     embedding: Option<Box<dyn EmbeddingAdapter>>,
@@ -137,10 +136,9 @@ impl ServerBuilder {
             cancel_token,
             channels: Vec::new(),
             embodiment_adapters: Vec::new(),
-            minor_llm: None,
-            major_llm: None,
+            runner: None,
+            conversation_llm: None,
             memory_capture_llm: None,
-            sentence_expression_llm: None,
             stt: None,
             tts: None,
             embedding: None,
@@ -160,28 +158,18 @@ impl ServerBuilder {
         builder
     }
 
+    pub fn with_runner(mut self, runner: impl AgentRunner + 'static) -> Self {
+        self.runner = Some(Box::new(runner));
+        self
+    }
+
     pub fn with_llm(mut self, llm: LlmService) -> Self {
-        self.major_llm = Some(Box::new(llm));
-        self
-    }
-
-    pub fn with_minor_llm(mut self, llm: LlmService) -> Self {
-        self.minor_llm = Some(Box::new(llm));
-        self
-    }
-
-    pub fn with_major_llm(mut self, llm: LlmService) -> Self {
-        self.major_llm = Some(Box::new(llm));
+        self.conversation_llm = Some(Box::new(llm));
         self
     }
 
     pub fn with_memory_capture_llm(mut self, llm: LlmService) -> Self {
         self.memory_capture_llm = Some(Box::new(llm));
-        self
-    }
-
-    pub fn with_sentence_expression_llm(mut self, llm: LlmService) -> Self {
-        self.sentence_expression_llm = Some(Box::new(llm));
         self
     }
 
@@ -255,6 +243,7 @@ impl ServerBuilder {
         mut self,
         cleanup: Arc<RuntimeCleanup>,
     ) -> anyhow::Result<crate::bootstrap::ServerRuntime> {
+        self.config.validate_deployment()?;
         let requested_config = self.config.clone();
         let (wiring, config) = crate::bootstrap::RuntimeWiring::bind(
             self.config.clone(),
@@ -277,7 +266,7 @@ impl ServerBuilder {
                 let pool = db.clone();
                 cleanup.add("postgresql", ShutdownPhase::Database, move || {
                     let pool = pool.clone();
-                    async move { pool.close().await.map_err(Into::into) }
+                    close_owned_pool(pool)
                 });
                 db
             }
@@ -312,7 +301,7 @@ impl ServerBuilder {
             );
         }
         // Validate compiled capabilities and endpoints before starting any background tasks.
-        let turn_detector = factory::create_turn_detector(&self.config.providers.easy_turn)?;
+        let turn_detector = factory::create_turn_detector(&self.config.deployment.easy_turn)?;
         // Create sensor registry early so tools and modules can reference it
         let sensor_registry = Arc::new(SensorRegistry::new(SensorRegistryConfig::default()));
         let channel_registry = Arc::new(ChannelRegistry::new());
@@ -321,7 +310,7 @@ impl ServerBuilder {
         let settings = SettingsRegistry::new();
         settings.seed_from_config(&self.config).await;
         let settings_path = self.config.resolve_path("settings.toml");
-        settings
+        let persisted_keys = settings
             .load_persisted(&settings_path)
             .await
             .context("loading persisted server settings")?;
@@ -347,7 +336,6 @@ impl ServerBuilder {
             .into_iter()
             .map(|(key, entry)| (key, entry.value))
             .collect();
-        Arc::make_mut(&mut self.config).apply_routing_settings(&saved_settings)?;
         initial_policies.apply_settings(&saved_settings);
         sensor_registry.attach_db(db.clone()).await?;
         sensor_registry
@@ -355,60 +343,54 @@ impl ServerBuilder {
             .await;
 
         // Create provider adapters from config; core services are fixed below.
-        let minor_profile = if self.config.policies.routing.minor_llm_enabled {
-            self.config.llm.roles.minor.clone()
-        } else {
-            "noop".to_string()
-        };
-        let major_profile = if self.config.policies.routing.major_llm_enabled {
-            self.config.llm.roles.major.clone()
-        } else {
-            "noop".to_string()
-        };
-        let mut pending_llms = HashMap::new();
-        for (custom, profile) in [
-            (&self.minor_llm, Some(minor_profile.as_str())),
-            (&self.major_llm, Some(major_profile.as_str())),
-            (
-                &self.memory_capture_llm,
-                self.config.llm.roles.memory_capture.as_deref(),
-            ),
-            (
-                &self.sentence_expression_llm,
-                self.config.llm.roles.sentence_expression.as_deref(),
-            ),
-        ] {
-            if custom.is_none()
-                && let Some(profile) = profile
-            {
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    pending_llms.entry(profile.to_string())
+        let overrides = initialize_overrides(
+            &self.config.deployment,
+            self.conversation_llm,
+            self.memory_capture_llm,
+            &cleanup,
+            &self.cancel_token,
+        )
+        .await?;
+        let injected_clients = overrides.values().cloned().collect::<Vec<_>>();
+        let deployment = Arc::new(crate::deployment::DeploymentManager::new(
+            &self.config,
+            overrides,
+        )?);
+        let (runner, runner_source) = match self.runner {
+            Some(module) => (module, "with_runner"),
+            None => {
+                let value = &saved_settings[crate::config::RUNNER_SETTING];
+                let source = if persisted_keys
+                    .iter()
+                    .any(|key| key == crate::config::RUNNER_SETTING)
                 {
-                    entry.insert(factory::create_llm(&self.config, profile)?);
-                }
+                    "settings.toml"
+                } else if self.config.modules.runner.is_some() {
+                    "server.toml"
+                } else {
+                    "compiled default"
+                };
+                let backend = crate::config::BuiltinRunner::from_setting(value)
+                    .with_context(|| format!("invalid agent runner selection from {source}"))?;
+                (factory::create_runner(backend), source)
             }
-        }
-        let default_profile = &self.config.llm.roles.default;
-        if default_profile != &minor_profile
-            && default_profile != &major_profile
-            && !pending_llms.contains_key(default_profile)
-        {
-            pending_llms.insert(
-                default_profile.clone(),
-                factory::create_llm(&self.config, default_profile)?,
-            );
-        }
+        };
+        tracing::info!(
+            runner = runner.name(),
+            source = runner_source,
+            "selected agent runner"
+        );
         let stt = match self.stt {
             Some(module) => module,
-            None => factory::create_stt(&self.config, &self.config.modules.stt)?,
+            None => factory::create_stt(&self.config.deployment)?,
         };
         let tts = match self.tts {
             Some(module) => module,
-            None => factory::create_tts(&self.config, &self.config.modules.tts)?,
+            None => factory::create_tts(&self.config)?,
         };
         let embedding = match self.embedding {
             Some(embedding) => embedding,
-            None => factory::create_embedding(&self.config, &self.config.llm.roles.embedding)?,
+            None => factory::create_embedding(&self.config.deployment)?,
         };
         let conversation = Box::new(ConversationService::with_database(db.clone()));
         let cache = Box::new(CacheService::with_runtime(
@@ -496,35 +478,15 @@ impl ServerBuilder {
         .with_cache(&initial_policies.cache)?;
         policy_seed.appraisal =
             crate::modules::memory::context::AppraisalPolicy::from_config(&self.config);
-        // Profile identity and settings parsing share the provider's actual
-        // request snapshot. No embedding request is needed during this step.
-        let actual_profile = embedding_arc
-            .preview_profile_settings(&saved_settings)
-            .await?;
-        let actual_profile_id = actual_profile.as_ref().map(|p| p.id()).transpose()?;
-        policy_seed.cache_embedding_profile_id = actual_profile_id.clone();
-        policy_seed.active_embedding_profile = actual_profile_id.clone();
+        // Seed policy from the adapter that will issue requests, without network traffic.
+        let actual_profile = embedding_arc.embedding_profile().await?;
         let persisted_policy = startup_step(&self.cancel_token, "loading context policy", async {
-            crate::modules::memory::context::ContextPolicyStore::new(db.clone())
-                .initialize_or_load(policy_seed)
+            let store = crate::modules::memory::context::ContextPolicyStore::new(db.clone());
+            store
+                .initialize_for_deployment(policy_seed, actual_profile.as_ref())
                 .await
         })
         .await?;
-        embedding_arc.apply_settings(&saved_settings).await?;
-        if persisted_policy.policy.cache_semantic_enabled
-            && persisted_policy.policy.cache_embedding_profile_id != actual_profile_id
-        {
-            tracing::warn!(
-                "configured embedding profile differs from persistent policy; semantic cache remains unavailable until an explicit policy update"
-            );
-        }
-        if persisted_policy.policy.memory_enabled
-            && persisted_policy.policy.active_embedding_profile != actual_profile_id
-        {
-            tracing::warn!(
-                "configured embedding profile differs from persistent Memory policy; canonical keyword retrieval remains available until an explicit profile update"
-            );
-        }
         let policy_settings = crate::settings::context_policy::projection(&persisted_policy.policy);
         settings.batch_update(&policy_settings).await;
         initial_policies.apply_settings(&policy_settings);
@@ -542,54 +504,9 @@ impl ServerBuilder {
         let conversation_arc = cleanup
             .initialize(conversation, &self.cancel_token, ShutdownPhase::Resources)
             .await?;
-        let mut initialized_llms = HashMap::new();
-        let minor_llm = initialize_llm_role(
-            self.minor_llm,
-            Some(minor_profile.as_str()),
-            &mut pending_llms,
-            &mut initialized_llms,
-            &cleanup,
-            &self.cancel_token,
-        )
-        .await?
-        .context("minor LLM profile is required")?;
-        let major_llm = initialize_llm_role(
-            self.major_llm,
-            Some(major_profile.as_str()),
-            &mut pending_llms,
-            &mut initialized_llms,
-            &cleanup,
-            &self.cancel_token,
-        )
-        .await?
-        .context("major LLM profile is required")?;
-        let memory_capture_llm = initialize_llm_role(
-            self.memory_capture_llm,
-            self.config.llm.roles.memory_capture.as_deref(),
-            &mut pending_llms,
-            &mut initialized_llms,
-            &cleanup,
-            &self.cancel_token,
-        )
-        .await?;
-        let sentence_expression_llm = initialize_llm_role(
-            self.sentence_expression_llm,
-            self.config.llm.roles.sentence_expression.as_deref(),
-            &mut pending_llms,
-            &mut initialized_llms,
-            &cleanup,
-            &self.cancel_token,
-        )
-        .await?;
-        let default_llm = initialize_default_llm(
-            &self.config.llm.roles.default,
-            [(&minor_profile, &minor_llm), (&major_profile, &major_llm)],
-            &mut pending_llms,
-            &mut initialized_llms,
-            &cleanup,
-            &self.cancel_token,
-        )
-        .await?;
+        let runner = cleanup
+            .initialize(runner, &self.cancel_token, ShutdownPhase::Resources)
+            .await?;
         let stt = cleanup
             .initialize(stt, &self.cancel_token, ShutdownPhase::Resources)
             .await?;
@@ -598,7 +515,7 @@ impl ServerBuilder {
             .await?;
         let memory = Box::new(crate::modules::memory::MemoryService::with_runtime(
             db.clone(),
-            Some(embedding_arc.clone()),
+            embedding_arc.enabled().then(|| embedding_arc.clone()),
             self.config.policies.memory.clone(),
             crate::modules::memory::context::ContextPolicy::from_server_config(&self.config)?,
             self.cancel_token.clone(),
@@ -639,6 +556,11 @@ impl ServerBuilder {
         }
         #[cfg(feature = "channel-embedded")]
         tools.register_executor(EmbeddedVolumeTool::new(channel_registry.clone()).entry()?);
+        #[cfg(feature = "channel-embedded")]
+        tools.register_executor(crate::channels::posture_tool::PostureReadTool::entry(
+            channel_registry.clone(),
+            db.clone(),
+        )?);
         let tools = Box::new(tools);
         let raw_tools = cleanup
             .initialize(tools, &self.cancel_token, ShutdownPhase::Resources)
@@ -779,39 +701,15 @@ impl ServerBuilder {
         let persona = cleanup
             .initialize(persona, &self.cancel_token, ShutdownPhase::Resources)
             .await?;
-        let routing = &self.config.policies.routing;
-        let decision_model =
-            factory::create_router_decision(&self.config, &self.config.llm.roles.routing)?.map(
-                |model| {
-                    Arc::new(
-                        Arc::unwrap_or_clone(model)
-                            .with_chat_models(Some(minor_llm.clone()), Some(major_llm.clone())),
-                    )
-                },
-            );
-        let router = Box::new(
-            RouterService::new(
-                RouterConfig {
-                    timeout_sec: routing.timeout_sec,
-                    minor_llm_enabled: routing.minor_llm_enabled,
-                    major_llm_enabled: routing.major_llm_enabled,
-                },
-                Some(minor_llm.clone()),
-            )?
-            .with_decision_model(decision_model),
-        );
-        let router = cleanup
-            .initialize(router, &self.cancel_token, ShutdownPhase::Resources)
-            .await?;
         let insights = Box::new(InsightService::with_runtime(InsightDependencies {
             config: self.config.policies.insights.clone(),
             db: db.clone(),
             event_bus: self.event_bus.clone(),
             cancel_token: self.cancel_token.clone(),
-            llm: Some(major_llm.clone()),
+            deployment: Some(deployment.clone()),
             memory: Some(memory_arc.clone()),
             cache: Some(cache_arc.clone()),
-            embedding: Some(embedding_arc.clone()),
+            embedding: embedding_arc.enabled().then(|| embedding_arc.clone()),
             scheduler: Some(scheduler.clone()),
             conditions: Some(condition_registry.clone()),
         })?);
@@ -912,11 +810,8 @@ impl ServerBuilder {
             cleanup: cleanup.clone(),
             health_gate: tokio::sync::Mutex::new(()),
             health_cancel: self.cancel_token.clone(),
-            llm: default_llm,
-            minor_llm,
-            major_llm,
-            memory_capture_llm,
-            sentence_expression_llm,
+            runner,
+            deployment,
             stt,
             tts,
             embedding: embedding_arc,
@@ -929,7 +824,6 @@ impl ServerBuilder {
             skills,
             persona,
             insights,
-            router,
             rule_engine,
             scheduler,
             tools: tools_arc,
@@ -955,8 +849,13 @@ impl ServerBuilder {
             effective_memory_config,
         )));
 
-        let (voice_input, voice_input_rx) = crate::modules::interaction::voice_input::channel();
+        let (voice_input, voice_input_rx) =
+            crate::modules::interaction::voice_input::channel_with_deployment(
+                registry.deployment.clone(),
+            );
+        let (web_input, web_input_rx) = tokio::sync::mpsc::channel(8);
         let state = AppState {
+            web_input,
             wasm_plugins,
             mcp,
             runtime_tasks: wiring.tasks.clone(),
@@ -1018,9 +917,10 @@ impl ServerBuilder {
 
         // Start downstream adapters before any durable execution can dispatch.
         tracing::info!("starting modules...");
-        for llm in state.modules.unique_llms() {
+        for llm in injected_clients {
             start_module(llm.as_ref(), &state.cancel_token).await?;
         }
+        start_module(state.modules.runner.as_ref(), &state.cancel_token).await?;
         start_module(state.modules.stt.as_ref(), &state.cancel_token).await?;
         start_module(state.modules.tts.as_ref(), &state.cancel_token).await?;
         start_module(state.modules.embedding.as_ref(), &state.cancel_token).await?;
@@ -1029,7 +929,6 @@ impl ServerBuilder {
         start_module(state.modules.cache.as_ref(), &state.cancel_token).await?;
         start_module(state.modules.skills.as_ref(), &state.cancel_token).await?;
         start_module(state.modules.persona.as_ref(), &state.cancel_token).await?;
-        start_module(state.modules.router.as_ref(), &state.cancel_token).await?;
         for ext in &state.modules.extensions {
             start_module(ext.as_ref(), &state.cancel_token).await?;
         }
@@ -1064,11 +963,8 @@ impl ServerBuilder {
         // the only handle of an already-running Interaction runtime.
         let mut interaction_slot = state.interaction_task.lock().await;
         let interaction_services = Arc::new(InteractionServices {
-            llm: state.modules.llm.clone(),
-            minor_llm: state.modules.minor_llm.clone(),
-            major_llm: state.modules.major_llm.clone(),
-            memory_capture_llm: state.modules.memory_capture_llm.clone(),
-            sentence_expression_llm: state.modules.sentence_expression_llm.clone(),
+            runner: state.modules.runner.clone(),
+            deployment: state.modules.deployment.clone(),
             tts: state.modules.tts.clone(),
             embedding: state.modules.embedding.clone(),
             conversation: state.modules.conversation.clone(),
@@ -1078,12 +974,12 @@ impl ServerBuilder {
             cache: state.modules.cache.clone(),
             skills: state.modules.skills.clone(),
             persona: state.modules.persona.clone(),
-            router: state.modules.router.clone(),
             tools: state.modules.tools.clone(),
+            execution: state.execution.clone(),
             expression: state.modules.expression.clone(),
             delivery: state.modules.delivery.clone(),
         });
-        let interaction_task = spawn_interaction(
+        let interaction_task = spawn_interaction_with_web(
             &state.event_bus,
             interaction_services,
             state.channels.clone(),
@@ -1092,6 +988,7 @@ impl ServerBuilder {
             state.config.server.debug_output,
             interaction_policies,
             voice_input_rx,
+            web_input_rx,
         );
         *interaction_slot = Some(interaction_task);
         drop(interaction_slot);
@@ -1123,6 +1020,90 @@ impl ServerBuilder {
     }
 }
 
+async fn close_owned_pool(db: DatabaseConnection) -> anyhow::Result<()> {
+    db.close_by_ref().await?;
+    if matches!(db, DatabaseConnection::SqlxPostgresPoolConnection(_)) {
+        let pool = db.get_postgres_connection_pool();
+        // SQLx 0.8 can finish its idle scan while other connections are
+        // still checking in. A second immediate scan can race them too.
+        // The shutdown waiter owns the deadline. Keep ownership until all
+        // connections are actually gone, even after the waiter times out.
+        let mut delay = Duration::from_millis(1);
+        while pool.size() != 0 {
+            sleep(delay).await;
+            pool.close().await;
+            delay = (delay * 2).min(Duration::from_millis(50));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_rollback_drains_the_last_connection_returning_during_close() {
+    for idle in [false, true] {
+        check_pool_drain(idle).await;
+    }
+}
+
+#[cfg(test)]
+async fn check_pool_drain(idle: bool) {
+    use sea_orm::sqlx::postgres::PgPoolOptions;
+    use tokio::sync::Notify;
+
+    let returning = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let pool = PgPoolOptions::new()
+        .max_connections(if idle { 2 } else { 1 })
+        .after_release({
+            let returning = returning.clone();
+            let resume = resume.clone();
+            move |_, _| {
+                let resume = resume.clone();
+                returning.notify_one();
+                Box::pin(async move {
+                    resume.notified().await;
+                    Ok(true)
+                })
+            }
+        })
+        .connect_lazy(&std::env::var("ALIA_TEST_DATABASE_URL").expect("isolated test database"))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let returning_connection = pool.acquire().await.unwrap();
+        if idle {
+            // Closing one idle connection can make all permits available
+            // before the other connection has finished its after_release.
+            let ready = pool.acquire().await.unwrap();
+            resume.notify_one();
+            drop(ready);
+            returning.notified().await;
+            while pool.num_idle() != 1 {
+                tokio::task::yield_now().await;
+            }
+        }
+        drop(returning_connection);
+        returning.notified().await;
+        let mut shutdown = std::pin::pin!(close_owned_pool(pool.clone().into()));
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        assert!(pool.is_closed());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut shutdown)
+                .await
+                .is_err(),
+            "shutdown completed while a connection was still returning"
+        );
+        resume.notify_one();
+        shutdown.await.unwrap();
+        assert_eq!(
+            pool.size(),
+            0,
+            "late return left an idle PostgreSQL connection"
+        );
+    })
+    .await
+    .expect("startup rollback did not complete");
+}
+
 async fn rollback_startup(cleanup: &RuntimeCleanup, error: anyhow::Error) -> anyhow::Error {
     cleanup.record_failure(format!("startup: {error:#}"));
     match cleanup.start().wait_until(cleanup.deadline()).await {
@@ -1131,51 +1112,33 @@ async fn rollback_startup(cleanup: &RuntimeCleanup, error: anyhow::Error) -> any
     }
 }
 
-async fn initialize_default_llm(
-    profile: &str,
-    routing_roles: [(&str, &Arc<LlmService>); 2],
-    pending: &mut HashMap<String, Box<LlmService>>,
-    initialized: &mut HashMap<String, Arc<LlmService>>,
+/// Injected modules are initialized once per declared profile. A second
+/// implementation for that profile would give one identity two transports.
+async fn initialize_overrides(
+    deployment: &crate::config::DeploymentConfig,
+    conversation: Option<Box<LlmService>>,
+    capture: Option<Box<LlmService>>,
     cleanup: &RuntimeCleanup,
     cancel: &CancellationToken,
-) -> anyhow::Result<Arc<LlmService>> {
-    if let Some((_, module)) = routing_roles.iter().find(|(id, _)| *id == profile) {
-        return Ok((*module).clone());
-    }
-    initialize_llm_role(None, Some(profile), pending, initialized, cleanup, cancel)
-        .await?
-        .context("default LLM profile is required")
-}
-
-// A configured profile has one lifecycle owner; explicit overrides stay independent.
-async fn initialize_llm_role(
-    custom: Option<Box<LlmService>>,
-    profile: Option<&str>,
-    pending: &mut HashMap<String, Box<LlmService>>,
-    initialized: &mut HashMap<String, Arc<LlmService>>,
-    cleanup: &RuntimeCleanup,
-    cancel: &CancellationToken,
-) -> anyhow::Result<Option<Arc<LlmService>>> {
-    if let Some(module) = custom {
-        return cleanup
+) -> anyhow::Result<HashMap<String, Arc<LlmService>>> {
+    let mut overrides = HashMap::new();
+    let candidates = [
+        (Some(&deployment.conversation), conversation),
+        (deployment.memory_capture.as_ref(), capture),
+    ];
+    for (id, custom) in candidates {
+        let Some(module) = custom else { continue };
+        let id = id.context("deployment.memory_capture: injection requires an enabled task")?;
+        anyhow::ensure!(
+            !overrides.contains_key(id),
+            "deployment.profiles.{id}: conflicting injected transports"
+        );
+        let module = cleanup
             .initialize(module, cancel, ShutdownPhase::Resources)
-            .await
-            .map(Some);
+            .await?;
+        overrides.insert(id.clone(), module);
     }
-    let Some(profile) = profile else {
-        return Ok(None);
-    };
-    if let Some(module) = initialized.get(profile) {
-        return Ok(Some(module.clone()));
-    }
-    let module = pending
-        .remove(profile)
-        .context("configured LLM was not prepared")?;
-    let module = cleanup
-        .initialize(module, cancel, ShutdownPhase::Resources)
-        .await?;
-    initialized.insert(profile.to_string(), module.clone());
-    Ok(Some(module))
+    Ok(overrides)
 }
 
 async fn verify_memory_health(

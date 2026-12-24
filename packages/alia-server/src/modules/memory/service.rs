@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use super::privacy;
 mod context_read;
-pub(crate) use context_read::{context_node, retrieve_context_nodes};
+pub(crate) use context_read::{IN_RECALL_WINDOW, context_node, retrieve_context_nodes};
 pub(crate) mod embedding;
 mod embedding_worker;
 use uuid::Uuid;
@@ -82,7 +82,11 @@ async fn validate_nodes_policy(
             && (!node.confidence.is_finite()
                 || !node.importance.is_finite()
                 || node.confidence < policy.capture_min_confidence
-                || node.importance < policy.capture_min_importance)
+                || node.importance
+                    < super::policy::capture_importance_threshold(
+                        policy.capture_min_importance,
+                        node.memory_layer == "episodic" && node.metadata["retention"] == "intraday",
+                    ))
         {
             return Err(ContextError::Revoked(
                 "derived memory does not meet persistent capture thresholds".into(),
@@ -230,35 +234,6 @@ impl MemoryService {
             graph_depth: config.graph_depth.max(1),
             consolidation_enabled: config.consolidation_enabled,
         }
-    }
-
-    fn score_relevance(query: &str, memory: &MemoryNode) -> f32 {
-        let query_words: Vec<String> = query
-            .split_whitespace()
-            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
-            .filter(|word| !word.is_empty())
-            .map(str::to_ascii_lowercase)
-            .collect();
-        if query_words.is_empty() {
-            return 0.0;
-        }
-
-        let mut haystack = memory.content.to_ascii_lowercase();
-        haystack.push(' ');
-        haystack.push_str(&memory.topic_tags.join(" ").to_ascii_lowercase());
-        haystack.push(' ');
-        haystack.push_str(&memory.affect_tags.join(" ").to_ascii_lowercase());
-
-        let matches = query_words
-            .iter()
-            .filter(|word| haystack.contains(word.as_str()))
-            .count();
-        let semantic = matches as f32 / query_words.len() as f32;
-        (0.45 * semantic
-            + 0.20 * memory.importance
-            + 0.15 * memory.salience
-            + 0.10 * memory.confidence)
-            .clamp(0.0, 1.0)
     }
 
     async fn db(&self) -> Option<DatabaseConnection> {
@@ -752,7 +727,7 @@ impl MemoryService {
         let Some(adapter) = adapter else {
             return Ok(None);
         };
-        let Some(profile) = adapter.preview_profile_settings(&BTreeMap::new()).await? else {
+        let Some(profile) = adapter.embedding_profile().await? else {
             return Ok(None);
         };
         let tx = db.begin().await?;
@@ -776,14 +751,11 @@ impl MemoryService {
             None
         };
         let actual = if let Some(adapter) = self.embedding().await {
-            tokio::time::timeout(
-                embedding::DB_BUDGET,
-                adapter.preview_profile_settings(&BTreeMap::new()),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
+            tokio::time::timeout(embedding::DB_BUDGET, adapter.embedding_profile())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
         } else {
             None
         };
@@ -1026,6 +998,7 @@ impl MemoryService {
                 FROM memory_items
                 WHERE tenant_id = $1::uuid
                   AND user_id = $2::uuid
+                  AND persona_scope = conversation_persona_scope($2::uuid)
                   AND kind = $3
                   AND status = 'active'
                   AND (expires_at IS NULL OR expires_at>clock_timestamp())
@@ -1117,6 +1090,7 @@ impl MemoryService {
                 FROM memory_items
                 WHERE tenant_id = $1::uuid
                   AND user_id = $2::uuid
+                  AND persona_scope = conversation_persona_scope($2::uuid)
                   AND kind = 'preference'
                   AND status = 'active'
                   AND id <> $3::uuid
@@ -1407,6 +1381,7 @@ impl MemoryService {
                 FROM memory_items
                 WHERE tenant_id = $1::uuid
                   AND user_id = $2::uuid
+                  AND persona_scope = conversation_persona_scope($2::uuid)
                   AND status = 'active'
                   AND ($3::text[] IS NULL OR memory_layer = ANY($3::text[]))
                   AND (expires_at IS NULL OR expires_at > NOW())
@@ -1443,6 +1418,7 @@ impl MemoryService {
                 FROM memory_items
                 WHERE tenant_id = $1::uuid
                   AND user_id = $2::uuid
+                  AND persona_scope = conversation_persona_scope($2::uuid)
                   AND id = $3::uuid
                 LIMIT 1
                 "#,
@@ -2929,53 +2905,165 @@ fn vector_literal(vector: &[f32]) -> String {
     format!("[{values}]")
 }
 
+struct KeywordQuery {
+    text: String,
+    words: Vec<String>,
+    bigrams: HashSet<[char; 2]>,
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch, '㐀'..='鿿' | 'ぁ'..='ヿ' | '가'..='힣' | '𠀀'..='𲎯')
+}
+
+fn cjk_bigrams(text: &str) -> HashSet<[char; 2]> {
+    let mut previous = None;
+    let mut pairs = HashSet::new();
+    for ch in text.chars().filter(|ch| ch.is_alphanumeric()) {
+        let cjk = is_cjk(ch);
+        if let Some(first) = previous
+            && cjk
+        {
+            // Common particles by themselves carry no topic evidence.
+            if !"的了呢吗吧啊呀哦着过".contains(first)
+                && !"的了呢吗吧啊呀哦着过".contains(ch)
+                && !matches!(
+                    (first, ch),
+                    ('我', '们')
+                        | ('你', '们')
+                        | ('他', '们')
+                        | ('这', '个')
+                        | ('那', '个')
+                        | ('还', '是')
+                        | ('一', '下')
+                        | ('有', '点')
+                        | ('可', '以')
+                        | ('就', '是')
+                )
+            {
+                pairs.insert([first, ch]);
+            }
+        }
+        previous = cjk.then_some(ch);
+    }
+    pairs
+}
+
+impl KeywordQuery {
+    fn new(query: &str) -> Self {
+        let text = query.to_lowercase();
+        let words = text
+            .split_whitespace()
+            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Self {
+            bigrams: cjk_bigrams(&text),
+            text,
+            words,
+        }
+    }
+
+    fn topic_overlap(&self, memory: &MemoryNode) -> f32 {
+        let pairs = if self.bigrams.is_empty() {
+            0
+        } else {
+            self.bigrams
+                .intersection(&cjk_bigrams(&memory.content))
+                .count()
+        };
+        let tags = memory
+            .topic_tags
+            .iter()
+            .filter(|tag| {
+                let tag = tag.trim().to_lowercase();
+                tag.chars().count() >= 2
+                    && self.text.contains(&tag)
+                    && (!tag.chars().any(is_cjk) || !cjk_bigrams(&tag).is_empty())
+            })
+            .count();
+        let hits = (pairs + 2 * tags) as f32;
+        hits / (1.0 + hits)
+    }
+
+    fn overlap(&self, memory: &MemoryNode) -> f32 {
+        let haystack = format!(
+            "{} {} {}",
+            memory.content,
+            memory.topic_tags.join(" "),
+            memory.affect_tags.join(" ")
+        )
+        .to_lowercase();
+        let matches = self
+            .words
+            .iter()
+            .filter(|word| {
+                haystack.contains(word.as_str())
+                    && (!word.chars().any(is_cjk) || !self.bigrams.is_empty())
+            })
+            .count();
+        let words = matches as f32 / self.words.len().max(1) as f32;
+        words.max(self.topic_overlap(memory))
+    }
+}
+
 fn rank_keyword_candidates(
     query: &str,
     candidates: Vec<MemoryNode>,
     opts: RetrievalOpts,
 ) -> Vec<MemoryNode> {
-    let min_similarity = opts.min_similarity.unwrap_or(0.0).clamp(0.0, 1.0);
+    let query = KeywordQuery::new(query);
+    if query.words.is_empty() {
+        return Vec::new();
+    }
+    let minimum = opts.min_similarity.unwrap_or(0.0).clamp(0.0, 1.0);
     let mut scored = candidates
         .into_iter()
-        .map(|memory| {
-            let score = MemoryService::score_relevance(query, &memory);
-            (memory, score)
+        .filter_map(|memory| {
+            let overlap = query.overlap(&memory);
+            if overlap == 0.0
+                && memory.memory_layer == "episodic"
+                && memory.metadata["retention"] == "intraday"
+            {
+                return None;
+            }
+            let score = (0.45 * overlap
+                + 0.20 * memory.importance
+                + 0.15 * memory.salience
+                + 0.10 * memory.confidence)
+                .clamp(0.0, 1.0);
+            (score >= minimum && score > 0.0).then_some((memory, score))
         })
-        .filter(|(_, score)| *score >= min_similarity && *score > 0.0)
         .collect::<Vec<_>>();
-    scored.sort_by(|left, right| {
-        right
-            .1
-            .partial_cmp(&left.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    scored.sort_by(|left, right| right.1.total_cmp(&left.1));
     scored
         .into_iter()
         .take(opts.max_results.unwrap_or(10).clamp(1, 50) as usize)
-        .map(|(memory, score)| {
-            let mut memory = memory;
-            memory.metadata = merge_retrieval_metadata(
-                memory.metadata,
-                RetrievalScoreBreakdown {
-                    retrieval_path: "keyword_metadata".to_string(),
-                    semantic_similarity: score,
-                    recency_score: 0.0,
-                    salience: memory.salience,
-                    importance: memory.importance,
-                    graph_relevance: 0.0,
-                    confidence: memory.confidence,
-                    affect_relevance: if memory.affect_tags.is_empty() {
-                        0.0
-                    } else {
-                        0.5
-                    },
-                    final_score: score,
-                    reason: "Keyword and metadata overlap matched the retrieval query.".to_string(),
-                },
-            );
-            memory
-        })
+        .map(|(m, s)| with_keyword_score(m, s, "keyword_metadata"))
         .collect()
+}
+
+fn with_keyword_score(mut memory: MemoryNode, score: f32, path: &str) -> MemoryNode {
+    memory.metadata = merge_retrieval_metadata(
+        memory.metadata,
+        RetrievalScoreBreakdown {
+            retrieval_path: path.into(),
+            semantic_similarity: score,
+            recency_score: 0.0,
+            salience: memory.salience,
+            importance: memory.importance,
+            graph_relevance: 0.0,
+            confidence: memory.confidence,
+            affect_relevance: if memory.affect_tags.is_empty() {
+                0.0
+            } else {
+                0.5
+            },
+            final_score: score,
+            reason: "Keyword and metadata overlap matched the retrieval query.".into(),
+        },
+    );
+    memory
 }
 
 #[derive(Debug, Clone)]

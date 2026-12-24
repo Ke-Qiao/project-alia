@@ -1766,9 +1766,25 @@ impl ChannelAdapter for EmbeddedChannel {
                     "sensors": sensors.into_iter().map(|definition| embedded_sensor_definition_to_json(&self.config.id, definition)).collect::<Vec<_>>(),
                 }))
             }
+            "read_head_posture" => {
+                // Account-scoped diagnostic: do not copy this reading into
+                // the instance-wide environmental sensor history.
+                let mut client = self.sensor_client().await?;
+                let reading = client
+                    .read_sensor(self.auth_request(alia_proto::sensor::SensorRef {
+                        sensor_id: crate::channels::posture::SENSOR_ID.into(),
+                    })?)
+                    .await?
+                    .into_inner();
+                Ok(embedded_sensor_reading_to_json(&self.config.id, reading))
+            }
             "read_embedded_sensor" | "read_sensor" => {
                 let sensor_id = required_action_str(&action.params, "sensor_id")?;
                 let remote_sensor_id = embedded_sensor_remote_id(&self.config.id, sensor_id);
+                anyhow::ensure!(
+                    remote_sensor_id != crate::channels::posture::SENSOR_ID,
+                    "use account-scoped device posture"
+                );
                 let mut client = self.sensor_client().await?;
                 let resp = client
                     .read_sensor(self.auth_request(alia_proto::sensor::SensorRef {

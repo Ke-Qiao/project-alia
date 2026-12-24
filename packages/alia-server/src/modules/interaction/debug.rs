@@ -1,8 +1,5 @@
 use crate::channels::adapter::ChannelAdapter;
-use crate::{
-    modules::interaction::routing::RouteDecision,
-    providers::adapter::{ChatMessage, ToolCall, ToolDefinition, ToolResult},
-};
+use crate::providers::adapter::{ChatMessage, ToolCall, ToolDefinition, ToolResult};
 use serde_json::Value;
 
 pub(super) async fn log_channel_delivery_failure(
@@ -24,14 +21,6 @@ pub(super) async fn log_channel_delivery_failure(
         error = ?error,
         "channel delivery failure details"
     );
-}
-
-pub(super) fn route_decision_name(decision: &RouteDecision) -> &'static str {
-    match decision {
-        RouteDecision::Skill { .. } => "skill",
-        RouteDecision::MinorLlm { .. } => "minor_llm",
-        RouteDecision::MajorLlm { .. } => "major_llm",
-    }
 }
 
 pub(super) fn debug_component(
@@ -74,7 +63,7 @@ pub(super) fn debug_component_text(
             target: "alia_server::debug_output",
             component,
             event,
-            content = %preview_text(content, 120),
+            chars = content.chars().count(),
             "component text"
         );
         return;
@@ -87,14 +76,14 @@ pub(super) fn debug_component_text(
             event,
             channel_id,
             user_id,
-            content = %preview_text(content, 240),
+            chars = content.chars().count(),
             "component text"
         ),
         None => tracing::info!(
             target: "alia_server::debug_output",
             component,
             event,
-            content = %preview_text(content, 240),
+            chars = content.chars().count(),
             "component text"
         ),
     }
@@ -112,7 +101,7 @@ pub(super) fn debug_component_json(
             target: "alia_server::debug_output",
             component,
             event,
-            payload = %payload,
+            fields = payload.as_object().map_or(0, |object| object.len()),
             "component json"
         );
         return;
@@ -125,14 +114,14 @@ pub(super) fn debug_component_json(
             event,
             channel_id,
             user_id,
-            payload = %payload,
+            fields = payload.as_object().map_or(0, |object| object.len()),
             "component json"
         ),
         None => tracing::info!(
             target: "alia_server::debug_output",
             component,
             event,
-            payload = %payload,
+            fields = payload.as_object().map_or(0, |object| object.len()),
             "component json"
         ),
     }
@@ -176,44 +165,6 @@ pub(super) fn debug_component_audio(
     }
 }
 
-pub(super) fn debug_component_route(
-    enabled: bool,
-    component: &'static str,
-    event: &'static str,
-    decision: &'static str,
-    channel: Option<(&str, &str)>,
-) {
-    if !enabled {
-        tracing::debug!(
-            target: "alia_server::debug_output",
-            component,
-            event,
-            decision,
-            "component route"
-        );
-        return;
-    }
-
-    match channel {
-        Some((channel_id, user_id)) => tracing::info!(
-            target: "alia_server::debug_output",
-            component,
-            event,
-            channel_id,
-            user_id,
-            decision,
-            "component route"
-        ),
-        None => tracing::info!(
-            target: "alia_server::debug_output",
-            component,
-            event,
-            decision,
-            "component route"
-        ),
-    }
-}
-
 pub(super) fn debug_component_llm_call(
     enabled: bool,
     component: &'static str,
@@ -229,7 +180,6 @@ pub(super) fn debug_component_llm_call(
             event,
             route,
             messages = messages.len(),
-            prompt = %last_user_message_preview(messages),
             "component LLM call"
         );
         return;
@@ -244,7 +194,6 @@ pub(super) fn debug_component_llm_call(
             channel_id,
             user_id,
             messages = messages.len(),
-            prompt = %last_user_message_preview(messages),
             "component LLM call"
         ),
         None => tracing::info!(
@@ -253,7 +202,6 @@ pub(super) fn debug_component_llm_call(
             event,
             route,
             messages = messages.len(),
-            prompt = %last_user_message_preview(messages),
             "component LLM call"
         ),
     }
@@ -368,7 +316,6 @@ pub(super) fn debug_component_tool_result(
             event = "result",
             tool = tool_name,
             success = result.success,
-            display = %result.display.as_deref().unwrap_or(""),
             "component tool result"
         );
         return;
@@ -383,7 +330,6 @@ pub(super) fn debug_component_tool_result(
             user_id,
             tool = tool_name,
             success = result.success,
-            display = %result.display.as_deref().unwrap_or(""),
             "component tool result"
         ),
         None => tracing::info!(
@@ -392,7 +338,6 @@ pub(super) fn debug_component_tool_result(
             event = "result",
             tool = tool_name,
             success = result.success,
-            display = %result.display.as_deref().unwrap_or(""),
             "component tool result"
         ),
     }
@@ -409,7 +354,6 @@ pub(super) fn debug_component_stream_chunk(
             component = "llm",
             event = "stream_chunk",
             chars = chunk.chars().count(),
-            content = %preview_text(chunk, 80),
             "component stream chunk"
         );
         return;
@@ -423,7 +367,6 @@ pub(super) fn debug_component_stream_chunk(
             channel_id,
             user_id,
             chars = chunk.chars().count(),
-            content = %preview_text(chunk, 80),
             "component stream chunk"
         ),
         None => tracing::debug!(
@@ -431,28 +374,7 @@ pub(super) fn debug_component_stream_chunk(
             component = "llm",
             event = "stream_chunk",
             chars = chunk.chars().count(),
-            content = %preview_text(chunk, 80),
             "component stream chunk"
         ),
-    }
-}
-
-fn last_user_message_preview(messages: &[ChatMessage]) -> String {
-    messages
-        .iter()
-        .rev()
-        .find(|message| message.role == "user")
-        .map(|message| preview_text(&message.content, 180))
-        .unwrap_or_else(|| "<no user message>".to_string())
-}
-
-fn preview_text(value: &str, max_chars: usize) -> String {
-    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = normalized.chars();
-    let preview = chars.by_ref().take(max_chars).collect::<String>();
-    if chars.next().is_some() {
-        format!("{preview}...")
-    } else {
-        preview
     }
 }

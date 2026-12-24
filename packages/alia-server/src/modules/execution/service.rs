@@ -16,13 +16,84 @@ use super::types::*;
 use crate::config::ToolsSection;
 use crate::modules::platform::lifecycle::ModuleHealth;
 use crate::providers::adapter::{
-    PreparedTool, ToolCall, ToolContext, ToolDefinition, ToolRegistry, ToolResult,
+    PreparedTool, ToolCall, ToolContext, ToolDefinition, ToolPresentation, ToolRegistry, ToolResult,
 };
 
 const SUBMISSION_DEADLINE: Duration = Duration::from_secs(5);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
+const RECEIPT_DEADLINE: Duration = Duration::from_secs(10);
 const CANCELLATION_DEADLINE: Duration = Duration::from_secs(2);
 const CANCELLATION_CONCURRENCY: usize = 8;
+
+/// The host pins the effective catalog before displaying any tool. The SQL
+/// policy and actual registered executor are both rechecked at submission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolPermit {
+    pub(crate) definition: ToolDefinition,
+    pub(crate) independent_read: bool,
+    pub(crate) target_check: Option<crate::tools::entry::TargetCheck>,
+    owner: Uuid,
+    implementation: String,
+    policy: String,
+    catalog: String,
+}
+
+impl ToolPermit {
+    pub(super) fn matches(&self, record: &EffectRecord) -> bool {
+        self.owner == record.key.user_id
+            && self.definition.name == record.tool_name
+            && self.implementation == record.tool_digest
+            && self.policy == record.policy_digest
+            && self.catalog == record.catalog_digest
+    }
+
+    pub(crate) fn intent_key(&self, arguments: &Value) -> String {
+        digest(&json!([
+            self.owner,
+            self.implementation,
+            self.policy,
+            self.catalog,
+            arguments
+        ]))
+    }
+}
+
+#[async_trait::async_trait]
+pub trait ToolExecution: Send + Sync {
+    async fn catalog(
+        &self,
+        owner: Uuid,
+        offered: &[ToolDefinition],
+    ) -> ExecutionResult<HashMap<String, ToolPermit>>;
+
+    async fn invoke(
+        &self,
+        call: ToolCall,
+        ctx: &ToolContext,
+        expected: Option<&ToolPermit>,
+    ) -> ToolAdmission;
+
+    /// Only an execution owner can resolve a canonical native receipt.
+    async fn presentation(
+        &self,
+        _ctx: &ToolContext,
+        _permit: &ToolPermit,
+        _result: &ToolResult,
+        _images_allowed: bool,
+    ) -> ExecutionResult<ToolPresentation> {
+        Err(ExecutionError::Unauthorized(
+            "tool presentation is unavailable".into(),
+        ))
+    }
+
+    /// Observe one previously submitted intent. This port cannot approve,
+    /// resubmit, or replace it with a different invocation.
+    async fn wait_for_confirmation(
+        &self,
+        proposal: EffectRecord,
+        ctx: &ToolContext,
+    ) -> EffectRecord;
+}
 
 pub struct ExecutionService {
     pub(crate) repository: ExecutionRepository,
@@ -244,19 +315,34 @@ impl ExecutionService {
     }
 
     pub async fn submit(&self, call: ToolCall, ctx: &ToolContext) -> ExecutionResult<EffectRecord> {
-        tokio::time::timeout(SUBMISSION_DEADLINE, self.submit_before_deadline(call, ctx))
-            .await
-            .map_err(|_| {
-                ExecutionError::Database(DbErr::Custom(
-                    "execution admission deadline elapsed; outcome must be reconciled".into(),
-                ))
-            })?
+        self.submit_tracked(call, ctx, None, &mut None).await
+    }
+
+    async fn submit_tracked(
+        &self,
+        call: ToolCall,
+        ctx: &ToolContext,
+        expected: Option<&ToolPermit>,
+        submitted: &mut Option<SubmissionIdentity>,
+    ) -> ExecutionResult<EffectRecord> {
+        tokio::time::timeout(
+            SUBMISSION_DEADLINE,
+            self.submit_before_deadline(call, ctx, expected, submitted),
+        )
+        .await
+        .map_err(|_| {
+            ExecutionError::Database(DbErr::Custom(
+                "execution admission deadline elapsed; outcome must be reconciled".into(),
+            ))
+        })?
     }
 
     async fn submit_before_deadline(
         &self,
         call: ToolCall,
         ctx: &ToolContext,
+        expected: Option<&ToolPermit>,
+        submitted: &mut Option<SubmissionIdentity>,
     ) -> ExecutionResult<EffectRecord> {
         if self.stop.is_cancelled()
             || ctx
@@ -284,46 +370,61 @@ impl ExecutionService {
             .executor
             .authorize(ctx)
             .map_err(|e| ExecutionError::Unauthorized(e.to_string()))?;
+        let definition = prepared.executor.definition();
+        let implementation = implementation_digest(&prepared, &self.build_digest)?;
+        let policy = self.policy.read().await.clone();
+        let policy_digest = policy.digest();
+        if expected.is_some_and(|permit| {
+            permit.owner != ctx.user_id
+                || permit.definition != definition
+                || permit.implementation != implementation
+                || permit.policy != policy_digest
+        }) {
+            return Err(ExecutionError::VersionChanged);
+        }
         prepared
             .executor
             .validate(&call.arguments)
             .map_err(|e| ExecutionError::InvalidInput(e.to_string()))?;
-        let definition = prepared.executor.definition();
-        let policy = self.policy.read().await.clone();
         if !policy.allows(&definition) {
             return Err(ExecutionError::Unauthorized(
                 "plugin tools disabled by current policy".into(),
             ));
         }
+        prepared
+            .executor
+            .check_target(ctx, &call.arguments)
+            .await
+            .map_err(|_| ExecutionError::Unauthorized("tool target unavailable".into()))?;
         let effect = self
             .repository
-            .propose(NewEffect {
-                context_id: ctx.context_id,
-                key: EffectKey {
-                    user_id: ctx.user_id,
-                    request_id: ctx.request_id,
-                    invocation_key: ctx.invocation_key.clone(),
+            .propose_tracked(
+                NewEffect {
+                    context_id: ctx.context_id,
+                    key: EffectKey::from_context(ctx),
+                    model_call_id: call.call_id,
+                    source_received_at: ctx.source_received_at,
+                    source_event_id: ctx.source_event_id,
+                    source_privacy_epoch: ctx.source_privacy_epoch,
+                    source: ctx.source.clone(),
+                    conversation_id: ctx.conversation_id,
+                    channel_id: ctx.channel_id.clone(),
+                    tool_name: call.tool_name,
+                    arguments: call.arguments,
+                    tool_digest: implementation,
+                    policy_digest,
+                    requires_confirmation: policy.requires_confirmation(&definition),
+                    required_role: definition.required_role,
                 },
-                model_call_id: call.call_id,
-                source_received_at: ctx.source_received_at,
-                source_event_id: ctx.source_event_id,
-                source_privacy_epoch: ctx.source_privacy_epoch,
-                source: ctx.source.clone(),
-                conversation_id: ctx.conversation_id,
-                channel_id: ctx.channel_id.clone(),
-                tool_name: call.tool_name,
-                arguments: call.arguments,
-                tool_digest: implementation_digest(&prepared, &self.build_digest)?,
-                policy_digest: policy.digest(),
-                requires_confirmation: policy.requires_confirmation(&definition),
-                required_role: definition.required_role,
-            })
+                expected.map(|permit| permit.catalog.as_str()),
+                submitted,
+            )
             .await?;
         // Register before any approval/cancellation await. Dropping this
         // admission (including an uncertain COMMIT acknowledgement) cancels the
         // originating session and retains ownership until durable reconciliation.
         let mut admission_guard = None;
-        if !effect.requires_confirmation
+        if (!effect.requires_confirmation || expected.is_some())
             && matches!(
                 effect.status,
                 EffectStatus::Proposed | EffectStatus::Approved
@@ -393,52 +494,93 @@ impl ExecutionService {
     /// end before the worker; the durable operation remains queryable by effect_id.
     pub async fn execute(&self, call: ToolCall, ctx: &ToolContext) -> anyhow::Result<ToolResult> {
         let call_id = call.call_id.clone();
-        let mut effect = match self.submit(call, ctx).await {
-            Ok(effect) => effect,
-            Err(error) => return Ok(error_result(call_id, &error)),
-        };
-        let until = tokio::time::Instant::now() + Duration::from_secs(10);
-        while !effect.status.is_terminal() && effect.status != EffectStatus::Proposed {
-            let cancellation = async {
-                match &ctx.cancel {
-                    Some(token) => token.cancelled().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let wait = async {
-                tokio::select! {
-                    biased;
-                    _ = cancellation => {
-                        // The database serializes cancellation against claim. If
-                        // already dispatched, only the caller's wait ends.
-                        match self.repository.cancel(ctx.user_id, effect.effect_id).await {
-                            Ok(cancelled) => effect = cancelled,
-                            Err(ExecutionError::InvalidTransition(_)) => {
-                                effect = self.get(ctx.user_id, effect.effect_id).await?;
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
-                        self.forget_cancellation(effect.effect_id).await;
-                        Ok::<_, anyhow::Error>(true)
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        effect = self.get(ctx.user_id, effect.effect_id).await?;
-                        Ok(false)
-                    }
-                }
-            };
-            // Bound the database awaits inside polling/cancellation too. If
-            // an acknowledgement is unavailable, return the last observed
-            // fact and leave cancellation ownership available to the worker.
-            match tokio::time::timeout_at(until, wait).await {
-                Ok(Ok(false)) => {}
-                Ok(Ok(true)) | Err(_) => break,
-                Ok(Err(error)) => return Err(error),
-            }
+        Ok(self.invoke(call, ctx, None).await.into_tool_result(call_id))
+    }
+
+    async fn wait_for_execution(
+        &self,
+        mut effect: EffectRecord,
+        ctx: &ToolContext,
+    ) -> EffectRecord {
+        if effect.status.is_terminal() {
+            return effect;
         }
-        let mut result = effect_result(&effect);
-        result.call_id = call_id;
-        Ok(result)
+        let id = effect.effect_id;
+        let owner = ctx.user_id;
+        let until = tokio::time::Instant::now() + RECEIPT_DEADLINE;
+        let cancellation = async {
+            match &ctx.cancel {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        let wait = async {
+            let mut listener = self.repository.listen(id).await?;
+            loop {
+                // Subscribe first, then reconcile even if approval and
+                // completion both won the race against listener startup.
+                let observed = self.get(owner, id).await?;
+                anyhow::ensure!(
+                    observed.key == effect.key
+                        && observed.intent_digest == effect.intent_digest
+                        && observed.context_id == effect.context_id
+                        && observed.model_call_id == effect.model_call_id,
+                    "execution changed while awaiting its receipt"
+                );
+                effect = observed;
+                if effect.status.is_terminal() {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                // None indicates a reconnect. Re-read the durable fact
+                // before sleeping again, without resetting the deadline.
+                listener.try_recv().await?;
+            }
+        };
+        let cancelled = tokio::select! {
+            biased;
+            _ = cancellation => true,
+            _ = tokio::time::timeout_at(until, wait) => false,
+        };
+        if cancelled {
+            // Serialize withdrawal with claim. A dispatched effect remains
+            // owned by its worker, even if this caller can no longer wait.
+            let withdraw = async {
+                let current = match self.repository.cancel(owner, id).await {
+                    Ok(record) => record,
+                    Err(ExecutionError::InvalidTransition(_)) => self.get(owner, id).await?,
+                    Err(error) => return Err(error),
+                };
+                self.forget_cancellation(id).await;
+                Ok::<_, ExecutionError>(current)
+            };
+            if let Ok(Ok(current)) = tokio::time::timeout_at(until, withdraw).await {
+                effect = current;
+            }
+        } else if effect.status == EffectStatus::Proposed || effect.status.is_terminal() {
+            // An unanswered proposal remains available to its owner. It
+            // cannot resume a native conversation after this observer ends.
+            self.forget_cancellation(id).await;
+        }
+        effect
+    }
+
+    /// Read-only reconciliation for a caller that retained a key and possibly a
+    /// candidate ID. A missing row can still be inside a committing transaction.
+    pub async fn inspect_submission(
+        &self,
+        key: &EffectKey,
+        candidate_id: Option<Uuid>,
+    ) -> ExecutionResult<Option<EffectRecord>> {
+        let lookup = async {
+            match candidate_id {
+                Some(id) => self.repository.get(key.user_id, id).await,
+                None => self.repository.get_by_key(key).await,
+            }
+        };
+        let observed = tokio::time::timeout(CANCELLATION_DEADLINE, lookup)
+            .await
+            .map_err(|_| DbErr::Custom("submission lookup deadline elapsed".into()))??;
+        Ok(observed.filter(|record| &record.key == key))
     }
 
     pub async fn get(&self, owner: Uuid, id: Uuid) -> ExecutionResult<EffectRecord> {
@@ -535,6 +677,154 @@ impl ExecutionService {
     }
 }
 
+#[async_trait::async_trait]
+impl ToolExecution for ExecutionService {
+    async fn presentation(
+        &self,
+        ctx: &ToolContext,
+        permit: &ToolPermit,
+        result: &ToolResult,
+        images_allowed: bool,
+    ) -> ExecutionResult<ToolPresentation> {
+        let current = self
+            .catalog(ctx.user_id, std::slice::from_ref(&permit.definition))
+            .await?;
+        if current.get(&permit.definition.name) != Some(permit) {
+            return Err(ExecutionError::VersionChanged);
+        }
+        self.repository
+            .presentation(ctx, permit, result, images_allowed)
+            .await
+    }
+
+    async fn catalog(
+        &self,
+        owner: Uuid,
+        offered: &[ToolDefinition],
+    ) -> ExecutionResult<HashMap<String, ToolPermit>> {
+        let _gate = self.catalog_gate.read().await;
+        let policy = self.policy.read().await.clone();
+        let policy_digest = policy.digest();
+        let mut visible = self.repository.visible_catalog(owner, offered).await?;
+        let mut permits = HashMap::new();
+        for definition in offered {
+            let Some((catalog, confirmation)) = visible.remove(&definition.name) else {
+                continue;
+            };
+            if !policy.allows(definition) {
+                continue;
+            }
+            let Some(prepared) = self
+                .raw
+                .resolve_executor(&definition.name)
+                .await
+                .map_err(|_| ExecutionError::VersionChanged)?
+            else {
+                continue;
+            };
+            if !prepared.executor.allows_user(owner)
+                || !prepared.executor.is_live()
+                || prepared.executor.definition() != *definition
+            {
+                continue;
+            }
+            permits.insert(
+                definition.name.clone(),
+                ToolPermit {
+                    target_check: prepared.executor.target_check(),
+                    independent_read: !confirmation
+                        && !policy.requires_confirmation(definition)
+                        && definition.source == "builtin"
+                        && matches!(
+                            prepared.executor.implementation_revision(),
+                            "alia.builtin.GetCurrentTime"
+                                | "alia.builtin.Calculate"
+                                | "alia.builtin.MemorySearch"
+                        ),
+                    definition: definition.clone(),
+                    owner,
+                    implementation: implementation_digest(&prepared, &self.build_digest)?,
+                    policy: policy_digest.clone(),
+                    catalog,
+                },
+            );
+        }
+        Ok(permits)
+    }
+
+    async fn invoke(
+        &self,
+        call: ToolCall,
+        ctx: &ToolContext,
+        expected: Option<&ToolPermit>,
+    ) -> ToolAdmission {
+        let mut submitted = None;
+        let result = self
+            .submit_tracked(call, ctx, expected, &mut submitted)
+            .await;
+        match (result, submitted) {
+            (Ok(effect), _) if effect.status == EffectStatus::Proposed => {
+                ToolAdmission::Recorded(effect)
+            }
+            (Ok(effect), _) => ToolAdmission::Recorded(self.wait_for_execution(effect, ctx).await),
+            (Err(ExecutionError::Database(_)), Some(identity)) => {
+                let key = EffectKey::from_context(ctx);
+                if let Ok(Some(effect)) = self
+                    .inspect_submission(&key, Some(identity.effect_id))
+                    .await
+                {
+                    if effect.intent_digest == identity.intent_digest {
+                        return ToolAdmission::Recorded(effect);
+                    }
+                    return ToolAdmission::Rejected(ExecutionError::IdempotencyConflict);
+                }
+                ToolAdmission::SubmissionUnconfirmed {
+                    key,
+                    effect_id: Some(identity.effect_id),
+                }
+            }
+            (Err(error), _) => ToolAdmission::Rejected(error),
+        }
+    }
+    async fn wait_for_confirmation(
+        &self,
+        proposal: EffectRecord,
+        ctx: &ToolContext,
+    ) -> EffectRecord {
+        if !proposal.requires_confirmation
+            || proposal.status != EffectStatus::Proposed
+            || proposal.key != EffectKey::from_context(ctx)
+            || proposal.context_id != ctx.context_id
+        {
+            return proposal;
+        }
+        self.wait_for_execution(proposal, ctx).await
+    }
+}
+
+impl ToolAdmission {
+    pub(crate) fn into_tool_result(self, call_id: String) -> ToolResult {
+        match self {
+            Self::Rejected(error) => error_result(call_id, &error),
+            Self::Recorded(effect) => ToolResult {
+                call_id,
+                ..effect_result(&effect)
+            },
+            Self::SubmissionUnconfirmed { key, effect_id } => {
+                let message = "Submission is unconfirmed. Check the original operation; do not submit it again.";
+                ToolResult {
+                    call_id,
+                    success: false,
+                    output: json!({"execution_status":"submission_unconfirmed", "key":key,
+                        "effect_id":effect_id, "message":message}),
+                    presentation: None,
+                    display: Some(message.into()),
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn implementation_digest(
     prepared: &PreparedTool,
     build_digest: &str,
@@ -585,7 +875,7 @@ pub(crate) fn effect_result(effect: &EffectRecord) -> ToolResult {
             None,
             "Execution outcome is unknown. Do not repeat the action; inspect its effect record.",
         ),
-        None if effect.status == EffectStatus::Proposed => (
+        None if effect.status == EffectStatus::Proposed && effect.requires_confirmation => (
             None,
             "Authenticated confirmation of this effect is required before execution.",
         ),
@@ -604,7 +894,7 @@ pub(crate) fn effect_result(effect: &EffectRecord) -> ToolResult {
         output: json!({
             "effect_id": effect.effect_id, "request_id": effect.key.request_id,
             "execution_status": effect.status, "intent_digest": effect.intent_digest,
-            "requires_confirmation": effect.status == EffectStatus::Proposed,
+            "requires_confirmation": effect.status == EffectStatus::Proposed && effect.requires_confirmation,
             "receipt": receipt, "message": message,
         }),
         display: Some(message.into()),
@@ -612,21 +902,18 @@ pub(crate) fn effect_result(effect: &EffectRecord) -> ToolResult {
 }
 
 pub(crate) fn error_result(call_id: String, error: &ExecutionError) -> ToolResult {
-    let code = match error {
-        ExecutionError::IdentityUnlinked => "identity_unlinked",
-        ExecutionError::Unauthorized(_) => "unauthorized",
-        ExecutionError::IdempotencyConflict => "idempotency_conflict",
-        ExecutionError::CapacityExceeded => "capacity_exceeded",
-        ExecutionError::VersionChanged => "version_changed",
-        ExecutionError::InvalidTransition(_) => "invalid_transition",
-        ExecutionError::InvalidInput(_) => "invalid_input",
-        _ => "execution_unavailable",
+    let code = error.public_code();
+    let message = match error {
+        ExecutionError::Database(_) | ExecutionError::Data(_) => {
+            "Execution service is unavailable.".into()
+        }
+        other => other.to_string(),
     };
     ToolResult {
         presentation: None,
         call_id,
         success: false,
-        output: json!({"error": code, "message": error.to_string()}),
-        display: Some(error.to_string()),
+        output: json!({"error": code, "message": message}),
+        display: Some(message),
     }
 }

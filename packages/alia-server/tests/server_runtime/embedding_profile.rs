@@ -1,4 +1,4 @@
-//! Settings transitions must make a new Memory vector space usable immediately.
+//! A drained restart must publish a complete vector space even with cache disabled.
 use super::*;
 use alia_server::{
     modules::memory::{MemoryNode, MemoryPatch, RetrievalOpts},
@@ -78,8 +78,23 @@ async fn assert_projection(
     assert_eq!(actual, vector(profile.dimensions));
 }
 
+pub(super) fn configure(f: &mut Fixture, endpoint: &str, model: &str, dimensions: usize) {
+    let d = &mut f.config.deployment;
+    d.embedding = Some("vectors".into());
+    d.profiles.insert("vectors".into(), serde_json::from_value(json!({
+        "provider":"index","model":model,"dimensions":dimensions,"kind":"embedding","combinations":[]
+    })).unwrap());
+    d.providers.insert(
+        "index".into(),
+        serde_json::from_value(json!({
+            "type":"openai","base_url":endpoint,"credential_env":""
+        }))
+        .unwrap(),
+    );
+}
+
 #[tokio::test]
-async fn cache_disabled_http_profile_switch_is_atomic_and_immediately_projects_memory() {
+async fn cache_disabled_profile_switch_is_atomic_and_immediately_projects_memory() {
     with_fixture(|mut f| async move {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -103,32 +118,14 @@ async fn cache_disabled_http_profile_switch_is_atomic_and_immediately_projects_m
             f.config.policies.cache.enabled = false;
             f.config.policies.cache.exact_match_enabled = false;
             f.config.policies.cache.semantic_match_enabled = false;
-            f.config.llm.roles.embedding = "embedding".into();
-            let configured = f.config.profiles.llm.get_mut("embedding").unwrap();
-            configured.model = "text-embedding-3-small".into();
-            configured.dimensions = Some(4);
-            let alia_server::config::LlmProviderProfileSection::OpenAi(configured) =
-                f.config.providers.llm.get_mut("openai").unwrap()
-            else {
-                panic!("OpenAI fixture")
-            };
-            configured.base_url = format!("{endpoint}/initial/v1");
-            configured.api_key = "local-embedding-fixture".into();
-
-            // Use the real builder and OpenAiEmbedding, with no test attach or
-            // Cache call that could pre-register the replacement descriptor.
-            let runtime = f.builder().build().await.unwrap();
-            let state = runtime.state().clone();
-            let stop = state.cancel_token.clone();
-            let _runtime_drop = stop.clone().drop_guard();
-            let url = format!("http://{}/api/v1/settings", runtime.http_addr());
-            let mut serving = tokio::spawn(runtime.run());
-            let assertions = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(25), async {
-                let (owner, admin) = delivery::account(&state, "admin").await;
+            configure(&mut f, &format!("{endpoint}/initial/v1"), "text-embedding-3-small", 4);
+            let first = f.builder().build().await.unwrap();
+            let state = first.state().clone();
+            let (owner, _) = delivery::account(&state, "admin").await;
                 let original_policy = state.modules.context.policy_store().current().await.unwrap();
                 assert!(!original_policy.policy.cache_enabled);
                 let original_profile = state.modules.embedding
-                    .preview_profile_settings(&Default::default()).await.unwrap().unwrap();
+                    .embedding_profile().await.unwrap().unwrap();
                 assert_eq!(original_profile.dimensions, 4);
                 let original_text = "walnut orchard planting preference";
                 let original_id = state.modules.memory.store(
@@ -136,38 +133,28 @@ async fn cache_disabled_http_profile_switch_is_atomic_and_immediately_projects_m
                 ).await.unwrap();
                 assert_projection(&state.db, &original_id, &original_profile, 1, original_text).await;
 
-                let patch = std::collections::BTreeMap::from([
-                    ("core.profiles.llm.embedding.model".into(), json!("text-embedding-3-large")),
-                    ("core.profiles.llm.embedding.dimensions".into(), json!(6)),
-                    ("core.providers.llm.openai.base_url".into(), json!(format!("{endpoint}/replacement/v1"))),
-                ]);
-                let next_profile = state.modules.embedding.preview_profile_settings(&patch)
-                    .await.unwrap().unwrap();
+                first.shutdown().await.unwrap();
+                f.config.deployment.version += 1;
+                configure(&mut f, &format!("{endpoint}/replacement/v1"), "text-embedding-3-large", 6);
+                let next_profile = alia_server::bootstrap::factory::create_embedding(&f.config.deployment).unwrap()
+                    .embedding_profile().await.unwrap().unwrap();
                 let next_id = next_profile.id().unwrap();
                 assert_ne!(next_id, original_profile.id().unwrap());
                 assert_eq!(descriptor_count(&state.db, &next_id).await, 0);
-                let client = skills::client();
-
                 state.db.execute_unprepared(
                     "CREATE FUNCTION reject_profile_policy_update() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected embedding policy failure'; END; $$; CREATE TRIGGER reject_profile_policy_update BEFORE UPDATE ON context_policy FOR EACH ROW EXECUTE FUNCTION reject_profile_policy_update()"
                 ).await.unwrap();
-                let failed = client.patch(&url).bearer_auth(&admin).json(&patch).send().await.unwrap();
-                assert!(failed.status().is_server_error(), "{}", failed.status());
+                assert!(f.builder().build().await.is_err(), "failed policy commit cannot start serving");
                 let unchanged = state.modules.context.policy_store().current().await.unwrap();
                 assert_eq!(unchanged.version, original_policy.version);
                 assert_eq!(unchanged.policy, original_policy.policy);
                 assert_eq!(descriptor_count(&state.db, &next_id).await, 0, "failed policy CAS must roll back its descriptor insert");
-                assert_eq!(state.modules.embedding.preview_profile_settings(&Default::default()).await.unwrap(), Some(original_profile.clone()));
-                assert_eq!(state.settings.get("core.profiles.llm.embedding.model").await, Some(json!(original_profile.model)));
+                assert_eq!(state.modules.embedding.embedding_profile().await.unwrap(), Some(original_profile.clone()));
                 assert!(requests.lock().await.iter().all(|r| r["endpoint"] == "initial"));
                 state.db.execute_unprepared("DROP TRIGGER reject_profile_policy_update ON context_policy; DROP FUNCTION reject_profile_policy_update()").await.unwrap();
 
-                let response = client.patch(&url).bearer_auth(&admin).json(&patch).send().await.unwrap();
-                let status = response.status();
-                let body: Value = response.json().await.unwrap();
-                assert_eq!(status, 200, "{body}");
-                assert_eq!(body["success"], true, "{body}");
-                assert_eq!(body["errors"], json!([]));
+                let runtime = f.builder().build().await.unwrap();
+                let state = runtime.state().clone();
                 let current = state.modules.context.policy_store().current().await.unwrap();
                 assert_eq!(current.version, original_policy.version + 1);
                 assert!(!current.policy.cache_enabled);
@@ -176,7 +163,7 @@ async fn cache_disabled_http_profile_switch_is_atomic_and_immediately_projects_m
                 let descriptor = state.db.query_one(sql("SELECT request_descriptor FROM embedding_profiles WHERE id=$1", vec![next_id.clone().into()]))
                     .await.unwrap().unwrap().try_get::<Value>("", "request_descriptor").unwrap();
                 assert_eq!(descriptor, serde_json::to_value(&next_profile).unwrap());
-                assert_eq!(state.modules.embedding.preview_profile_settings(&Default::default()).await.unwrap(), Some(next_profile.clone()));
+                assert_eq!(state.modules.embedding.embedding_profile().await.unwrap(), Some(next_profile.clone()));
 
                 let stored_text = "maple grove compass collection";
                 let stored_id = state.modules.memory.store(owner, MemoryNode::new("core", "fact", stored_text, 0.9)).await.unwrap();
@@ -205,19 +192,8 @@ async fn cache_disabled_http_profile_switch_is_atomic_and_immediately_projects_m
                 let cached: i64 = state.db.query_one(sql("SELECT count(*) AS n FROM llm_cache", vec![]))
                     .await.unwrap().unwrap().try_get("", "n").unwrap();
                 assert_eq!(cached, 0);
-            })).catch_unwind().await;
-            stop.cancel();
-            let joined = tokio::time::timeout(Duration::from_secs(5), &mut serving).await;
-            if joined.is_err() {
-                serving.abort();
-                let _ = serving.await;
-            }
-            joined.expect("runtime must join").unwrap().unwrap();
-            match assertions {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => panic!("embedding HTTP assertions exceeded deadline"),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
+                drop(observed);
+                runtime.shutdown().await.unwrap();
         }).catch_unwind().await;
         provider_stop.cancel();
         let joined = tokio::time::timeout(Duration::from_secs(5), &mut provider).await;
@@ -229,5 +205,43 @@ async fn cache_disabled_http_profile_switch_is_atomic_and_immediately_projects_m
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }
+    }).await;
+}
+
+#[cfg(feature = "embed-openai")]
+#[tokio::test]
+async fn first_descriptor_failure_rolls_back_both_pins_and_retry_starts_at_version_one() {
+    with_fixture(|mut f| async move {
+        alia_server::modules::platform::migrations::run(&f.db).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        configure(&mut f, &endpoint, "fixture-embedding", 4);
+        let profile = alia_server::bootstrap::factory::create_embedding(&f.config.deployment)
+            .unwrap().embedding_profile().await.unwrap().unwrap();
+        let id = profile.id().unwrap();
+        f.db.execute_unprepared(
+            "CREATE FUNCTION reject_first_descriptor() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected first descriptor failure'; END; $$;
+            CREATE TRIGGER reject_first_descriptor BEFORE INSERT ON embedding_profiles FOR EACH ROW EXECUTE FUNCTION reject_first_descriptor()"
+        ).await.unwrap();
+
+        let error = f.builder().build().await.err().expect("descriptor failure must prevent startup");
+        assert!(format!("{error:#}").contains("injected first descriptor failure"));
+        assert_eq!(descriptor_count(&f.db, &id).await, 0);
+        let rows: i64 = f.db.query_one(sql("SELECT count(*) AS n FROM context_policy", vec![]))
+            .await.unwrap().unwrap().try_get("", "n").unwrap();
+        assert_eq!(rows, 0, "a failed first boot must not leave dangling pins");
+        f.db.execute_unprepared("DROP TRIGGER reject_first_descriptor ON embedding_profiles; DROP FUNCTION reject_first_descriptor()").await.unwrap();
+
+        let runtime = f.builder().build().await.unwrap();
+        let snapshot = runtime.state().modules.context.policy_store().current().await.unwrap();
+        runtime.shutdown().await.unwrap();
+        assert_eq!(snapshot.version, 1);
+        assert_eq!(snapshot.policy.active_embedding_profile.as_deref(), Some(id.as_str()));
+        assert_eq!(snapshot.policy.cache_embedding_profile_id.as_deref(), Some(id.as_str()));
+        assert_eq!(descriptor_count(&f.db, &id).await, 1);
+        assert_eq!(
+            listener.into_std().unwrap().accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }).await;
 }

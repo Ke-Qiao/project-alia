@@ -1,5 +1,0 @@
-[providers.llm.gemini]
-type = "gemini"
-api_key = ""
-base_url = "https://generativelanguage.googleapis.com/v1beta"
-health_probe_enabled = false

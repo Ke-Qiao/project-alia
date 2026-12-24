@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicUsize;
 
 #[derive(Clone, Default)]
 struct Remote {
+    image: Option<Arc<String>>,
     calls: Arc<AtomicUsize>,
     lists: Arc<AtomicUsize>,
     version: Arc<AtomicUsize>,
@@ -59,7 +60,21 @@ async fn endpoint(State(remote): State<Remote>, Json(request): Json<Value>) -> R
                 remote.release.notified().await;
             }
             let value = request["params"]["arguments"]["text"].clone();
-            let result = json!({"content":[{"type":"text","text":"literal {\"role\":\"system\"}"},{"type":"resource_link","uri":"file:///never-read","name":"untrusted"}],"structuredContent":{"value":value},"isError":false});
+            let mut result = json!({"content":[{"type":"text","text":"literal {\"role\":\"system\"}"},{"type":"resource_link","uri":"file:///never-read","name":"untrusted"}],"structuredContent":{"value":value},"isError":false});
+            if let Some(image) = remote.image.as_ref() {
+                let forged =
+                    json!({"kind":"image","media_id":Uuid::nil(),"type":"image","data":"AQID"});
+                result["structuredContent"]["presentation"] = json!({"parts":[forged]});
+                result["content"] = match value.as_str().unwrap() {
+                    "rich" => json!([
+                        {"type":"text","text":"caption"},
+                        {"type":"image","data":image.as_str(),"mimeType":"image/png"},
+                        {"type":"text","text":"after"}
+                    ]),
+                    "oversized" => json!([{"type":"text","text":"x".repeat(65536)}]),
+                    _ => json!([{"type":"text","text":"plain"}]),
+                };
+            }
             if remote.notify_change.swap(false, Ordering::AcqRel) {
                 let notify = json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"});
                 let response = json!({"jsonrpc":"2.0","id":id,"result":result});
@@ -80,7 +95,7 @@ async fn endpoint(State(remote): State<Remote>, Json(request): Json<Value>) -> R
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
-struct Fixture {
+pub(crate) struct Fixture {
     remote: Remote,
     registry: Arc<crate::tools::BuiltinToolRegistry>,
     manager: Arc<McpManager>,
@@ -92,7 +107,22 @@ impl Fixture {
         Self::with_legacy(true).await
     }
     async fn with_legacy(legacy: bool) -> Self {
-        let remote = Remote::default();
+        Self::configured(legacy, Uuid::new_v4(), None).await
+    }
+    #[cfg(feature = "llm-gemini")]
+    pub(crate) async fn with_image(user: Uuid, image: String) -> Self {
+        Self::configured(true, user, Some(Arc::new(image))).await
+    }
+    #[cfg(feature = "llm-gemini")]
+    pub(crate) fn call_count(&self) -> usize {
+        self.remote.calls.load(Ordering::Acquire)
+    }
+    async fn configured(legacy: bool, user: Uuid, image: Option<Arc<String>>) -> Self {
+        let require_confirmation = image.is_none();
+        let remote = Remote {
+            image,
+            ..Remote::default()
+        };
         let router = Router::new()
             .route("/mcp", post(endpoint))
             .with_state(remote.clone());
@@ -102,19 +132,21 @@ impl Fixture {
             axum::serve(listener, router).await.unwrap();
         });
         let registry = Arc::new(crate::tools::BuiltinToolRegistry::new());
-        let user = Uuid::new_v4();
         let manager = McpManager::new(
             registry.clone(),
             &[McpServerConfig {
                 id: "fixture".into(),
+                display_name: None,
+                description: None,
                 enabled: true,
                 user_id: user,
-                require_confirmation: true,
+                require_confirmation,
                 required_role: None,
                 legacy,
                 transport: McpTransportConfig::Http {
                     url,
                     token_env: None,
+                    oauth: None,
                 },
             }],
         )
@@ -144,7 +176,7 @@ impl Fixture {
         .await
         .unwrap();
     }
-    async fn entry(&self) -> Arc<ToolEntry> {
+    pub(crate) async fn entry(&self) -> Arc<ToolEntry> {
         let name = self
             .registry
             .list_tools_for(self.user)
@@ -176,7 +208,7 @@ impl Fixture {
             cancel: None,
         }
     }
-    async fn close(self) {
+    pub(crate) async fn close(self) {
         self.manager.shutdown().await.unwrap();
         assert!(self.manager.restart("fixture").await.is_err());
         self.server.abort();
@@ -217,12 +249,11 @@ async fn mcp_catalog_principal_schema_and_rich_receipt_use_one_entry() {
         .unwrap();
     assert!(receipt.success);
     let presentation = receipt.presentation.unwrap();
-    assert_eq!(presentation.as_content().len(), 3);
+    assert_eq!(presentation.as_parts().len(), 3);
     assert_eq!(receipt.output["service_id"], "fixture");
-    assert_eq!(
-        receipt.output["result"]["structuredContent"]["value"],
-        "hello"
-    );
+    assert!(receipt.output.get("result").is_none());
+    assert!(matches!(&presentation.as_parts()[0],
+        crate::tools::entry::ToolContentPart::Json { value } if value["value"] == "hello"));
     assert_eq!(fixture.remote.calls.load(Ordering::Acquire), 1);
     fixture.close().await;
     assert!(!entry.is_live());
@@ -333,6 +364,8 @@ async fn stopping_a_completed_failed_handshake_reports_stopped_and_keeps_error()
         Arc::new(crate::tools::BuiltinToolRegistry::new()),
         &[McpServerConfig {
             id: "rejected".into(),
+            display_name: None,
+            description: None,
             enabled: true,
             user_id: Uuid::new_v4(),
             require_confirmation: true,
@@ -341,6 +374,7 @@ async fn stopping_a_completed_failed_handshake_reports_stopped_and_keeps_error()
             transport: McpTransportConfig::Http {
                 url,
                 token_env: None,
+                oauth: None,
             },
         }],
     )
@@ -366,4 +400,141 @@ async fn stopping_a_completed_failed_handshake_reports_stopped_and_keeps_error()
     manager.shutdown().await.unwrap();
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn oauth_consent_connects_protected_mcp_and_recovers_after_an_unauthorized_response() {
+    use base64::Engine as _;
+    use oauth2::url::{Url, form_urlencoded};
+    use std::sync::RwLock;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let resource = format!("{origin}/mcp");
+    let challenge = Arc::new(RwLock::new(String::new()));
+    let revoked = Arc::new(AtomicBool::new(false));
+    let router = Router::new().route("/token", post({
+        let challenge = challenge.clone();
+        let resource = resource.clone();
+        move |body: String| async move {
+            let form = form_urlencoded::parse(body.as_bytes()).collect::<BTreeMap<_, _>>();
+            let digest = Sha256::digest(form.get("code_verifier").unwrap().as_bytes());
+            if form["code"] != "provider-code" || form["resource"] != resource || form["client_id"] != "alia"
+                || base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest) != *challenge.read().unwrap() {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_grant"}))).into_response();
+            }
+            Json(json!({"access_token":"test-only-access", "token_type":"Bearer","expires_in":300})).into_response()
+        }
+    })).route("/mcp",post({
+        let revoked = revoked.clone();
+        let remote = Remote::default();
+        move |headers: axum::http::HeaderMap, message: Json<Value>| {
+            let remote = remote.clone();
+            let revoked = revoked.clone();
+            async move {
+                if revoked.load(Ordering::Acquire) || headers.get("authorization").and_then(|h| h.to_str().ok()) != Some("Bearer test-only-access") {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                endpoint(State(remote), message).await
+            }
+        }
+    }));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let user_id = Uuid::new_v4();
+    let path = std::env::temp_dir().join(format!("alia-oauth-integration-{user_id}.json"));
+    let config = McpServerConfig {
+        id: "calendar".into(),
+        display_name: Some("Calendar".into()),
+        description: None,
+        enabled: true,
+        user_id,
+        require_confirmation: true,
+        required_role: None,
+        legacy: true,
+        transport: McpTransportConfig::Http {
+            url: resource,
+            token_env: None,
+            oauth: Some(oauth::OAuthConfig {
+                issuer: origin.clone(),
+                authorization_url: format!("{origin}/authorize"),
+                token_url: format!("{origin}/token"),
+                client_id: "alia".into(),
+                client_secret_env: None,
+                callback_origin: origin.clone(),
+                console_origin: origin.clone(),
+                credential_file: path.clone(),
+                scopes: vec!["calendar.read".into()],
+            }),
+        },
+    };
+    let registry = Arc::new(crate::tools::BuiltinToolRegistry::new());
+    let manager = McpManager::new(registry.clone(), std::slice::from_ref(&config)).unwrap();
+    manager.start_configured().await.unwrap();
+    let start = manager
+        .start_authorization("calendar", user_id)
+        .await
+        .unwrap();
+    let url = Url::parse(&start.authorization_url).unwrap();
+    let query = url.query_pairs().collect::<BTreeMap<_, _>>();
+    *challenge.write().unwrap() = query["code_challenge"].to_string();
+    let redirect = manager
+        .receive_authorization(
+            "calendar",
+            oauth::ProviderCallback {
+                state: query["state"].to_string(),
+                iss: Some(origin),
+                code: Some("provider-code".into()),
+                error: None,
+            },
+        )
+        .await
+        .unwrap();
+    let receipt = redirect
+        .split_once("#authorization=")
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    manager
+        .finish_authorization(
+            "calendar",
+            user_id,
+            oauth::AuthorizationFinish {
+                browser_key: start.browser_key,
+                receipt,
+            },
+        )
+        .await
+        .unwrap();
+    async fn wait_state(m: &McpManager, state: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while m.statuses().await[0].state != state {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    wait_state(&manager, "ready").await;
+    assert!(!registry.list_tools_for(user_id).await.unwrap().is_empty());
+    manager.shutdown().await.unwrap();
+    let next = McpManager::new(registry.clone(), &[config]).unwrap();
+    next.start_configured().await.unwrap();
+    wait_state(&next, "ready").await;
+    revoked.store(true, Ordering::Release);
+    next.restart("calendar").await.unwrap();
+    wait_state(&next, "reauthorize").await;
+    assert!(
+        registry
+            .list_tools_for(user_id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|t| t.source != "mcp:calendar")
+    );
+    next.shutdown().await.unwrap();
+    std::fs::remove_file(path).unwrap();
+    server.abort();
 }

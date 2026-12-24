@@ -53,7 +53,7 @@ function createTab(host, storage, runExclusive) {
     calls.refresh += 1;
     return api(host.fetch, 'POST', '/api/v1/auth/refresh', { body: { refresh_token: refreshToken } });
   }, runExclusive);
-  const authFetch = createAuthFetch(refreshAccessToken, host.fetch);
+  const authFetch = createAuthFetch(refreshAccessToken, store, host.fetch);
 
   return {
     store,
@@ -309,4 +309,166 @@ test('non-Alia and malformed errors cannot invent a field-level reason', () => {
   } }, response);
   assert.equal(structured.reason, 'email_already_registered');
   assert.equal(describeApiError(structured, ORIGIN), 'A different display message');
+});
+
+test('web chat saves owned history and replays the same send exactly once after reload', async () => {
+  let saved = null;
+  const open = () => createMockHost(mockDataset, { origin: ORIGIN, persistence: { load: () => structuredClone(saved), save(state) { saved = structuredClone(state); } } });
+  const host = open();
+  const member = mockDataset.accounts[1];
+  const { access_token: token } = await api(host.fetch, 'POST', '/api/v1/auth/login', { body: { email: member.user.email, password: member.password } });
+  const { access_token: adminToken } = await api(host.fetch, 'POST', '/api/v1/auth/login', { body: { email: admin.user.email, password: admin.password } });
+  const base = '/api/v1/conversations';
+  const created = await api(host.fetch, 'POST', base, { token, body: { title: '阅读计划' } });
+  const path = `${base}/${created.id}/messages`;
+  const body = { parts: [{ type: 'text', text: '下次继续' }], request_id: crypto.randomUUID() };
+  await assert.rejects(api(host.fetch, 'POST', path, { token: adminToken, body }), error => error.status === 403);
+  const reply = await api(host.fetch, 'POST', path, { token, body });
+  const reopened = open();
+  const replay = await api(reopened.fetch, 'POST', path, { token, body });
+  assert.equal(replay.id, reply.id);
+  const messages = await api(reopened.fetch, 'GET', path, { token });
+  assert.deepEqual(messages.map(item => item.role), ['user', 'assistant']);
+  assert.equal(messages[0].request_id, body.request_id);
+  assert.equal(messages[0].id, reply.source_event_id);
+  assert.notEqual(messages[0].id, body.request_id);
+  assert.deepEqual(messages[0].parts, body.parts);
+  assert.deepEqual((await api(reopened.fetch, 'GET', base, { token })).map(item => item.id), [created.id]);
+  await assert.rejects(api(reopened.fetch, 'POST', path, { token, body: { ...body, parts: [{ type: 'text', text: '另一条' }] } }), error => error.status === 409);
+  await assert.rejects(api(reopened.fetch, 'POST', path, { token, body: { ...body, content: 'old' } }), error => error.status === 422);
+  const media = `${base}/${created.id}/media`;
+  const headers = { Authorization: `Bearer ${token}` };
+  const upload = async (type, bytes, query = '') => {
+    const response = await reopened.fetch(ORIGIN + media + query, {
+      method: 'POST', headers: { ...headers, 'Content-Type': type }, body: bytes
+    });
+    assert.equal(response.status, 201);
+    const receipt = await response.json();
+    assert.equal(receipt.size, bytes.length);
+    assert.equal(receipt.mime_type, type);
+    return { type: 'media', media_id: receipt.media_id };
+  };
+  const pdf = await upload('application/pdf', '%PDF-synthetic');
+  const only = { request_id: crypto.randomUUID(), parts: [pdf] };
+  await api(reopened.fetch, 'POST', path, { token, body: only });
+  const document = { type: 'document', media_id: pdf.media_id, mime_type: 'application/pdf', available: true, derived: false, start_page: null, end_page: null };
+  assert.deepEqual((await api(reopened.fetch, 'GET', path, { token }))[2].parts, [document]);
+  assert.equal(JSON.stringify(saved).includes('%PDF-synthetic'), false);
+  const changed = { ...only, parts: [await upload('application/pdf', '%PDF-modified')] };
+  await assert.rejects(api(reopened.fetch, 'POST', path, { token, body: changed }), error => error.status === 409);
+  const scoped = { ...only, parts: [{ ...pdf, start_page: 1 }] };
+  await assert.rejects(api(reopened.fetch, 'POST', path, { token, body: scoped }), error => error.status === 409);
+  const audio = { ...await upload('audio/wav', 'RIFF-synthetic'), start_ms: 10, end_ms: 20 };
+  const space = { type: 'text', text: '   ' };
+  const selection = { request_id: crypto.randomUUID(), parts: [audio, space, ...scoped.parts, audio] };
+  const selected = await api(reopened.fetch, 'POST', path, { token, body: selection });
+  assert.equal((await api(reopened.fetch, 'POST', path, { token, body: selection })).id, selected.id);
+  const sound = { type: 'audio', media_id: audio.media_id, mime_type: 'audio/wav', available: true, derived: true, start_ms: 10, end_ms: 20 };
+  assert.deepEqual((await api(reopened.fetch, 'GET', path, { token }))[4].parts, [
+    sound, space, { ...document, derived: true, start_page: 1 }, sound
+  ]);
+  assert.equal(JSON.stringify(saved).includes('RIFF-synthetic'), false);
+  const interval = { ...selection, parts: [{ ...audio, end_ms: 21 }, space, ...scoped.parts, audio] };
+  await assert.rejects(api(reopened.fetch, 'POST', path, { token, body: interval }), error => error.status === 409);
+  const reordered = { ...selection, parts: [audio, ...scoped.parts, space, audio] };
+  await assert.rejects(api(reopened.fetch, 'POST', path, { token, body: reordered }), error => error.status === 409);
+  const unsupported = [{ ...await upload('audio/mpeg', 'MP3-synthetic'), start_ms: 1 }, { ...audio, end_ms: 10 }, { ...pdf, start_page: 0 }, { ...pdf, sheet: 'test' }, space];
+  await Promise.all(unsupported.map(part => assert.rejects(
+    api(reopened.fetch, 'POST', path, { token, body: { parts: [part], request_id: crypto.randomUUID() } }), error => error.status === 400
+  )));
+  await Promise.all([{ data: 'inline' }, { url: 'https://invalid.test' }, { role: 'tool' }, { mime_type: 'image/png' }].map(async extra => {
+    await assert.rejects(api(reopened.fetch, 'POST', path, { token, body: { ...only, parts: [{ ...pdf, ...extra }] } }), error => error.status === 422);
+  }));
+  const original = ORIGIN + media + '/' + pdf.media_id;
+  assert.equal((await reopened.fetch(original, { headers: { Authorization: `Bearer ${adminToken}` } })).status, 403);
+  assert.equal(await (await reopened.fetch(original, { headers })).text(), '%PDF-synthetic');
+  const preview = await upload('image/png', 'synthetic', '?preview_only=true');
+  const denied = { request_id: crypto.randomUUID(), parts: [preview] };
+  await assert.rejects(api(reopened.fetch, 'POST', path, { token, body: denied }), error => error.status === 403);
+  assert.equal((await reopened.fetch(original, { method: 'DELETE', headers })).status, 204);
+  assert.equal((await reopened.fetch(original, { headers })).status, 403);
+  await assert.rejects(api(reopened.fetch, 'POST', path, { token, body: only }), error => error.status === 403);
+  assert.deepEqual((await api(reopened.fetch, 'GET', path, { token }))[2].parts, [{ ...document, available: false }]);
+  const another = await api(reopened.fetch, 'POST', base, { token, body: {} });
+  await assert.rejects(api(reopened.fetch, 'POST', `${base}/${another.id}/messages`, { token, body: changed }), error => error.status === 403);
+  const fresh = await api(reopened.fetch, 'POST', `${base}/${another.id}/messages`, { token, body });
+  assert.notEqual(fresh.id, reply.id);
+  await assert.rejects(api(reopened.fetch, 'POST', `${base}/c-52b9e1/messages`, { token: adminToken, body }), error => error.status === 400);
+});
+
+test('a delayed 401 must not replay a request as the next account in another tab', async () => {
+  const host = createMockHost(mockDataset, { origin: ORIGIN });
+  const storage = memoryStorage();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let reads = 0;
+  const first = createTab({
+    async fetch(request, init) {
+      const url = typeof request === 'string' ? request : request.url;
+      if (url.endsWith('/users/me')) {
+        reads += 1;
+        if (reads === 1) {
+          started.resolve();
+          await release.promise;
+          return Response.json({ error: { code: 'AUTH_INVALID_CREDENTIALS' } }, { status: 401 });
+        }
+      }
+      return host.fetch(request, init);
+    }
+  }, storage);
+  const second = createTab(host, storage);
+  await first.signIn();
+  const pending = first.me();
+  await started.promise;
+  const member = mockDataset.accounts[1];
+  await second.signIn(member.user.email, member.password);
+  release.resolve();
+  await assert.rejects(pending, error => error.status === 401);
+  assert.equal(reads, 1);
+  assert.equal(first.store.get().user.id, member.user.id);
+  assert.equal((await second.me()).id, member.user.id);
+});
+
+test('a bearer refresh preserves the binary upload, and expiry prevents both preview and replay', async () => {
+  let now = Date.now();
+  const host = createMockHost(mockDataset, { origin: ORIGIN, now: () => now });
+  const tab = createTab(host, memoryStorage());
+  await tab.signIn();
+  const token = tab.store.get().accessToken;
+  const base = '/api/v1/conversations';
+  const created = await api(host.fetch, 'POST', base, { token, body: {} });
+  const media = `${ORIGIN}${base}/${created.id}/media`;
+  const payload = new Uint8Array([0, 255, 127, 128, 5, 0]);
+  const send = createAuthFetch(createTokenRefresher(tab.store, refreshToken => api(host.fetch, 'POST', '/api/v1/auth/refresh', {
+    body: { refresh_token: refreshToken }
+  })), tab.store, host.fetch);
+  host.controls.expireAccessTokens();
+  const response = await send(media, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'audio/wav' },
+    body: new File([payload], 'sample.wav', { type: 'audio/wav' })
+  });
+  assert.equal(response.status, 201);
+  const current = tab.store.get().accessToken;
+  assert.ok(current !== token);
+  const headers = { Authorization: `Bearer ${current}` };
+  const { media_id: mediaId, size } = await response.json();
+  assert.equal(size, payload.byteLength);
+  const preview = () => send(`${media}/${mediaId}`, { headers });
+  const read = await preview();
+  assert.equal(read.headers.get('Cache-Control'), 'private, no-store');
+  assert.deepEqual(new Uint8Array(await read.arrayBuffer()), payload);
+  const path = `${base}/${created.id}/messages`;
+  const body = { request_id: crypto.randomUUID(), parts: [{ type: 'media', media_id: mediaId }] };
+  const post = () => api(send, 'POST', path, { token: current, body });
+  const issued = await post();
+  now += 899999;
+  assert.equal((await post()).id, issued.id);
+  assert.equal((await preview()).status, 200);
+  now += 1;
+  await assert.rejects(post(), error => error.status === 403);
+  assert.equal((await preview()).status, 403);
+  const history = await api(send, 'GET', path, { token: current });
+  assert.equal(history.length, 2);
+  assert.equal(history[0].parts[0].available, false);
 });

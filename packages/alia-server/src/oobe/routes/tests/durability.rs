@@ -53,7 +53,7 @@ async fn http_prepublication_sync_failure_preserves_old_files_and_allows_retry()
         let fragments = target.with_extension("d");
         std::fs::create_dir(&fragments).unwrap();
         let overlay = fragments.join("operator.toml");
-        let overlay_content = "[profiles.llm.major]\nmodel = 'operator-kept-model'\n";
+        let overlay_content = "[server]\nid = 'operator-kept-name'\n";
         std::fs::write(&overlay, overlay_content).unwrap();
         let proposed = with_port(&template, 45671);
         let fault = fail_once(&target, Stage::FileSync);
@@ -79,11 +79,8 @@ async fn http_prepublication_sync_failure_preserves_old_files_and_allows_retry()
         assert_eq!(std::fs::read_to_string(&overlay).unwrap(), overlay_content);
         let loaded = ServerConfig::load(&target).unwrap();
         assert_eq!(loaded.server.port, 45671);
-        assert_eq!(
-            loaded.profiles.llm_profile("major").unwrap().model,
-            "operator-kept-model"
-        );
-        loaded.validate_llm_roles().unwrap();
+        assert_eq!(loaded.server.id, "operator-kept-name");
+        loaded.validate_deployment().unwrap();
         assert_private_base(&target);
         f.assert_no_temporary_files();
     })
@@ -174,7 +171,7 @@ async fn cli_postpublication_failure_keeps_its_fragments_and_blocks_http_until_r
         assert!(target.is_file());
         let base = std::fs::read(&target).unwrap();
         let fragments = target.with_extension("d");
-        assert!(fragments.join("profiles/llm.toml").is_file());
+        assert!(fragments.join("profiles/voice.default.toml").is_file());
         assert!(
             fragments
                 .join("resources/appraisal_lexicons/en.toml")
@@ -202,7 +199,7 @@ async fn cli_postpublication_failure_keeps_its_fragments_and_blocks_http_until_r
             1,
             "CLI recovery must retain its original published base and tree"
         );
-        assert_example_roles(&ServerConfig::load(&target).unwrap());
+        assert_example_deployment(&ServerConfig::load(&target).unwrap());
     })
     .catch_unwind()
     .await;
@@ -264,7 +261,7 @@ async fn loader_recovers_the_original_publication_without_the_previous_setup_own
 
         let recovered = ServerConfig::load(&target).unwrap();
         assert_eq!(recovered.server.port, 45674);
-        recovered.validate_llm_roles().unwrap();
+        recovered.validate_deployment().unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), proposed);
         assert_private_base(&target);
         assert_eq!(

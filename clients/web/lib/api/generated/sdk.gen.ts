@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { CancelEffectData, CancelEffectErrors, CancelEffectResponses, CancelResponseData, CancelResponseErrors, CancelResponseResponses, ConfirmEffectData, ConfirmEffectErrors, ConfirmEffectResponses, DeleteConversationData, DeleteConversationErrors, DeleteConversationResponses, DeleteUserData, DeleteUserErrors, DeleteUserResponses, DetectTurnData, DetectTurnErrors, DetectTurnResponses, ExecuteToolData, ExecuteToolErrors, ExecuteToolResponses, GetCompanionPolicyData, GetCompanionPolicyErrors, GetCompanionPolicyResponses, GetCompanionReplayData, GetCompanionReplayErrors, GetCompanionReplayResponses, GetConversationData, GetConversationErrors, GetConversationResponses, GetDeliveryData, GetDeliveryErrors, GetDeliveryResponses, GetEffectData, GetEffectErrors, GetEffectResponses, GetEmbodimentOperationData, GetEmbodimentOperationErrors, GetEmbodimentOperationResponses, GetMeData, GetMeErrors, GetMeResponses, GetMotionDeliveryData, GetMotionDeliveryErrors, GetMotionDeliveryResponses, GetResponseData, GetResponseErrors, GetResponseResponses, GetSensorData, GetSensorErrors, GetSensorLatestData, GetSensorLatestErrors, GetSensorLatestResponses, GetSensorResponses, GetSkillData, GetSkillErrors, GetSkillResponses, GetUserData, GetUserErrors, GetUserResponses, HealthCheckData, HealthCheckResponses, IngestSensorBatchData, IngestSensorBatchErrors, IngestSensorBatchResponses, IngestSensorReadingData, IngestSensorReadingErrors, IngestSensorReadingResponses, ListConversationEventsData, ListConversationEventsErrors, ListConversationEventsResponses, ListConversationExpressionTracesData, ListConversationExpressionTracesErrors, ListConversationExpressionTracesResponses, ListConversationMessagesData, ListConversationMessagesErrors, ListConversationMessagesResponses, ListConversationsData, ListConversationsErrors, ListConversationsResponses, ListDeliveryTextChunksData, ListDeliveryTextChunksErrors, ListDeliveryTextChunksResponses, ListEffectsData, ListEffectsErrors, ListEffectsResponses, ListEmbodimentOperationsData, ListEmbodimentOperationsErrors, ListEmbodimentOperationsResponses, ListResponseDeliveriesData, ListResponseDeliveriesErrors, ListResponseDeliveriesResponses, ListResponseEventsData, ListResponseEventsErrors, ListResponseEventsResponses, ListResponseMotionDeliveriesData, ListResponseMotionDeliveriesErrors, ListResponseMotionDeliveriesResponses, ListSensorsData, ListSensorsErrors, ListSensorsResponses, ListSkillsData, ListSkillsErrors, ListSkillsResponses, ListUsersData, ListUsersErrors, ListUsersResponses, LoginData, LoginErrors, LoginResponses, LogoutData, LogoutErrors, LogoutResponses, QuerySensorReadingsData, QuerySensorReadingsErrors, QuerySensorReadingsResponses, RefreshTokenData, RefreshTokenErrors, RefreshTokenResponses, RegisterData, RegisterErrors, RegisterResponses, RegisterSensorData, RegisterSensorErrors, RegisterSensorResponses, RunCompanionShadowData, RunCompanionShadowErrors, RunCompanionShadowResponses, UnregisterSensorData, UnregisterSensorErrors, UnregisterSensorResponses, UpdateCompanionPolicyData, UpdateCompanionPolicyErrors, UpdateCompanionPolicyResponses, UpdateMeData, UpdateMeErrors, UpdateMeResponses, UpdateUserData, UpdateUserErrors, UpdateUserResponses } from './types.gen';
+import type { CancelEffectData, CancelEffectErrors, CancelEffectResponses, CancelResponseData, CancelResponseErrors, CancelResponseResponses, ConfirmEffectData, ConfirmEffectErrors, ConfirmEffectResponses, CreateConversationData, CreateConversationErrors, CreateConversationResponses, DeleteConversationData, DeleteConversationErrors, DeleteConversationResponses, DeleteMemoryData, DeleteMemoryErrors, DeleteMemoryResponses, DeleteUserData, DeleteUserErrors, DeleteUserResponses, DetectTurnData, DetectTurnErrors, DetectTurnResponses, ExecuteToolData, ExecuteToolErrors, ExecuteToolResponses, ExportMemoriesData, ExportMemoriesErrors, ExportMemoriesResponses, FinishMcpAuthorizationData, FinishMcpAuthorizationErrors, FinishMcpAuthorizationResponses, GetBoundDeviceData, GetBoundDeviceErrors, GetBoundDevicePostureData, GetBoundDevicePostureErrors, GetBoundDevicePostureResponses, GetBoundDeviceResponses, GetBoundDeviceStatusData, GetBoundDeviceStatusErrors, GetBoundDeviceStatusResponses, GetCompanionPolicyData, GetCompanionPolicyErrors, GetCompanionPolicyResponses, GetCompanionReplayData, GetCompanionReplayErrors, GetCompanionReplayResponses, GetConversationData, GetConversationErrors, GetConversationResponses, GetDeliveryData, GetDeliveryErrors, GetDeliveryResponses, GetDeploymentData, GetDeploymentErrors, GetDeploymentResponses, GetEffectData, GetEffectErrors, GetEffectResponses, GetEmbodimentOperationData, GetEmbodimentOperationErrors, GetEmbodimentOperationResponses, GetGraphReplayData, GetGraphReplayErrors, GetGraphReplayResponses, GetGraphsData, GetGraphsErrors, GetGraphsResponses, GetMeData, GetMeErrors, GetMemoryPrivacyData, GetMemoryPrivacyErrors, GetMemoryPrivacyResponses, GetMeResponses, GetMotionDeliveryData, GetMotionDeliveryErrors, GetMotionDeliveryResponses, GetMyPersonaData, GetMyPersonaErrors, GetMyPersonaResponses, GetPersonaCatalogData, GetPersonaCatalogErrors, GetPersonaCatalogResponses, GetPersonaData, GetPersonaErrors, GetPersonaResponses, GetResponseData, GetResponseErrors, GetResponseResponses, GetSensorData, GetSensorErrors, GetSensorLatestData, GetSensorLatestErrors, GetSensorLatestResponses, GetSensorResponses, GetSkillData, GetSkillErrors, GetSkillResponses, GetToolData, GetToolErrors, GetToolResponses, GetUserData, GetUserErrors, GetUserResponses, HealthCheckData, HealthCheckResponses, IngestSensorBatchData, IngestSensorBatchErrors, IngestSensorBatchResponses, IngestSensorReadingData, IngestSensorReadingErrors, IngestSensorReadingResponses, ListConversationEventsData, ListConversationEventsErrors, ListConversationEventsResponses, ListConversationExpressionTracesData, ListConversationExpressionTracesErrors, ListConversationExpressionTracesResponses, ListConversationMessagesData, ListConversationMessagesErrors, ListConversationMessagesResponses, ListConversationsData, ListConversationsErrors, ListConversationsResponses, ListDeliveryTextChunksData, ListDeliveryTextChunksErrors, ListDeliveryTextChunksResponses, ListEffectsData, ListEffectsErrors, ListEffectsResponses, ListEmbodimentOperationsData, ListEmbodimentOperationsErrors, ListEmbodimentOperationsResponses, ListGraphTurnsData, ListGraphTurnsErrors, ListGraphTurnsResponses, ListInstanceSettingsData, ListInstanceSettingsErrors, ListInstanceSettingsResponses, ListMcpData, ListMcpErrors, ListMcpResponses, ListMemoriesData, ListMemoriesErrors, ListMemoriesResponses, ListPersonaDraftsData, ListPersonaDraftsErrors, ListPersonaDraftsResponses, ListPersonasData, ListPersonasErrors, ListPersonasResponses, ListPersonaVersionsData, ListPersonaVersionsErrors, ListPersonaVersionsResponses, ListResponseDeliveriesData, ListResponseDeliveriesErrors, ListResponseDeliveriesResponses, ListResponseEventsData, ListResponseEventsErrors, ListResponseEventsResponses, ListResponseMotionDeliveriesData, ListResponseMotionDeliveriesErrors, ListResponseMotionDeliveriesResponses, ListSensorsData, ListSensorsErrors, ListSensorsResponses, ListSkillsData, ListSkillsErrors, ListSkillsResponses, ListToolsData, ListToolsErrors, ListToolsResponses, ListUsersData, ListUsersErrors, ListUsersResponses, LoginData, LoginErrors, LoginResponses, LogoutData, LogoutErrors, LogoutResponses, PreviewGraphData, PreviewGraphErrors, PreviewGraphResponses, PreviewMediaData, PreviewMediaErrors, PreviewMediaResponses, PublishDeploymentData, PublishDeploymentErrors, PublishDeploymentResponses, PublishGraphData, PublishGraphErrors, PublishGraphResponses, PublishPersonaDraftData, PublishPersonaDraftErrors, PublishPersonaDraftResponses, QuerySensorReadingsData, QuerySensorReadingsErrors, QuerySensorReadingsResponses, RefreshTokenData, RefreshTokenErrors, RefreshTokenResponses, RegisterData, RegisterErrors, RegisterResponses, RegisterSensorData, RegisterSensorErrors, RegisterSensorResponses, ReplaceGraphData, ReplaceGraphErrors, ReplaceGraphResponses, RestartMcpData, RestartMcpErrors, RestartMcpResponses, RevokeMediaData, RevokeMediaErrors, RevokeMediaResponses, RunCompanionShadowData, RunCompanionShadowErrors, RunCompanionShadowResponses, SaveGraphData, SaveGraphErrors, SaveGraphResponses, SavePersonaDraftData, SavePersonaDraftErrors, SavePersonaDraftResponses, SendConversationMessageData, SendConversationMessageErrors, SendConversationMessageResponses, StartMcpAuthorizationData, StartMcpAuthorizationErrors, StartMcpAuthorizationResponses, StopMcpData, StopMcpErrors, StopMcpResponses, UnbindDeviceData, UnbindDeviceErrors, UnbindDeviceResponses, UnregisterSensorData, UnregisterSensorErrors, UnregisterSensorResponses, UpdateCompanionPolicyData, UpdateCompanionPolicyErrors, UpdateCompanionPolicyResponses, UpdateInstanceSettingsData, UpdateInstanceSettingsErrors, UpdateInstanceSettingsResponses, UpdateMeData, UpdateMeErrors, UpdateMemoryData, UpdateMemoryErrors, UpdateMemoryPrivacyData, UpdateMemoryPrivacyErrors, UpdateMemoryPrivacyResponses, UpdateMemoryResponses, UpdateMeResponses, UpdateMyPersonaData, UpdateMyPersonaErrors, UpdateMyPersonaResponses, UpdateUserData, UpdateUserErrors, UpdateUserResponses, UploadMediaData, UploadMediaErrors, UploadMediaResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -112,6 +112,16 @@ export const listConversations = <ThrowOnError extends boolean = true>(options?:
     ...options
 });
 
+export const createConversation = <ThrowOnError extends boolean = true>(options: Options<CreateConversationData, ThrowOnError>): RequestResult<CreateConversationResponses, CreateConversationErrors, ThrowOnError> => (options.client ?? client).post<CreateConversationResponses, CreateConversationErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/conversations',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
 export const deleteConversation = <ThrowOnError extends boolean = true>(options: Options<DeleteConversationData, ThrowOnError>): RequestResult<DeleteConversationResponses, DeleteConversationErrors, ThrowOnError> => (options.client ?? client).delete<DeleteConversationResponses, DeleteConversationErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
     url: '/api/v1/conversations/{id}',
@@ -136,10 +146,43 @@ export const listConversationExpressionTraces = <ThrowOnError extends boolean = 
     ...options
 });
 
+export const uploadMedia = <ThrowOnError extends boolean = true>(options: Options<UploadMediaData, ThrowOnError>): RequestResult<UploadMediaResponses, UploadMediaErrors, ThrowOnError> => (options.client ?? client).post<UploadMediaResponses, UploadMediaErrors, ThrowOnError>({
+    bodySerializer: null,
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/conversations/{id}/media',
+    ...options,
+    headers: {
+        'Content-Type': 'application/pdf',
+        ...options.headers
+    }
+});
+
+export const revokeMedia = <ThrowOnError extends boolean = true>(options: Options<RevokeMediaData, ThrowOnError>): RequestResult<RevokeMediaResponses, RevokeMediaErrors, ThrowOnError> => (options.client ?? client).delete<RevokeMediaResponses, RevokeMediaErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/conversations/{id}/media/{media_id}',
+    ...options
+});
+
+export const previewMedia = <ThrowOnError extends boolean = true>(options: Options<PreviewMediaData, ThrowOnError>): RequestResult<PreviewMediaResponses, PreviewMediaErrors, ThrowOnError> => (options.client ?? client).get<PreviewMediaResponses, PreviewMediaErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/conversations/{id}/media/{media_id}',
+    ...options
+});
+
 export const listConversationMessages = <ThrowOnError extends boolean = true>(options: Options<ListConversationMessagesData, ThrowOnError>): RequestResult<ListConversationMessagesResponses, ListConversationMessagesErrors, ThrowOnError> => (options.client ?? client).get<ListConversationMessagesResponses, ListConversationMessagesErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
     url: '/api/v1/conversations/{id}/messages',
     ...options
+});
+
+export const sendConversationMessage = <ThrowOnError extends boolean = true>(options: Options<SendConversationMessageData, ThrowOnError>): RequestResult<SendConversationMessageResponses, SendConversationMessageErrors, ThrowOnError> => (options.client ?? client).post<SendConversationMessageResponses, SendConversationMessageErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/conversations/{id}/messages',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
 });
 
 export const getDelivery = <ThrowOnError extends boolean = true>(options: Options<GetDeliveryData, ThrowOnError>): RequestResult<GetDeliveryResponses, GetDeliveryErrors, ThrowOnError> => (options.client ?? client).get<GetDeliveryResponses, GetDeliveryErrors, ThrowOnError>({
@@ -152,6 +195,50 @@ export const listDeliveryTextChunks = <ThrowOnError extends boolean = true>(opti
     security: [{ scheme: 'bearer', type: 'http' }],
     url: '/api/v1/deliveries/{id}/text-chunks',
     ...options
+});
+
+export const getDeployment = <ThrowOnError extends boolean = true>(options?: Options<GetDeploymentData, ThrowOnError>): RequestResult<GetDeploymentResponses, GetDeploymentErrors, ThrowOnError> => (options?.client ?? client).get<GetDeploymentResponses, GetDeploymentErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/deployment',
+    ...options
+});
+
+export const publishDeployment = <ThrowOnError extends boolean = true>(options: Options<PublishDeploymentData, ThrowOnError>): RequestResult<PublishDeploymentResponses, PublishDeploymentErrors, ThrowOnError> => (options.client ?? client).put<PublishDeploymentResponses, PublishDeploymentErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/deployment',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const getBoundDevice = <ThrowOnError extends boolean = true>(options?: Options<GetBoundDeviceData, ThrowOnError>): RequestResult<GetBoundDeviceResponses, GetBoundDeviceErrors, ThrowOnError> => (options?.client ?? client).get<GetBoundDeviceResponses, GetBoundDeviceErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/device',
+    ...options
+});
+
+export const getBoundDevicePosture = <ThrowOnError extends boolean = true>(options?: Options<GetBoundDevicePostureData, ThrowOnError>): RequestResult<GetBoundDevicePostureResponses, GetBoundDevicePostureErrors, ThrowOnError> => (options?.client ?? client).get<GetBoundDevicePostureResponses, GetBoundDevicePostureErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/device/posture',
+    ...options
+});
+
+export const getBoundDeviceStatus = <ThrowOnError extends boolean = true>(options?: Options<GetBoundDeviceStatusData, ThrowOnError>): RequestResult<GetBoundDeviceStatusResponses, GetBoundDeviceStatusErrors, ThrowOnError> => (options?.client ?? client).get<GetBoundDeviceStatusResponses, GetBoundDeviceStatusErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/device/status',
+    ...options
+});
+
+export const unbindDevice = <ThrowOnError extends boolean = true>(options: Options<UnbindDeviceData, ThrowOnError>): RequestResult<UnbindDeviceResponses, UnbindDeviceErrors, ThrowOnError> => (options.client ?? client).post<UnbindDeviceResponses, UnbindDeviceErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/device/unbind',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
 });
 
 export const listEffects = <ThrowOnError extends boolean = true>(options?: Options<ListEffectsData, ThrowOnError>): RequestResult<ListEffectsResponses, ListEffectsErrors, ThrowOnError> => (options?.client ?? client).get<ListEffectsResponses, ListEffectsErrors, ThrowOnError>({
@@ -194,9 +281,186 @@ export const getEmbodimentOperation = <ThrowOnError extends boolean = true>(opti
     ...options
 });
 
+export const getGraphs = <ThrowOnError extends boolean = true>(options?: Options<GetGraphsData, ThrowOnError>): RequestResult<GetGraphsResponses, GetGraphsErrors, ThrowOnError> => (options?.client ?? client).get<GetGraphsResponses, GetGraphsErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/graphs',
+    ...options
+});
+
+export const saveGraph = <ThrowOnError extends boolean = true>(options: Options<SaveGraphData, ThrowOnError>): RequestResult<SaveGraphResponses, SaveGraphErrors, ThrowOnError> => (options.client ?? client).put<SaveGraphResponses, SaveGraphErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/graphs',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const previewGraph = <ThrowOnError extends boolean = true>(options: Options<PreviewGraphData, ThrowOnError>): RequestResult<PreviewGraphResponses, PreviewGraphErrors, ThrowOnError> => (options.client ?? client).post<PreviewGraphResponses, PreviewGraphErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/graphs/preview',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const publishGraph = <ThrowOnError extends boolean = true>(options: Options<PublishGraphData, ThrowOnError>): RequestResult<PublishGraphResponses, PublishGraphErrors, ThrowOnError> => (options.client ?? client).post<PublishGraphResponses, PublishGraphErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/graphs/publish',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const replaceGraph = <ThrowOnError extends boolean = true>(options: Options<ReplaceGraphData, ThrowOnError>): RequestResult<ReplaceGraphResponses, ReplaceGraphErrors, ThrowOnError> => (options.client ?? client).post<ReplaceGraphResponses, ReplaceGraphErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/graphs/replace',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const listGraphTurns = <ThrowOnError extends boolean = true>(options?: Options<ListGraphTurnsData, ThrowOnError>): RequestResult<ListGraphTurnsResponses, ListGraphTurnsErrors, ThrowOnError> => (options?.client ?? client).get<ListGraphTurnsResponses, ListGraphTurnsErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/graphs/turns',
+    ...options
+});
+
+export const getGraphReplay = <ThrowOnError extends boolean = true>(options: Options<GetGraphReplayData, ThrowOnError>): RequestResult<GetGraphReplayResponses, GetGraphReplayErrors, ThrowOnError> => (options.client ?? client).get<GetGraphReplayResponses, GetGraphReplayErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/graphs/turns/{session}/{turn}',
+    ...options
+});
+
+export const listMemories = <ThrowOnError extends boolean = true>(options?: Options<ListMemoriesData, ThrowOnError>): RequestResult<ListMemoriesResponses, ListMemoriesErrors, ThrowOnError> => (options?.client ?? client).get<ListMemoriesResponses, ListMemoriesErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/memories',
+    ...options
+});
+
+export const exportMemories = <ThrowOnError extends boolean = true>(options?: Options<ExportMemoriesData, ThrowOnError>): RequestResult<ExportMemoriesResponses, ExportMemoriesErrors, ThrowOnError> => (options?.client ?? client).get<ExportMemoriesResponses, ExportMemoriesErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/memories/export',
+    ...options
+});
+
+export const getMemoryPrivacy = <ThrowOnError extends boolean = true>(options?: Options<GetMemoryPrivacyData, ThrowOnError>): RequestResult<GetMemoryPrivacyResponses, GetMemoryPrivacyErrors, ThrowOnError> => (options?.client ?? client).get<GetMemoryPrivacyResponses, GetMemoryPrivacyErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/memories/privacy',
+    ...options
+});
+
+export const updateMemoryPrivacy = <ThrowOnError extends boolean = true>(options: Options<UpdateMemoryPrivacyData, ThrowOnError>): RequestResult<UpdateMemoryPrivacyResponses, UpdateMemoryPrivacyErrors, ThrowOnError> => (options.client ?? client).patch<UpdateMemoryPrivacyResponses, UpdateMemoryPrivacyErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/memories/privacy',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const deleteMemory = <ThrowOnError extends boolean = true>(options: Options<DeleteMemoryData, ThrowOnError>): RequestResult<DeleteMemoryResponses, DeleteMemoryErrors, ThrowOnError> => (options.client ?? client).delete<DeleteMemoryResponses, DeleteMemoryErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/memories/{id}',
+    ...options
+});
+
+export const updateMemory = <ThrowOnError extends boolean = true>(options: Options<UpdateMemoryData, ThrowOnError>): RequestResult<UpdateMemoryResponses, UpdateMemoryErrors, ThrowOnError> => (options.client ?? client).patch<UpdateMemoryResponses, UpdateMemoryErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/memories/{id}',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
 export const getMotionDelivery = <ThrowOnError extends boolean = true>(options: Options<GetMotionDeliveryData, ThrowOnError>): RequestResult<GetMotionDeliveryResponses, GetMotionDeliveryErrors, ThrowOnError> => (options.client ?? client).get<GetMotionDeliveryResponses, GetMotionDeliveryErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
     url: '/api/v1/motion-deliveries/{id}',
+    ...options
+});
+
+/**
+ * GET /personas — list all enabled personas
+ */
+export const listPersonas = <ThrowOnError extends boolean = true>(options?: Options<ListPersonasData, ThrowOnError>): RequestResult<ListPersonasResponses, ListPersonasErrors, ThrowOnError> => (options?.client ?? client).get<ListPersonasResponses, ListPersonasErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/personas',
+    ...options
+});
+
+export const listPersonaDrafts = <ThrowOnError extends boolean = true>(options?: Options<ListPersonaDraftsData, ThrowOnError>): RequestResult<ListPersonaDraftsResponses, ListPersonaDraftsErrors, ThrowOnError> => (options?.client ?? client).get<ListPersonaDraftsResponses, ListPersonaDraftsErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/personas/drafts',
+    ...options
+});
+
+export const savePersonaDraft = <ThrowOnError extends boolean = true>(options: Options<SavePersonaDraftData, ThrowOnError>): RequestResult<SavePersonaDraftResponses, SavePersonaDraftErrors, ThrowOnError> => (options.client ?? client).put<SavePersonaDraftResponses, SavePersonaDraftErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/personas/drafts/{id}',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const publishPersonaDraft = <ThrowOnError extends boolean = true>(options: Options<PublishPersonaDraftData, ThrowOnError>): RequestResult<PublishPersonaDraftResponses, PublishPersonaDraftErrors, ThrowOnError> => (options.client ?? client).post<PublishPersonaDraftResponses, PublishPersonaDraftErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/personas/drafts/{id}/publish',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * GET /personas/me — get the user's effective persona (base + overrides merged)
+ */
+export const getMyPersona = <ThrowOnError extends boolean = true>(options?: Options<GetMyPersonaData, ThrowOnError>): RequestResult<GetMyPersonaResponses, GetMyPersonaErrors, ThrowOnError> => (options?.client ?? client).get<GetMyPersonaResponses, GetMyPersonaErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/personas/me',
+    ...options
+});
+
+/**
+ * PATCH /personas/me — set active persona and/or apply user overrides
+ */
+export const updateMyPersona = <ThrowOnError extends boolean = true>(options: Options<UpdateMyPersonaData, ThrowOnError>): RequestResult<UpdateMyPersonaResponses, UpdateMyPersonaErrors, ThrowOnError> => (options.client ?? client).patch<UpdateMyPersonaResponses, UpdateMyPersonaErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/personas/me',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const getPersonaCatalog = <ThrowOnError extends boolean = true>(options?: Options<GetPersonaCatalogData, ThrowOnError>): RequestResult<GetPersonaCatalogResponses, GetPersonaCatalogErrors, ThrowOnError> => (options?.client ?? client).get<GetPersonaCatalogResponses, GetPersonaCatalogErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/personas/versions',
+    ...options
+});
+
+export const getPersona = <ThrowOnError extends boolean = true>(options: Options<GetPersonaData, ThrowOnError>): RequestResult<GetPersonaResponses, GetPersonaErrors, ThrowOnError> => (options.client ?? client).get<GetPersonaResponses, GetPersonaErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/personas/{id}',
+    ...options
+});
+
+export const listPersonaVersions = <ThrowOnError extends boolean = true>(options: Options<ListPersonaVersionsData, ThrowOnError>): RequestResult<ListPersonaVersionsResponses, ListPersonaVersionsErrors, ThrowOnError> => (options.client ?? client).get<ListPersonaVersionsResponses, ListPersonaVersionsErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/personas/{id}/versions',
     ...options
 });
 
@@ -290,6 +554,22 @@ export const getSensorLatest = <ThrowOnError extends boolean = true>(options: Op
     ...options
 });
 
+export const listInstanceSettings = <ThrowOnError extends boolean = true>(options?: Options<ListInstanceSettingsData, ThrowOnError>): RequestResult<ListInstanceSettingsResponses, ListInstanceSettingsErrors, ThrowOnError> => (options?.client ?? client).get<ListInstanceSettingsResponses, ListInstanceSettingsErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/settings',
+    ...options
+});
+
+export const updateInstanceSettings = <ThrowOnError extends boolean = true>(options: Options<UpdateInstanceSettingsData, ThrowOnError>): RequestResult<UpdateInstanceSettingsResponses, UpdateInstanceSettingsErrors, ThrowOnError> => (options.client ?? client).patch<UpdateInstanceSettingsResponses, UpdateInstanceSettingsErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/settings',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
 export const listSkills = <ThrowOnError extends boolean = true>(options?: Options<ListSkillsData, ThrowOnError>): RequestResult<ListSkillsResponses, ListSkillsErrors, ThrowOnError> => (options?.client ?? client).get<ListSkillsResponses, ListSkillsErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
     url: '/api/v1/skills',
@@ -299,6 +579,15 @@ export const listSkills = <ThrowOnError extends boolean = true>(options?: Option
 export const getSkill = <ThrowOnError extends boolean = true>(options: Options<GetSkillData, ThrowOnError>): RequestResult<GetSkillResponses, GetSkillErrors, ThrowOnError> => (options.client ?? client).get<GetSkillResponses, GetSkillErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
     url: '/api/v1/skills/{name}',
+    ...options
+});
+
+/**
+ * List all available tools
+ */
+export const listTools = <ThrowOnError extends boolean = true>(options?: Options<ListToolsData, ThrowOnError>): RequestResult<ListToolsResponses, ListToolsErrors, ThrowOnError> => (options?.client ?? client).get<ListToolsResponses, ListToolsErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/tools',
     ...options
 });
 
@@ -314,6 +603,53 @@ export const executeTool = <ThrowOnError extends boolean = true>(options: Option
         'Content-Type': 'application/json',
         ...options.headers
     }
+});
+
+/**
+ * MCP manages configured services only; executable paths/endpoints and
+ * credentials cannot be supplied by an API request or a model argument.
+ */
+export const listMcp = <ThrowOnError extends boolean = true>(options?: Options<ListMcpData, ThrowOnError>): RequestResult<ListMcpResponses, ListMcpErrors, ThrowOnError> => (options?.client ?? client).get<ListMcpResponses, ListMcpErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/tools/mcp/services',
+    ...options
+});
+
+export const startMcpAuthorization = <ThrowOnError extends boolean = true>(options: Options<StartMcpAuthorizationData, ThrowOnError>): RequestResult<StartMcpAuthorizationResponses, StartMcpAuthorizationErrors, ThrowOnError> => (options.client ?? client).post<StartMcpAuthorizationResponses, StartMcpAuthorizationErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/tools/mcp/services/{id}/authorization',
+    ...options
+});
+
+export const finishMcpAuthorization = <ThrowOnError extends boolean = true>(options: Options<FinishMcpAuthorizationData, ThrowOnError>): RequestResult<FinishMcpAuthorizationResponses, FinishMcpAuthorizationErrors, ThrowOnError> => (options.client ?? client).post<FinishMcpAuthorizationResponses, FinishMcpAuthorizationErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/tools/mcp/services/{id}/authorization/finish',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+export const restartMcp = <ThrowOnError extends boolean = true>(options: Options<RestartMcpData, ThrowOnError>): RequestResult<RestartMcpResponses, RestartMcpErrors, ThrowOnError> => (options.client ?? client).post<RestartMcpResponses, RestartMcpErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/tools/mcp/services/{id}/restart',
+    ...options
+});
+
+export const stopMcp = <ThrowOnError extends boolean = true>(options: Options<StopMcpData, ThrowOnError>): RequestResult<StopMcpResponses, StopMcpErrors, ThrowOnError> => (options.client ?? client).post<StopMcpResponses, StopMcpErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/tools/mcp/services/{id}/stop',
+    ...options
+});
+
+/**
+ * Get a specific tool definition
+ */
+export const getTool = <ThrowOnError extends boolean = true>(options: Options<GetToolData, ThrowOnError>): RequestResult<GetToolResponses, GetToolErrors, ThrowOnError> => (options.client ?? client).get<GetToolResponses, GetToolErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/tools/{name}',
+    ...options
 });
 
 export const listUsers = <ThrowOnError extends boolean = true>(options?: Options<ListUsersData, ThrowOnError>): RequestResult<ListUsersResponses, ListUsersErrors, ThrowOnError> => (options?.client ?? client).get<ListUsersResponses, ListUsersErrors, ThrowOnError>({

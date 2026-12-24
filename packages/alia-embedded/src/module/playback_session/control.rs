@@ -8,7 +8,7 @@ use alia_core::playback_control::*;
 use anyhow::{Result, ensure};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Instant;
 
@@ -33,6 +33,7 @@ pub struct PlaybackControl {
     pub backend: SubmissionBackend,
     origin: Instant,
     gate: AtomicUsize,
+    overlap: AtomicBool,
     observation_sequence: AtomicU64,
     state: Mutex<PlaybackControlState>,
 }
@@ -59,9 +60,16 @@ impl PlaybackControl {
             backend,
             origin: Instant::now(),
             gate: 0.into(),
+            overlap: false.into(),
             observation_sequence: 0.into(),
             state: Mutex::new(state),
         }))
+    }
+    pub(super) fn set_overlap(&self, value: bool) {
+        self.overlap.store(value, Ordering::Relaxed);
+    }
+    pub(crate) fn overlap(&self) -> bool {
+        self.overlap.load(Ordering::Relaxed)
     }
     fn now(&self) -> u64 {
         self.origin.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
@@ -69,9 +77,11 @@ impl PlaybackControl {
     fn synchronize(&self, phase: ControlPhase) {
         match phase {
             ControlPhase::Retired => {
+                self.set_overlap(false);
                 self.gate.fetch_or(CLOSED, Ordering::AcqRel);
             }
             ControlPhase::Pausing | ControlPhase::Held => {
+                self.set_overlap(false);
                 self.gate.fetch_or(HELD, Ordering::AcqRel);
             }
             ControlPhase::Running => {

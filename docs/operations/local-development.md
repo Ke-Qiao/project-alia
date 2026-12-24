@@ -111,7 +111,11 @@ For local server + embedded testing:
 6. Speak the wake word and watch the authenticated Ready, continuous capture,
    and server turn decisions. Capture remains active during native playback.
 
-Before enabling voice input, register an active Server account through the
+For a new database, create the first administrator locally using `alia-server claim-admin < private-registration.json` with the intended server configuration. Supply `email`, `name` and `password` through a private input file, not command-line arguments. Public registration cannot claim the installation. Databases that already contain accounts are marked as claimed; the session migration requires existing clients to log in again.
+
+Before the first Embedded binding, use `alia-server pairing-public-key` on the trusted server. Through a trusted local channel, place that public key (never the private key) beside the device state database, replacing its extension with `.pairing-permit`. Protect the directory from other writers. The permit expires after five minutes and is consumed by the matching bind. Existing bindings need no permit to reconnect.
+
+Before enabling voice input, use the administrator or register an active Server account through the
 [REST account flow](server-embedded.md#账号与现有管理入口), set the Embedded
 channel's `owner_user_id` to that account's UUID in Server configuration, and
 restart Server after this file change. Embedded development binding does not
@@ -149,6 +153,58 @@ latency targets; see the [voice protocol](../refactor/voice-protocol.md).
 Use the CLI and Embedded channels for this voice workflow. Software hold/control receipts and model labels do not establish
 physical silence, AEC quality or Pi speaker timing. Validate the real audio
 path separately before treating a local software run as a hardware result.
+
+## R1 field tests
+
+The four [R1 tests](../../packages/alia-server/tests/duplex_playback/r1_live.rs)
+exercise real microphone capture with a fixed turn detector. Two also play
+test tones. Use an operator-approved, unbound test instance with private
+state, a disposable PostgreSQL database in `ALIA_TEST_DATABASE_URL`, and a
+matching Embedded build. Leave any existing installation and its binding
+alone. The test records counters without saving microphone PCM.
+
+1. Choose the [natural wake](../../config/embedded.r1.example.toml) or
+   [system trigger](../../config/embedded.r1-system.example.toml) preset for
+   the case below. Set `speech.channel_id = "r1-live"` and verify the actual
+   UART, ALSA devices, VAD model and private state paths. Microphone capture
+   can remain open between uploads. Confirm the listening area is ready
+   before starting. Natural wake tests expect gain 1.0 and use 200 ms
+   tones with a PCM peak of 24,576.
+2. Pin `ALIA_R1_DEVICE_ID` and `ALIA_R1_DEVICE_PUBLIC_KEY` from the trusted
+   test instance using a private environment. Use a verified SSH tunnel for
+   `ALIA_R1_EMBEDDED_ENDPOINT` (local HTTP loopback to the device RPC port)
+   and `ALIA_R1_SERVER_ENDPOINT` (HTTP loopback base with the **next** port
+   forwarded from the device back to the test listener). For each system
+   test set `ALIA_R1_SYSTEM_GATE_DIR` to a fresh private absolute directory.
+3. Select one exact test name from the table and run the command below from
+   the workspace root. At `pairing_required`, transfer only `server.pub` from
+   the reported temporary directory through the verified channel. Exclusively
+   create the [one-use permit](../../packages/alia-embedded/src/binding/state.rs)
+   beside the **test** state file, with its extension replaced by
+   `.pairing-permit`. Do not overwrite an existing permit. Within 120 seconds,
+   create an empty regular file named `pairing-ready` with mode 0600 in that
+   same local temporary directory. The fixture checks the identity again.
+   The device must consume the matching permit for binding to succeed.
+4. Follow the prompts and verify one passing test, a clean
+   `server_cleanup_complete` event and release of the test binding. A
+   submitted ALSA frame count alone leaves actual presentation unknown.
+
+```bash
+cargo +1.96.0 test --offline --locked -p alia-server --test duplex_playback -- \
+  --ignored --exact --nocapture --test-threads=1 "r1_live::${case_name:?select one R1 case}"
+```
+
+| `case_name` | Required actions |
+| --- | --- |
+| `remote_r1_system_control_transport` | Use system trigger. No speech or UART initialization is needed. At the restart prompt, restart only the test Embedded process normally and signal `restart-complete` within 60 seconds. |
+| `remote_r1_system_start_stop_and_silent_recovery` | Verify [system initialization](../../packages/alia-embedded/docs/audio-and-voice.md#r1-system-controlled-capture) for this physical boot first. Give one short utterance in each of three prompted windows, with 300 seconds of quiet after the first. Signal `start-before`, `start-after`, then `restart-complete` only at the matching prompts. |
+| `remote_r1_short_speech_real_server_duplex_and_rewake` | Wake naturally, speak a short phrase, provide two prompted interruptions, then wake again and speak. |
+| `remote_r1_natural_long_speech_real_server_duplex_and_rewake` | Use the same natural wake sequence with a 22–25 second first phrase including at least 20 seconds of detected speech. |
+
+System signals are fresh regular files under `ALIA_R1_SYSTEM_GATE_DIR`.
+For each restart keep the same test state and configuration. Verify the new
+process is ready before signaling. Never initialize during an ordinary
+restart or retry initialization for the same physical boot.
 
 ## Useful Diagnostics
 

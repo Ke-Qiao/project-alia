@@ -7,24 +7,25 @@ use axum::routing::get;
 use axum::{Json, Router};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
 
 use crate::auth::AuthUser;
 use crate::entity::user;
-use crate::error::{AppError, Result};
+use crate::error::{AppError, ErrorResponse, Result};
 use crate::modules::memory::context::{ContextError, ContextPolicy, PolicySnapshot};
-use crate::providers::adapter::EmbeddingProfile;
 use crate::settings::{SettingsSaveError, context_policy};
 use crate::state::AppState;
 
-#[derive(Deserialize, Default)]
-struct ListQuery {
+#[derive(Deserialize, Default, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListQuery {
     /// Optional namespace prefix filter (e.g. "core.ai", "plugin.zigbee")
     #[serde(default)]
     prefix: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct SettingsUpdateResponse {
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SettingsUpdateResponse {
     success: bool,
     context_policy_version: i64,
     changed: Vec<String>,
@@ -35,7 +36,16 @@ struct SettingsUpdateResponse {
     errors: Vec<String>,
 }
 
-async fn get_settings(
+#[utoipa::path(
+    get, path = "/api/v1/settings", tag = "settings", operation_id = "list_instance_settings",
+    security(("bearer" = [])), params(ListQuery),
+    responses(
+        (status = 200, description = "Instance settings matching the optional prefix; ETag carries the context policy version", body = BTreeMap<String, crate::settings::registry::SettingEntry>),
+        (status = 403, description = "Administrator role required", body = ErrorResponse),
+        (status = 500, description = "Settings read failed", body = ErrorResponse)
+    )
+)]
+pub async fn get_settings(
     State(state): State<AppState>,
     auth: AuthUser,
     Query(query): Query<ListQuery>,
@@ -64,7 +74,19 @@ async fn get_settings(
     Ok(response)
 }
 
-async fn update_settings(
+#[utoipa::path(
+    patch, path = "/api/v1/settings", tag = "settings", operation_id = "update_instance_settings",
+    security(("bearer" = [])), request_body = BTreeMap<String, serde_json::Value>,
+    params(("If-Match" = Option<String>, Header, description = "Context policy version when modifying policy-owned settings")),
+    responses(
+        (status = 200, description = "Read success and errors to confirm persistence; requires_restart lists deferred keys", body = SettingsUpdateResponse),
+        (status = 400, description = "Invalid setting or revision", body = ErrorResponse),
+        (status = 403, description = "Administrator role required", body = ErrorResponse),
+        (status = 409, description = "Context policy version changed", body = ErrorResponse),
+        (status = 500, description = "Settings update failed", body = ErrorResponse)
+    )
+)]
+pub async fn update_settings(
     State(state): State<AppState>,
     auth: AuthUser,
     headers: HeaderMap,
@@ -74,89 +96,41 @@ async fn update_settings(
         return Err(AppError::Forbidden);
     }
     let _update = state.settings.lock_updates().await;
-    if body.keys().any(|key| state.config.is_routing_setting(key)) {
-        let mut desired = state
-            .settings
-            .all()
-            .await
-            .into_iter()
-            .map(|(key, entry)| (key, entry.value))
-            .collect::<BTreeMap<_, _>>();
-        desired.extend(body.clone());
-        let mut candidate = (*state.config).clone();
-        candidate
-            .apply_routing_settings(&desired)
+    let focus = body
+        .iter()
+        .filter_map(|(key, value)| {
+            let field = key.strip_prefix("core.policies.conversation.")?;
+            field
+                .starts_with("focus_")
+                .then(|| (field.to_owned(), value.clone()))
+        })
+        .collect::<serde_json::Map<_, _>>();
+    if !focus.is_empty() {
+        serde_json::from_value::<crate::config::ConversationSection>(focus.into())
+            .map_err(|error| AppError::Validation(error.to_string()))?
+            .validate_focus()
             .map_err(|error| AppError::Validation(error.to_string()))?;
     }
-    let (current, mut next) = prepare_policy_update(&state, &headers, &body).await?;
-    let current_profile = state
-        .modules
-        .embedding
-        .preview_profile_settings(&BTreeMap::new())
-        .await
-        .map_err(|error| AppError::Validation(error.to_string()))?;
-    let next_profile = state
-        .modules
-        .embedding
-        .preview_profile_settings(&body)
-        .await
-        .map_err(|error| AppError::Validation(error.to_string()))?;
-    let role = &state.config.llm.roles.embedding;
-    let profile_reaffirmed = body.contains_key(&format!("core.profiles.llm.{role}.model"))
-        || body.contains_key(&format!("core.profiles.llm.{role}.dimensions"))
-        || next_profile.as_ref().is_some_and(|profile| {
-            body.contains_key(&format!("core.providers.llm.{}.base_url", profile.provider))
-        });
-    // A restart may load a new deployment profile while the database still
-    // protects the old identity. Explicitly reapplying its model/dimensions or
-    // endpoint is a reviewed transition; credential rotation is not one.
-    let embedding_changed = next_profile != current_profile || profile_reaffirmed;
-    if embedding_changed {
-        next.cache_embedding_profile_id = next_profile
-            .as_ref()
-            .map(|p| p.id())
-            .transpose()
+    if let Some(value) = body.get(crate::config::RUNNER_SETTING) {
+        crate::config::BuiltinRunner::from_setting(value)
             .map_err(|error| AppError::Validation(error.to_string()))?;
-        next.active_embedding_profile = next.cache_embedding_profile_id.clone();
     }
-    let policy = if body.keys().any(|key| context_policy::owns(key)) || embedding_changed {
-        commit_policy_update(
-            &state,
-            &auth,
-            current.version,
-            next,
-            if embedding_changed {
-                next_profile.as_ref()
-            } else {
-                None
-            },
-        )
-        .await?
+    state
+        .settings
+        .validate_keys(&body)
+        .await
+        .map_err(|error| AppError::Validation(error.to_string()))?;
+    let (current, next) = prepare_policy_update(&state, &headers, &body).await?;
+    let policy = if body.keys().any(|key| context_policy::owns(key)) {
+        commit_policy_update(&state, &auth, current.version, next).await?
     } else {
-        // Gate and preview waits can outlive the authenticated role snapshot.
+        // Registry and policy waits can outlive the authenticated role snapshot.
         require_current_admin(&state, &auth).await?;
         current
     };
     // Project committed policy rather than overwriting it from this process's RAM.
     let requested_keys = body.keys().cloned().collect::<Vec<_>>();
     let mut effective_updates = body;
-    if embedding_changed && let Some(profile) = next_profile {
-        // Persist the provider's complete preview, including an implicit
-        // dimension change caused by choosing a different model. Otherwise a
-        // restart could combine the new model with an old stored dimension.
-        effective_updates.insert(
-            format!("core.profiles.llm.{role}.model"),
-            serde_json::json!(profile.model),
-        );
-        effective_updates.insert(
-            format!("core.profiles.llm.{role}.dimensions"),
-            serde_json::json!(profile.dimensions),
-        );
-        effective_updates.insert(
-            format!("core.providers.llm.{}.base_url", profile.provider),
-            serde_json::json!(profile.endpoint),
-        );
-    }
     effective_updates.extend(context_policy::projection(&policy.policy));
     let changed = state.settings.batch_update(&effective_updates).await;
 
@@ -252,7 +226,7 @@ async fn update_settings(
     ))
 }
 
-async fn require_current_admin(state: &AppState, auth: &AuthUser) -> Result<()> {
+pub(super) async fn require_current_admin(state: &AppState, auth: &AuthUser) -> Result<()> {
     let actor = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         user::Entity::find_by_id(auth.id)
@@ -311,7 +285,6 @@ pub(super) async fn commit_policy_update(
     auth: &AuthUser,
     expected: i64,
     next: ContextPolicy,
-    embedding: Option<&EmbeddingProfile>,
 ) -> Result<PolicySnapshot> {
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -319,7 +292,7 @@ pub(super) async fn commit_policy_update(
             .modules
             .context
             .policy_store()
-            .replace_for_actor_with_embedding(expected, next, auth.id, embedding),
+            .replace_for_actor(expected, next, auth.id),
     )
     .await
     .map_err(|_| {

@@ -9,7 +9,6 @@ use alia_server::modules::interaction::streaming::{
 };
 use alia_server::modules::interaction::{
     cache::{CacheContext, CacheWrite, cache_write_for_response, cached_response_is_safe_direct},
-    llm::escalation_reason,
     persistence::{PendingTextPersistence, cache_entry_for_pending},
     prompt::{RuntimePromptContext, render_runtime_context_system_prompt},
 };
@@ -53,19 +52,6 @@ fn test_cache_policy() -> CachePolicyResourceSection {
         memory_query_keywords: vec!["remember".to_string(), "my ".to_string()],
         action_query_keywords: vec!["set ".to_string(), "volume".to_string()],
     }
-}
-
-#[test]
-fn detects_minor_llm_escalation_marker() {
-    assert_eq!(
-        escalation_reason("[ESCALATE] This needs deeper reasoning."),
-        Some("This needs deeper reasoning.")
-    );
-    assert_eq!(
-        escalation_reason("  [ESCALATE]"),
-        Some("minor model requested escalation")
-    );
-    assert!(escalation_reason("Plain response").is_none());
 }
 
 #[test]
@@ -118,7 +104,7 @@ fn cache_policy_allows_safe_memory_independent_exact_entries() {
             used_tools: false,
             skill_cacheable: None,
             response_was_fallback: false,
-            route: "minor_llm",
+            route: "conversation",
             skill_catalog: Some("catalog-a"),
         },
     )
@@ -141,6 +127,9 @@ fn cache_policy_allows_safe_memory_independent_exact_entries() {
     assert_eq!(entry.metadata["status"], "pending_insights_review");
     assert_eq!(entry.metadata["safe_direct_return"], false);
     assert!(cached_response_is_safe_direct(&cached, "catalog-a"));
+    let mut pending = cached.clone();
+    pending.status = CacheStatus::PendingInsightsReview;
+    assert!(!cached_response_is_safe_direct(&pending, "catalog-a"));
     assert_eq!(entry.metadata["skill_catalog"], "catalog-a");
     assert!(!cached_response_is_safe_direct(&cached, "catalog-b"));
     let mut legacy = cached.clone();
@@ -160,7 +149,7 @@ fn cache_policy_rejects_tool_memory_dynamic_and_legacy_entries() {
         used_tools: false,
         skill_cacheable: None,
         response_was_fallback: false,
-        route: "major_llm",
+        route: "conversation",
         skill_catalog: Some("catalog-a"),
     };
 
@@ -257,8 +246,8 @@ fn renders_runtime_context_prompt_outside_persona() {
     assert!(!prompt.contains("## Relationship Context"));
     assert!(!prompt.contains("developing rapport"));
     assert!(!prompt.contains("Prefers concise responses"));
-    assert!(prompt.contains("## Skill Routing Context"));
-    assert!(prompt.contains("They are not functions to call directly"));
+    assert!(prompt.contains("## Skill Catalog"));
+    assert!(prompt.contains("Only the tools offered for this turn can perform actions"));
 }
 
 #[test]

@@ -31,6 +31,7 @@ enum Behavior {
     ImmediateError,
     LocalUnknown,
     SlowLease,
+    CancellationRowLock,
 }
 struct Channel {
     owner: Uuid,
@@ -183,6 +184,26 @@ impl alia_server::modules::delivery::transport::DeliveryTransport for Channel {
         let mut progress = receipt(identity, 1, 60);
         *self.last_progress.lock().unwrap() = Some(progress.clone());
         observer.progress(progress.clone()).await?;
+        if matches!(self.behavior, Behavior::CancellationRowLock) {
+            // Model a progress write paused after taking the same delivery
+            // lock that the supervisor needs for the exact final checkpoint.
+            let tx = self.db.begin().await?;
+            let row = tx
+                .query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT delivery_id FROM deliveries WHERE playback_id=$1 FOR UPDATE",
+                    [identity.playback_id.into()],
+                ))
+                .await?;
+            anyhow::ensure!(row.is_some(), "expected the dispatched delivery");
+            self.entered.add_permits(1);
+            cancel.cancelled().await;
+            tx.commit().await?;
+            self.finished.fetch_add(1, Ordering::SeqCst);
+            return Ok(AudioDeliveryReport::unobserved(
+                "cancelled after an accepted prefix",
+            ));
+        }
         self.entered.add_permits(1);
         if matches!(self.behavior, Behavior::ImmediateError) {
             anyhow::bail!("injected connection loss after accepted prefix");
@@ -267,13 +288,14 @@ fn request(response: Uuid, channel: Arc<Channel>, cancel: CancellationToken) -> 
     AudioDelivery {
         response_id: response,
         output_key: "speech:0".into(),
-        content: json!({"text":"hello"}),
+        content: json!({"source":"tts", "text":"hello"}),
         target: DeliveryTarget {
             user_id: channel.owner.to_string(),
             voice: Some(channel.scope),
         },
         channel,
         audio: Box::pin(futures::stream::iter([Ok(AudioPayload {
+            source: AudioSource::Tts,
             data: AudioBuffer::input(vec![0; 200]),
             sample_rate: 24000,
             channels: 1,
@@ -467,6 +489,35 @@ async fn submitted_receipt_is_terminal_without_post_speech_evidence() {
         assert_eq!(record.status, DeliveryStatus::Submitted);
         assert_eq!(record.presented_frames, None);
         assert_eq!(channel.calls.load(Ordering::SeqCst), 1);
+        service.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancellation_polls_the_original_adapter_while_its_progress_owns_the_delivery_row() {
+    with_db(|f| async move {
+        let service = DeliveryService::new(f.repo(), &CancellationToken::new());
+        service.start().await.unwrap();
+        let channel = channel(&f, Behavior::CancellationRowLock);
+        let (response, producer) = prepared_output(&service, &f, &channel).await;
+        let mut pending = Box::pin(service.deliver_audio(request(
+            response.response_id,
+            channel.clone(),
+            CancellationToken::new(),
+        )));
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        wait_entered(&channel).await;
+        producer.output().retire();
+        let record = pending.await.unwrap();
+        assert_eq!(record.status, DeliveryStatus::Cancelled);
+        assert_eq!(record.accepted_frames, 60);
+        assert_eq!(record.receipt_sequence, 2);
+        assert_eq!(
+            channel.fences.lock().unwrap().as_slice(),
+            &[record.identity.unwrap()]
+        );
+        assert_eq!(channel.finished.load(Ordering::SeqCst), 1);
         service.shutdown().await.unwrap();
     })
     .await;

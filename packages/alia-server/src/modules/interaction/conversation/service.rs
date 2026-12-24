@@ -43,6 +43,80 @@ impl ConversationService {
             .ok_or_else(|| anyhow::anyhow!("ConversationService not initialized"))
     }
 
+    /// Insert the user source and advance the thread together. A repeated request
+    /// cannot append a second source, even when handled by a different server.
+    pub(crate) async fn try_insert_source(
+        db: &DatabaseConnection,
+        owner: Uuid,
+        session: Uuid,
+        id: Uuid,
+        content: &str,
+        received_at: chrono::DateTime<chrono::Utc>,
+        epochs: crate::modules::memory::source::SourceEpochs,
+        web: Option<(
+            Uuid,
+            &str,
+            &[crate::media::HistoryPart],
+            &crate::media::Access,
+        )>,
+    ) -> anyhow::Result<bool> {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+        anyhow::ensure!(
+            epochs.privacy_epoch >= 0 && epochs.relationship_epoch >= 0,
+            "invalid source epochs"
+        );
+        let parts = web
+            .map(|(_, _, parts, _)| serde_json::to_value(parts))
+            .transpose()?;
+        let tx = db.begin().await?;
+        let inserted = tx
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO chat_messages(id,session_id,user_id,role,content,created_at,
+                source_received_at,source_privacy_epoch,source_relationship_epoch,
+                client_request_id,parts_digest,parts,has_media)
+             SELECT $1,$2,$3,'user',$4,clock_timestamp(),$5,$6,$7,$8,$9,$10,$11
+             FROM chat_sessions WHERE id=$2 AND creator_id=$3
+               AND ($8::uuid IS NULL OR channel_id='web')
+             FOR NO KEY UPDATE
+             ON CONFLICT (session_id,user_id,client_request_id) DO NOTHING",
+                [
+                    id.into(),
+                    session.into(),
+                    owner.to_string().into(),
+                    content.into(),
+                    received_at.into(),
+                    epochs.privacy_epoch.into(),
+                    epochs.relationship_epoch.into(),
+                    web.map(|(id, _, _, _)| id).into(),
+                    web.map(|(_, digest, _, _)| digest).into(),
+                    parts.into(),
+                    web.is_some_and(|(_, _, parts, _)| {
+                        parts
+                            .iter()
+                            .any(|part| !matches!(part, crate::media::HistoryPart::Text { .. }))
+                    })
+                    .into(),
+                ],
+            ))
+            .await?
+            .rows_affected()
+            == 1;
+        if inserted {
+            if let Some((_, _, parts, access)) = web {
+                access.associate(&tx, id, parts).await?;
+            }
+            tx.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE chat_sessions SET updated_at=clock_timestamp() WHERE id=$1",
+                [session.into()],
+            ))
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
     fn session_key(channel_id: &str, user_id: &str) -> String {
         format!("{channel_id}\u{1f}{user_id}")
     }
@@ -247,33 +321,73 @@ impl ConversationStore for ConversationService {
         source_privacy_epoch: i64,
         source_relationship_epoch: i64,
     ) -> anyhow::Result<Uuid> {
-        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
         anyhow::ensure!(
             message.role == "user",
             "only user input can be a memory source"
         );
-        anyhow::ensure!(source_privacy_epoch >= 0, "invalid source privacy epoch");
-        anyhow::ensure!(
-            source_relationship_epoch >= 0,
-            "invalid source relationship epoch"
-        );
-        let tx = self.db()?.begin().await?;
         let id = Uuid::new_v4();
-        let inserted = tx.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-            "INSERT INTO chat_messages(id,session_id,user_id,role,content,created_at,source_received_at,source_privacy_epoch,source_relationship_epoch) SELECT $1,$2,$3,'user',$4,clock_timestamp(),$5,$6,$7 FROM chat_sessions WHERE id=$2 AND creator_id=$3",
-            vec![id.into(),session_id.into(),user_id.to_string().into(),message.content.into(),received_at.into(),source_privacy_epoch.into(),source_relationship_epoch.into()])).await?;
+        let inserted = Self::try_insert_source(
+            self.db()?,
+            user_id,
+            session_id,
+            id,
+            &message.content,
+            received_at,
+            crate::modules::memory::source::SourceEpochs {
+                privacy_epoch: source_privacy_epoch,
+                relationship_epoch: source_relationship_epoch,
+            },
+            None,
+        )
+        .await?;
         anyhow::ensure!(
-            inserted.rows_affected() == 1,
+            inserted,
             "conversation session is not owned by this account"
         );
-        tx.execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "UPDATE chat_sessions SET updated_at=clock_timestamp() WHERE id=$1",
-            [session_id.into()],
-        ))
-        .await?;
-        tx.commit().await?;
         Ok(id)
+    }
+
+    async fn append_voice_source(&self, source: super::VoiceSource<'_>) -> anyhow::Result<Uuid> {
+        use crate::media::HistoryPart;
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        let mut parts = Vec::new();
+        if source.facts.is_some() {
+            parts.push(HistoryPart::Audio {
+                media_id: source.request,
+                mime_type: "audio/wav".into(),
+                available: false,
+                derived: false,
+                start_ms: None,
+                end_ms: None,
+            });
+        }
+        if !source.text.is_empty() {
+            parts.push(HistoryPart::Text {
+                text: source.text.to_owned(),
+            });
+        }
+        // Never insert device bytes into the Web media store. A duplicate
+        // admission cannot turn the same capture into a second model action.
+        let result = self.db()?.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+            "WITH written AS (
+                INSERT INTO chat_messages(id,session_id,user_id,role,content,source_received_at,
+                    source_privacy_epoch,source_relationship_epoch,parts,has_media,audio_facts)
+                SELECT $1,s.id,s.creator_id,'user',$4,$5,$6,$7,$8,$11,$9
+                FROM chat_sessions s JOIN users u ON u.id=$3 AND u.status='active'
+                JOIN memory_privacy_state p ON p.user_id=u.id AND p.privacy_epoch=$6
+                JOIN relationship_authority r ON r.owner_id=u.id AND r.relationship_epoch=$7
+                WHERE s.id=$2 AND s.creator_id=u.id::text AND s.channel_id=$10
+                FOR SHARE OF p,r,u ON CONFLICT(id) DO NOTHING RETURNING session_id
+            ) UPDATE chat_sessions SET updated_at=clock_timestamp() FROM written WHERE id=written.session_id",
+            [source.request.into(),source.session.into(),source.owner.into(),source.text.into(),
+             source.received.into(),source.privacy.into(),source.relationship.into(),serde_json::to_value(parts)?.into(),
+             source.facts.cloned().into(),source.channel.into(),source.facts.is_some().into()]
+        )).await?;
+        anyhow::ensure!(
+            result.rows_affected() == 1,
+            "voice source unavailable or already admitted"
+        );
+        Ok(source.request)
     }
 
     async fn append_event(

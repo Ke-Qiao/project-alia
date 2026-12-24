@@ -120,6 +120,7 @@ impl EmbeddedNode {
         let playback_svc = PlaybackServer::new(crate::grpc::PlaybackService::new(
             self.registry.playback_session.clone(),
             self.binding_manager.clone(),
+            self.volume_state.clone(),
         ))
         .max_decoding_message_size(64 * 1024)
         .max_encoding_message_size(64 * 1024);
@@ -396,7 +397,8 @@ impl EmbeddedBuilder {
         .await?
         .map(|value| value.sanitized())
         .unwrap_or_else(|| AudioVolumeConfig::from_audio_config(&config.audio));
-        let volume_state = AudioVolumeState::new(volume_config);
+        let volume_state =
+            AudioVolumeState::with_limits(volume_config, config.audio.playback_limits);
         let vision_debug_hub = Arc::new(VisionDebugHub::new(config.vision_debug.clone()));
 
         // Register even a failed/cancelled init before propagating its error.
@@ -408,12 +410,21 @@ impl EmbeddedBuilder {
                 module
             }};
         }
+        let manual = config.speech.trigger == crate::config::SpeechTrigger::LiveManual;
+        let live_keywords = manual
+            && (self.wakeword.is_some() || config.modules.wakeword == "sherpa_onnx")
+            && ["等一下", "继续", "停"]
+                .iter()
+                .all(|word| config.wakeword.keywords.iter().any(|label| label == word));
         let wakeword = init!(match self.wakeword {
             Some(module) => module,
+            None if manual && !live_keywords =>
+                Box::new(super::noop::NoopWakeWord) as Box<dyn WakeWordEngine>,
             None => factory::create_wakeword(&config)?,
         });
         let vad = init!(match self.vad {
             Some(module) => module,
+            None if manual => Box::new(super::noop::NoopVad) as Box<dyn VoiceActivityEngine>,
             None => factory::create_vad(&config)?,
         });
         let direct_response = init!(match self.direct_response {
@@ -430,6 +441,7 @@ impl EmbeddedBuilder {
         ));
         let face_tracker = init!(match self.face_tracker {
             Some(module) => module,
+            None if manual => Box::new(super::noop::NoopFaceTracker) as Box<dyn FaceTracker>,
             None => factory::create_face_tracker(
                 &config,
                 motion.clone(),
@@ -513,7 +525,7 @@ impl EmbeddedBuilder {
             }
         }))?;
         cleanup.add(playback_session.clone());
-        let speech_pipeline = init!(Box::new(SpeechPipeline::new(
+        let speech_pipeline = SpeechPipeline::new(
             ctx.audio_bus.clone(),
             ctx.event_bus.clone(),
             wakeword.clone(),
@@ -525,7 +537,13 @@ impl EmbeddedBuilder {
             &config.speech,
             &config.identity,
             self.cancel_token.clone(),
-        )));
+        )
+        .with_live_microphone(audio_capture.clone());
+        let speech_pipeline = init!(Box::new(if live_keywords {
+            speech_pipeline.with_live_keywords()
+        } else {
+            speech_pipeline
+        }));
         let discovery = init!(match self.discovery {
             Some(module) => module,
             None => factory::create_discovery(&config)?,

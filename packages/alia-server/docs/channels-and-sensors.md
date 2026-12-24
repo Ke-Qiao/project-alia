@@ -36,6 +36,14 @@ The channel also handles settings, cue asset management, volume, plugins and
 sensor discovery/read/commands. These management operations do not grant voice
 or motion output authority.
 
+For `embedded_volume_control`, specify an owned `channel_id` or make the
+request on that device's own channel. The tool checks the active owner for
+both reads and writes. It never guesses from the list of connected devices.
+Volume and posture targets are checked before the host accepts a batch,
+when execution is submitted, before a worker claims it and at device access.
+If one target is unavailable at batch admission, the host rejects all calls
+in that batch. A cancellation during the worker check prevents dispatch.
+
 ## Sensor Registry
 
 The server's Embodiment module owns the shared `SensorRegistry` in

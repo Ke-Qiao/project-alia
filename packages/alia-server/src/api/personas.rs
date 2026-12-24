@@ -1,19 +1,29 @@
+pub mod versions;
+
 use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::{Json, Router};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set, TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
 use crate::entity::{persona, user_active_persona, user_persona_override};
 use crate::error::{AppError, Result};
+use crate::modules::interaction::persona::versions::{
+    PublishedVersion, active_version, append_version, sql, visible_versions,
+};
 use crate::state::AppState;
+use sea_orm::FromQueryResult;
 
 // ========== Response types ==========
 
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
 pub struct PersonaInfo {
+    pub latest_version: i32,
     pub id: Uuid,
     pub name: String,
     pub display_name: String,
@@ -28,9 +38,10 @@ pub struct PersonaInfo {
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-impl From<persona::Model> for PersonaInfo {
-    fn from(m: persona::Model) -> Self {
+impl PersonaInfo {
+    fn from_snapshot(m: persona::Model, latest_version: i32) -> Self {
         Self {
+            latest_version,
             id: m.id,
             name: m.name,
             display_name: m.display_name,
@@ -47,8 +58,12 @@ impl From<persona::Model> for PersonaInfo {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
 pub struct EffectivePersona {
+    pub version_id: Uuid,
+    pub version: i32,
+    pub follows_latest: bool,
+    pub fallback: bool,
     pub persona_id: Uuid,
     pub name: String,
     pub display_name: String,
@@ -110,8 +125,10 @@ pub struct UpdatePersonaRequest {
     pub sort_order: Option<i32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 pub struct UserOverrideRequest {
+    pub version_id: Option<Uuid>,
+    pub version: Option<i32>,
     #[serde(default)]
     pub persona_id: Option<Uuid>,
     #[serde(default)]
@@ -127,33 +144,37 @@ pub struct UserOverrideRequest {
 // ========== Handlers ==========
 
 /// GET /personas — list all enabled personas
+#[utoipa::path(get, path = "/api/v1/personas", tag = "personas", security(("bearer" = [])),
+    responses((status = 200, body = Vec<PersonaInfo>), (status = 401, description = "Authentication required")))]
 async fn list_personas(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
 ) -> Result<Json<Vec<PersonaInfo>>> {
-    let personas = persona::Entity::find()
-        .filter(persona::Column::Enabled.eq(true))
-        .order_by_asc(persona::Column::SortOrder)
-        .all(&state.db)
-        .await
-        .map_err(AppError::Database)?;
-
-    Ok(Json(personas.into_iter().map(PersonaInfo::from).collect()))
+    let mut rows = visible_versions(&state.db, auth.id, None).await?;
+    rows.dedup_by_key(|v| v.persona_id);
+    let results = rows
+        .into_iter()
+        .map(|v| Ok(PersonaInfo::from_snapshot(v.persona()?, v.version)))
+        .collect::<Result<_>>()?;
+    Ok(Json(results))
 }
 
-/// GET /personas/:id — persona detail
+#[utoipa::path(get,path="/api/v1/personas/{id}",tag="personas",security(("bearer"=[])),params(("id"=Uuid,Path)),
+    responses((status=200,body=PersonaInfo),(status=404,description="Unavailable persona")))]
 async fn get_persona(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<PersonaInfo>> {
-    let p = persona::Entity::find_by_id(id)
-        .one(&state.db)
-        .await
-        .map_err(AppError::Database)?
+    let row = visible_versions(&state.db, auth.id, Some(id))
+        .await?
+        .into_iter()
+        .next()
         .ok_or_else(|| AppError::NotFound("Persona not found".into()))?;
-
-    Ok(Json(PersonaInfo::from(p)))
+    Ok(Json(PersonaInfo::from_snapshot(
+        row.persona()?,
+        row.version,
+    )))
 }
 
 /// POST /personas — create persona (admin only)
@@ -190,8 +211,11 @@ async fn create_persona(
         updated_at: Set(now),
     };
 
-    let result = model.insert(&state.db).await.map_err(AppError::Database)?;
-    Ok(Json(PersonaInfo::from(result)))
+    let tx = state.db.begin().await?;
+    let result = model.insert(&tx).await?;
+    let version = append_version(&tx, result.id, auth.id, None, None, None).await?;
+    tx.commit().await?;
+    Ok(Json(PersonaInfo::from_snapshot(result, version.version)))
 }
 
 /// PUT /personas/:id — update persona (admin only)
@@ -241,8 +265,11 @@ async fn update_persona(
     }
     active.updated_at = Set(chrono::Utc::now());
 
-    let result = active.update(&state.db).await.map_err(AppError::Database)?;
-    Ok(Json(PersonaInfo::from(result)))
+    let tx = state.db.begin().await?;
+    let result = active.update(&tx).await?;
+    let version = append_version(&tx, result.id, auth.id, None, None, None).await?;
+    tx.commit().await?;
+    Ok(Json(PersonaInfo::from_snapshot(result, version.version)))
 }
 
 /// DELETE /personas/:id — delete persona (admin only, cannot delete system personas)
@@ -274,12 +301,20 @@ async fn delete_persona(
 }
 
 /// GET /personas/me — get the user's effective persona (base + overrides merged)
+#[utoipa::path(get, path = "/api/v1/personas/me", tag = "personas", security(("bearer" = [])),
+    responses((status = 200, body = EffectivePersona), (status = 401, description = "Authentication required"), (status = 404, description = "No enabled persona available")))]
 async fn get_my_persona(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> Result<Json<EffectivePersona>> {
     // Find active persona
-    let base = find_user_active_persona(&state, auth.id).await?;
+    let snapshot = active_version(&state.db, auth.id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("No persona available".into()))?;
+    let base = snapshot.persona()?;
+    let selected = user_active_persona::Entity::find_by_id(auth.id)
+        .one(&state.db)
+        .await?;
 
     // Find user override
     let user_override = user_persona_override::Entity::find()
@@ -292,6 +327,14 @@ async fn get_my_persona(
     let has_overrides = user_override.is_some();
 
     let effective = EffectivePersona {
+        version_id: snapshot.id,
+        version: snapshot.version,
+        follows_latest: selected
+            .as_ref()
+            .is_some_and(|s| s.persona_id == base.id && s.version_id.is_none()),
+        fallback: selected.as_ref().is_some_and(|s| {
+            s.persona_id != base.id || s.version_id.is_some_and(|id| id != snapshot.id)
+        }),
         persona_id: base.id,
         name: base.name,
         display_name: base.display_name.clone(),
@@ -318,130 +361,60 @@ async fn get_my_persona(
 }
 
 /// PATCH /personas/me — set active persona and/or apply user overrides
+#[utoipa::path(patch, path = "/api/v1/personas/me", tag = "personas", security(("bearer" = [])),
+    request_body = UserOverrideRequest, responses((status = 200, body = EffectivePersona),
+    (status = 401, description = "Authentication required"), (status = 404, description = "No enabled persona available")))]
 async fn update_my_persona(
     State(state): State<AppState>,
     auth: AuthUser,
     Json(body): Json<UserOverrideRequest>,
 ) -> Result<Json<EffectivePersona>> {
-    let now = chrono::Utc::now();
-
-    // If persona_id is specified, update the active persona selection
-    if let Some(persona_id) = body.persona_id {
-        // Verify persona exists and is enabled
-        persona::Entity::find_by_id(persona_id)
-            .filter(persona::Column::Enabled.eq(true))
-            .one(&state.db)
-            .await
-            .map_err(AppError::Database)?
-            .ok_or_else(|| AppError::NotFound("Persona not found or disabled".into()))?;
-
-        // Upsert active persona
-        let active = user_active_persona::ActiveModel {
-            user_id: Set(auth.id),
-            persona_id: Set(persona_id),
-            updated_at: Set(now),
-        };
-
-        // Try insert, on conflict update
-        let existing = user_active_persona::Entity::find_by_id(auth.id)
-            .one(&state.db)
-            .await
-            .map_err(AppError::Database)?;
-
-        if existing.is_some() {
-            active.update(&state.db).await.map_err(AppError::Database)?;
-        } else {
-            active.insert(&state.db).await.map_err(AppError::Database)?;
-        }
+    if body.persona_id.is_none() && (body.version_id.is_some() || body.version.is_some()) {
+        return Err(AppError::Validation(
+            "Specify the persona for the requested version".into(),
+        ));
     }
-
-    // Get the (possibly just updated) active persona
-    let base = find_user_active_persona(&state, auth.id).await?;
-
-    // Apply overrides if any override fields are present
-    let has_override_fields = body.greeting.is_some()
+    let tx = state.db.begin().await?;
+    if let Some(id) = body.persona_id {
+        let found = PublishedVersion::find_by_statement(sql(
+            "SELECT * FROM visible_persona_versions($1) WHERE persona_id=$2 AND ($3::uuid IS NULL OR id=$3)
+             AND ($4::int IS NULL OR version=$4) ORDER BY version DESC LIMIT 1",
+            [auth.id.into(), id.into(), body.version_id.into(), body.version.into()]
+        ))
+        .one(&tx)
+        .await?.ok_or_else(|| AppError::NotFound("Requested persona version unavailable".into()))?;
+        let pin = (body.version_id.is_some() || body.version.is_some()).then_some(found.id);
+        tx.execute(sql("INSERT INTO user_active_persona (user_id,persona_id,version_id) VALUES ($1,$2,$3)
+            ON CONFLICT (user_id) DO UPDATE SET persona_id=EXCLUDED.persona_id,version_id=EXCLUDED.version_id,updated_at=now()",
+            [auth.id.into(), id.into(), pin.into()])).await?;
+    }
+    if body.greeting.is_some()
         || body.behavior_guidelines.is_some()
         || body.personality_traits.is_some()
-        || body.voice_config.is_some();
-
-    if has_override_fields {
-        let existing_override = user_persona_override::Entity::find()
-            .filter(user_persona_override::Column::UserId.eq(auth.id))
-            .filter(user_persona_override::Column::PersonaId.eq(base.id))
-            .one(&state.db)
-            .await
-            .map_err(AppError::Database)?;
-
-        if let Some(existing) = existing_override {
-            let mut active: user_persona_override::ActiveModel = existing.into();
-            if body.greeting.is_some() {
-                active.greeting = Set(body.greeting);
-            }
-            if body.behavior_guidelines.is_some() {
-                active.behavior_guidelines = Set(body.behavior_guidelines);
-            }
-            if body.personality_traits.is_some() {
-                active.personality_traits = Set(body.personality_traits);
-            }
-            if body.voice_config.is_some() {
-                active.voice_config = Set(body.voice_config);
-            }
-            active.updated_at = Set(now);
-            active.update(&state.db).await.map_err(AppError::Database)?;
-        } else {
-            let new_override = user_persona_override::ActiveModel {
-                id: Set(Uuid::new_v4()),
-                user_id: Set(auth.id),
-                persona_id: Set(base.id),
-                greeting: Set(body.greeting),
-                behavior_guidelines: Set(body.behavior_guidelines),
-                personality_traits: Set(body.personality_traits),
-                voice_config: Set(body.voice_config),
-                created_at: Set(now),
-                updated_at: Set(now),
-            };
-            new_override
-                .insert(&state.db)
-                .await
-                .map_err(AppError::Database)?;
-        }
+        || body.voice_config.is_some()
+    {
+        let active = active_version(&tx, auth.id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("No persona available".into()))?;
+        tx.execute(sql(
+            "INSERT INTO user_persona_overrides (user_id,persona_id,greeting,behavior_guidelines,personality_traits,voice_config)
+             VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (user_id,persona_id) DO UPDATE SET
+             greeting=coalesce(EXCLUDED.greeting,user_persona_overrides.greeting),
+             behavior_guidelines=coalesce(EXCLUDED.behavior_guidelines,user_persona_overrides.behavior_guidelines),
+             personality_traits=coalesce(EXCLUDED.personality_traits,user_persona_overrides.personality_traits),
+             voice_config=coalesce(EXCLUDED.voice_config,user_persona_overrides.voice_config),updated_at=now()",
+            [auth.id.into(), active.persona_id.into(), body.greeting.into(), body.behavior_guidelines.into(),
+             body.personality_traits.into(), body.voice_config.into()]
+        )).await?;
     }
-
+    tx.commit().await?;
     // Re-fetch effective persona
     get_my_persona(State(state), auth).await
 }
 
-/// Helper: find the user's active persona or fallback to first system persona
-async fn find_user_active_persona(state: &AppState, user_id: Uuid) -> Result<persona::Model> {
-    // Check explicit selection
-    if let Some(active) = user_active_persona::Entity::find_by_id(user_id)
-        .one(&state.db)
-        .await
-        .map_err(AppError::Database)?
-    {
-        if let Some(p) = persona::Entity::find_by_id(active.persona_id)
-            .filter(persona::Column::Enabled.eq(true))
-            .one(&state.db)
-            .await
-            .map_err(AppError::Database)?
-        {
-            return Ok(p);
-        }
-    }
-
-    // Fallback: first enabled system persona
-    persona::Entity::find()
-        .filter(persona::Column::Enabled.eq(true))
-        .filter(persona::Column::IsSystem.eq(true))
-        .order_by_asc(persona::Column::SortOrder)
-        .one(&state.db)
-        .await
-        .map_err(AppError::Database)?
-        .ok_or_else(|| AppError::NotFound("No persona available".into()))
-}
-
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .merge(versions::routes())
         .route("/personas", get(list_personas).post(create_persona))
         .route("/personas/me", get(get_my_persona).patch(update_my_persona))
         .route(

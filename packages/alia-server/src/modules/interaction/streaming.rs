@@ -1,25 +1,22 @@
 use crate::modules::delivery::audio::AudioBuffer;
-use crate::modules::delivery::transport::{AudioFormat, AudioPayload, DeliveryTarget};
-use crate::providers::llm::LlmService;
+use crate::modules::delivery::transport::{AudioFormat, AudioPayload, AudioSource, DeliveryTarget};
+use crate::providers::llm::TextStream;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
-use tokio::time::timeout;
-use tokio_util::sync::CancellationToken;
 
 use super::InteractionServices;
 use super::debug::{
     debug_component_audio, debug_component_json, debug_component_stream_chunk,
     debug_component_text, log_channel_delivery_failure,
 };
+use super::speech::SpeechOutput;
 use super::turn::{VoiceTurn, cancellable_stage, turn_is_interrupted};
 use crate::channels::adapter::ChannelAdapter;
-use crate::config::SentenceExpressionLlmPolicySection;
 use crate::event::{EventBus, ServerEvent};
 use crate::expression::orchestrator::{
     ExpressionExecutionPhase, execute_expression_plan_phase_with_response,
@@ -30,9 +27,10 @@ use crate::expression::{
 };
 use crate::modules::delivery::audio::{MAX_PCM_PAYLOAD_BYTES, ResponseAudioBudget};
 use crate::modules::memory::MemoryContextPack;
+use crate::modules::memory::context::{ContextBinding, ContextService, ContextUse};
 use crate::{
     modules::interaction::conversation::{ConversationEventEntry, ConversationStore},
-    providers::adapter::{ChatMessage, TtsAdapter, TtsCapabilities, TtsRequest},
+    providers::adapter::{TtsAdapter, TtsCapabilities, TtsRequest},
 };
 use uuid::Uuid;
 
@@ -78,6 +76,17 @@ impl TtsTraceContext {
         if let Err(error) = self.conversation.append_event(self.session_id, event).await {
             tracing::debug!(error = ?error, "failed to append TTS trace event");
         }
+    }
+
+    // Start accounting in the same poll as the provider invocation. Never
+    // count a planned answer or its individual network chunks as TTS calls.
+    async fn call<T>(&self, mode: &'static str, work: impl Future<Output = T>) -> T {
+        let (result, ()) = tokio::join!(
+            biased;
+            work,
+            self.record("tts_call", "tts", None, json!({"source": "tts", "mode": mode}))
+        );
+        result
     }
 }
 
@@ -133,11 +142,13 @@ pub(super) async fn deliver_tts_audio(
     text: &str,
     speech: Option<&SpeechExpression>,
     expression_plan: Option<&ExpressionPlan>,
-    expression_input: Option<&ExpressionInput>,
-    trace_context: Option<TtsTraceContext>,
     debug_output: bool,
     turn: Option<&VoiceTurn>,
+    trace: Option<&TtsTraceContext>,
 ) -> TtsDeliveryOutcome {
+    let Some(trace) = trace else {
+        return TtsDeliveryOutcome::Skipped;
+    };
     cancellable_stage(turn, "tts_output", async {
         Ok(deliver_tts_audio_inner(
             modules,
@@ -148,10 +159,9 @@ pub(super) async fn deliver_tts_audio(
             text,
             speech,
             expression_plan,
-            expression_input,
-            trace_context,
             debug_output,
             turn,
+            trace,
         )
         .await)
     })
@@ -179,7 +189,7 @@ pub(super) async fn prepare_audio_budget(
     ResponseAudioBudget::for_response(response_id)
 }
 
-pub(super) async fn deliver_tts_audio_inner(
+async fn deliver_tts_audio_inner(
     modules: &InteractionServices,
     channel: &dyn ChannelAdapter,
     target: &DeliveryTarget,
@@ -188,12 +198,15 @@ pub(super) async fn deliver_tts_audio_inner(
     text: &str,
     speech: Option<&SpeechExpression>,
     expression_plan: Option<&ExpressionPlan>,
-    expression_input: Option<&ExpressionInput>,
-    trace_context: Option<TtsTraceContext>,
     debug_output: bool,
     turn: Option<&VoiceTurn>,
+    trace: &TtsTraceContext,
 ) -> TtsDeliveryOutcome {
-    if turn_is_interrupted(turn) {
+    if turn_is_interrupted(turn)
+        || !turn
+            .and_then(|turn| turn.speech.as_deref())
+            .is_some_and(|p| p.output == SpeechOutput::Synthesize)
+    {
         return TtsDeliveryOutcome::Skipped;
     }
     if text.trim().is_empty() {
@@ -213,35 +226,30 @@ pub(super) async fn deliver_tts_audio_inner(
         }
     };
 
-    let resolved_speech =
-        if let (Some(input), Some(speech), Some(turn)) = (expression_input, speech, turn) {
-            let generation = match turn.generation_context().await {
-                Ok(value) => value,
-                Err(_) => return TtsDeliveryOutcome::Failed(InteractionErrorStage::Tts),
-            };
-            match resolve_sentence_speech(
-                modules.expression.clone(),
-                &modules.context,
-                &generation,
-                modules.sentence_expression_llm.clone(),
-                input.clone(),
-                speech.clone(),
-                trace_context.clone(),
-                debug_output,
-                channel_id,
-                user_id,
-            )
-            .await
-            {
-                Ok(speech) => Some(speech),
-                Err(error) => {
-                    tracing::debug!(error=%error,"sentence expression authority revoked");
-                    return TtsDeliveryOutcome::Failed(InteractionErrorStage::Tts);
-                }
-            }
-        } else {
-            speech.cloned()
-        };
+    if !modules.tts.enabled() {
+        tracing::debug!("speech synthesis skipped: disabled");
+        return TtsDeliveryOutcome::Skipped;
+    }
+    let tts_request = speech
+        .map(|s| TtsRequest::with_speech(text, s))
+        .unwrap_or_else(|| TtsRequest::plain(text));
+    trace_tts_provider_adjustments(modules, debug_output, channel_id, user_id, &tts_request).await;
+    let Some(admitted) = turn else {
+        return TtsDeliveryOutcome::Skipped;
+    };
+    let check = || async {
+        let binding = admitted.context_binding().await?;
+        let open = super::context::validate_open_binding(
+            &modules.context,
+            admitted,
+            "tts_request",
+            &binding,
+            ContextUse::OutputAdmission,
+        )
+        .await?;
+        admitted.model()?;
+        Ok::<_, anyhow::Error>(open)
+    };
 
     if channel.audio_streaming() {
         debug_component_text(
@@ -251,36 +259,30 @@ pub(super) async fn deliver_tts_audio_inner(
             text,
             Some((channel_id, user_id)),
         );
-        let tts_request = resolved_speech
-            .as_ref()
-            .map(|speech| TtsRequest::with_speech(text, speech))
-            .unwrap_or_else(|| TtsRequest::plain(text));
-        trace_tts_provider_adjustments(modules, debug_output, channel_id, user_id, &tts_request)
-            .await;
-
+        if !matches!(check().await, Ok(true)) {
+            return TtsDeliveryOutcome::Skipped;
+        }
         match cancellable_stage(
             turn,
             "tts_stream_start",
-            modules
-                .tts
-                .synthesize_stream_request(&tts_request, budget.clone()),
+            trace.call(
+                "stream",
+                modules
+                    .tts
+                    .synthesize_stream_request(&tts_request, budget.clone()),
+            ),
         )
         .await
         {
             Ok(Some(tts_stream)) => {
-                let audio_started = Arc::new(AtomicBool::new(false));
-                let audio_started_marker = audio_started.clone();
                 let audio_stream = tts_stream.map(move |chunk| {
-                    chunk
-                        .map(|data| AudioPayload {
-                            data: data.into_buffer(),
-                            sample_rate: 24000,
-                            channels: 1,
-                            format: AudioFormat::Wav,
-                        })
-                        .inspect(|_| {
-                            audio_started_marker.store(true, Ordering::Relaxed);
-                        })
+                    chunk.map(|data| AudioPayload {
+                        source: AudioSource::Tts,
+                        data: data.into_buffer(),
+                        sample_rate: 24000,
+                        channels: 1,
+                        format: AudioFormat::Wav,
+                    })
                 });
 
                 let cancel_token = turn.map(|turn| turn.token.clone());
@@ -322,14 +324,13 @@ pub(super) async fn deliver_tts_audio_inner(
                 };
             }
             Ok(None) => return TtsDeliveryOutcome::Skipped,
-            Err(error) => {
+            Err(_) => {
                 tracing::warn!(
                     channel_type = channel.channel_type(),
                     channel_id = channel.channel_id(),
-                    error = %error,
-                    "streaming TTS failed; falling back to buffered TTS"
+                    "streaming TTS failed; synthesis was not replayed"
                 );
-                tracing::debug!(error = ?error, "streaming TTS failure details");
+                return TtsDeliveryOutcome::Failed(InteractionErrorStage::Tts);
             }
         }
     }
@@ -341,15 +342,16 @@ pub(super) async fn deliver_tts_audio_inner(
         text,
         Some((channel_id, user_id)),
     );
-    let tts_request = resolved_speech
-        .as_ref()
-        .map(|speech| TtsRequest::with_speech(text, speech))
-        .unwrap_or_else(|| TtsRequest::plain(text));
-    trace_tts_provider_adjustments(modules, debug_output, channel_id, user_id, &tts_request).await;
+    if !matches!(check().await, Ok(true)) {
+        return TtsDeliveryOutcome::Skipped;
+    }
     let audio_bytes = match cancellable_stage(
         turn,
         "tts",
-        modules.tts.synthesize_request(&tts_request, budget.clone()),
+        trace.call(
+            "buffered",
+            modules.tts.synthesize_request(&tts_request, budget.clone()),
+        ),
     )
     .await
     {
@@ -377,11 +379,9 @@ pub(super) async fn deliver_tts_audio_inner(
         Some((channel_id, user_id)),
     );
 
-    let audio_out = AudioPayload {
-        data: audio_bytes.into_buffer(),
-        sample_rate: 24000,
-        channels: 1,
-        format: AudioFormat::Wav,
+    let audio_out = match tts_bytes_to_pcm_payload(audio_bytes.into_buffer()) {
+        Ok(payload) => payload,
+        Err(_) => return TtsDeliveryOutcome::Failed(InteractionErrorStage::Tts),
     };
 
     execute_speech_start_expression(
@@ -480,24 +480,111 @@ async fn execute_speech_start_expression(
     );
 }
 
+#[derive(Clone)]
+struct StreamContext {
+    context: Arc<ContextService>,
+    turn: VoiceTurn,
+    binding: ContextBinding,
+    purpose: ContextUse,
+    last_resume: Option<Uuid>,
+}
+
+impl StreamContext {
+    async fn check(&mut self, force: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.turn.token.is_cancelled(), "generation cancelled");
+        let output = self.turn.output.as_ref().map(|p| p.output());
+        if let Some(output) = &output {
+            output.wait_open().await?;
+        }
+        let resumed = output.as_ref().and_then(|o| o.last_resumed());
+        if force || resumed != self.last_resume {
+            let open = super::context::validate_open_binding(
+                &self.context,
+                &self.turn,
+                "stream_generation",
+                &self.binding,
+                self.purpose,
+            )
+            .await?;
+            anyhow::ensure!(open, "generation cancelled");
+            self.last_resume = resumed;
+        }
+        self.turn.model()?;
+        Ok(())
+    }
+}
+
+/// Do not allocate a Response or open an output for a clean, silent model
+/// completion. Provider errors (including an incomplete protocol) still fail.
+/// Preserve the first bytes exactly, including leading spaces and newlines.
+async fn start_response(
+    modules: &InteractionServices,
+    turn: &VoiceTurn,
+    channel_id: &str,
+    user_id: &str,
+    mut tokens: TextStream,
+) -> anyhow::Result<Option<TextStream>> {
+    anyhow::ensure!(
+        super::context::validate_open_context(modules, turn, "stream_start").await?,
+        "stream start cancelled"
+    );
+    let mut prefix = String::new();
+    while let Some(chunk) = tokens.next().await {
+        let chunk = chunk?;
+        anyhow::ensure!(
+            prefix.len().saturating_add(chunk.len())
+                <= alia_core::text_delivery::MAX_TEXT_BYTES as usize,
+            "generated text exceeds 256 KiB"
+        );
+        prefix.push_str(&chunk);
+        if chunk.trim().is_empty() {
+            continue;
+        }
+        anyhow::ensure!(
+            super::context::validate_open_context(modules, turn, "first_output").await?,
+            "stream output cancelled"
+        );
+        super::delivery::prepare_response(
+            modules,
+            Some(turn),
+            channel_id,
+            user_id,
+            None,
+            "assistant_response",
+        )
+        .await?;
+        return Ok(Some(Box::pin(
+            futures::stream::once(async move { Ok(prefix) }).chain(tokens),
+        )));
+    }
+    Ok(None)
+}
+
 pub(super) async fn stream_llm_response_with_sentence_tts(
     modules: &InteractionServices,
-    llm: &LlmService,
     channel: &dyn ChannelAdapter,
     target: &DeliveryTarget,
     channel_id: &str,
     user_id: &str,
     event_bus: &EventBus,
-    messages: &[ChatMessage],
+    tokens: TextStream,
     speech_context: Option<SentenceSpeechContext>,
-    trace_context: Option<TtsTraceContext>,
     debug_output: bool,
     turn: Option<&VoiceTurn>,
+    trace: TtsTraceContext,
 ) -> anyhow::Result<(String, bool)> {
-    let frozen = turn
-        .ok_or_else(|| anyhow::anyhow!("sentence stream has no admitted turn"))?
-        .context_binding()
-        .await?;
+    let admitted = turn.ok_or_else(|| anyhow::anyhow!("sentence stream has no admitted turn"))?;
+    anyhow::ensure!(
+        admitted
+            .speech
+            .as_ref()
+            .is_some_and(|p| p.output == SpeechOutput::Synthesize),
+        "sentence synthesis was not requested"
+    );
+    let Some(tokens) = start_response(modules, admitted, channel_id, user_id, tokens).await? else {
+        return Ok((String::new(), false));
+    };
+    let frozen = admitted.context_binding().await?;
     anyhow::ensure!(
         speech_context
             .as_ref()
@@ -508,23 +595,26 @@ pub(super) async fn stream_llm_response_with_sentence_tts(
     let (sentence_tx, sentence_rx) = mpsc::channel::<String>(4);
     let (audio_tx, mut audio_rx) = mpsc::channel::<SentenceAudio>(2);
     let audio_started = Arc::new(AtomicBool::new(false));
-    let tts_cancel_token = turn.map(|turn| turn.token.clone());
+    let mut audio_context = StreamContext {
+        context: modules.context.clone(),
+        turn: admitted.clone(),
+        binding: frozen,
+        purpose: ContextUse::OutputAdmission,
+        last_resume: None,
+    };
     let tts_worker = stream_tts_sentences(
-        modules.context.clone(),
+        audio_context.clone(),
         modules.tts.clone(),
         budget,
         modules.expression.clone(),
-        modules.sentence_expression_llm.clone(),
         sentence_rx,
         audio_tx,
         audio_started.clone(),
         speech_context,
-        trace_context,
         debug_output,
         channel_id.to_string(),
         user_id.to_string(),
-        tts_cancel_token.clone(),
-        turn.and_then(|turn| turn.output.clone()),
+        trace,
     );
 
     let audio_delivery = async move {
@@ -533,10 +623,14 @@ pub(super) async fn stream_llm_response_with_sentence_tts(
             if turn_is_interrupted(turn) {
                 break;
             }
-            let stream = Box::pin(futures::stream::iter([
-                Ok(fragment.payload),
-                Ok(fragment.silence),
-            ]));
+            audio_context.check(true).await?;
+            let mut admission = audio_context.clone();
+            let stream = Box::pin(async_stream::try_stream! {
+                for payload in [fragment.payload, fragment.silence] {
+                    admission.check(false).await?;
+                    yield payload;
+                }
+            });
             let record = super::delivery::audio(
                 modules,
                 target,
@@ -563,13 +657,12 @@ pub(super) async fn stream_llm_response_with_sentence_tts(
 
     let llm_delivery = stream_generated_text(
         modules,
-        llm,
         channel,
         target,
         channel_id,
         user_id,
         event_bus,
-        messages,
+        tokens,
         debug_output,
         turn,
         Some(sentence_tx),
@@ -583,495 +676,6 @@ pub(super) async fn stream_llm_response_with_sentence_tts(
     Ok((text, audio_streamed))
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct SentenceExpressionLlmBatch {
-    #[serde(default)]
-    items: Vec<SentenceExpressionLlmPatch>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct SentenceExpressionLlmPatch {
-    #[serde(default)]
-    sentence_index: Option<usize>,
-    #[serde(default)]
-    dialogue_act: Option<String>,
-    #[serde(default)]
-    content_tone: Option<String>,
-    #[serde(default)]
-    style: Option<String>,
-    #[serde(default)]
-    intensity: Option<f32>,
-    #[serde(default)]
-    prosody_delta: Option<SentenceProsodyDelta>,
-    #[serde(default)]
-    confidence: f32,
-    #[serde(default)]
-    reason_code: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default)]
-struct SentenceProsodyDelta {
-    #[serde(default)]
-    rate: f32,
-    #[serde(default)]
-    energy: f32,
-    #[serde(default)]
-    pitch_shift: f32,
-    #[serde(default)]
-    pause_bias: f32,
-}
-
-async fn resolve_sentence_speech(
-    expression: Arc<crate::expression::ExpressionRuntime>,
-    context: &crate::modules::memory::context::ContextService,
-    generation: &crate::modules::memory::context::GenerationContext,
-    sentence_expression_llm: Option<Arc<LlmService>>,
-    input: ExpressionInput,
-    baseline: SpeechExpression,
-    trace_context: Option<TtsTraceContext>,
-    debug_output: bool,
-    channel_id: &str,
-    user_id: &str,
-) -> anyhow::Result<SpeechExpression> {
-    context
-        .validate(
-            &generation.lease().binding(),
-            crate::modules::memory::context::ContextUse::OutputAdmission,
-        )
-        .await?;
-    let result: anyhow::Result<SpeechExpression> = async {
-        let policy = expression.sentence_llm_policy();
-        let Some(llm) = sentence_expression_llm else {
-            debug_sentence_expression_decision(
-                debug_output,
-                channel_id,
-                user_id,
-                &input,
-                &baseline,
-                None,
-                &baseline,
-                "unavailable",
-            );
-            record_sentence_expression_trace(
-                trace_context.as_ref(),
-                &input,
-                &baseline,
-                None,
-                &baseline,
-                "unavailable",
-            )
-            .await;
-            return Ok(baseline);
-        };
-        if !policy.enabled || policy.timeout_ms == 0 {
-            debug_sentence_expression_decision(
-                debug_output,
-                channel_id,
-                user_id,
-                &input,
-                &baseline,
-                None,
-                &baseline,
-                "disabled",
-            );
-            record_sentence_expression_trace(
-                trace_context.as_ref(),
-                &input,
-                &baseline,
-                None,
-                &baseline,
-                "disabled",
-            )
-            .await;
-            return Ok(baseline);
-        }
-
-        let Some(patch) =
-            sentence_expression_llm_patch(llm.as_ref(), &policy, &input, &baseline).await
-        else {
-            debug_sentence_expression_decision(
-                debug_output,
-                channel_id,
-                user_id,
-                &input,
-                &baseline,
-                None,
-                &baseline,
-                "fallback",
-            );
-            record_sentence_expression_trace(
-                trace_context.as_ref(),
-                &input,
-                &baseline,
-                None,
-                &baseline,
-                "fallback",
-            )
-            .await;
-            return Ok(baseline);
-        };
-
-        if patch.confidence < policy.min_confidence.clamp(0.0, 1.0) {
-            debug_sentence_expression_decision(
-                debug_output,
-                channel_id,
-                user_id,
-                &input,
-                &baseline,
-                Some(&patch),
-                &baseline,
-                "rejected_low_confidence",
-            );
-            record_sentence_expression_trace(
-                trace_context.as_ref(),
-                &input,
-                &baseline,
-                Some(&patch),
-                &baseline,
-                "rejected_low_confidence",
-            )
-            .await;
-            return Ok(baseline);
-        }
-
-        let mut patched_input = input.clone();
-        if let Some(dialogue_act) = normalize_dialogue_act(patch.dialogue_act.as_deref()) {
-            patched_input.dialogue_act = dialogue_act;
-        }
-        if let Some(content_tone) = normalize_content_tone(patch.content_tone.as_deref()) {
-            patched_input.content_tone = content_tone;
-        }
-        if let Some(intensity) = patch.intensity {
-            let capped = sentence_intensity_cap(&input, intensity);
-            patched_input.constraints.max_intensity = Some(
-                patched_input
-                    .constraints
-                    .max_intensity
-                    .unwrap_or(1.0)
-                    .min(capped),
-            );
-        }
-
-        let mut final_speech = expression
-            .speech_for_context(context, generation, patched_input, true)
-            .await?;
-        if let Some(style) = normalize_style(patch.style.as_deref())
-            && style_override_allowed(&style, &input, &baseline, &patch)
-        {
-            final_speech.style = style;
-        }
-        if let Some(delta) = patch.prosody_delta {
-            apply_sentence_prosody_delta(&mut final_speech, delta, &input);
-        }
-
-        debug_sentence_expression_decision(
-            debug_output,
-            channel_id,
-            user_id,
-            &input,
-            &baseline,
-            Some(&patch),
-            &final_speech,
-            "applied",
-        );
-
-        record_sentence_expression_trace(
-            trace_context.as_ref(),
-            &input,
-            &baseline,
-            Some(&patch),
-            &final_speech,
-            "applied",
-        )
-        .await;
-
-        Ok(final_speech)
-    }
-    .await;
-    context
-        .validate(
-            &generation.lease().binding(),
-            crate::modules::memory::context::ContextUse::OutputAdmission,
-        )
-        .await?;
-    result
-}
-
-fn debug_sentence_expression_decision(
-    debug_output: bool,
-    channel_id: &str,
-    user_id: &str,
-    _input: &ExpressionInput,
-    _baseline: &SpeechExpression,
-    _patch: Option<&SentenceExpressionLlmPatch>,
-    _final_speech: &SpeechExpression,
-    decision: &str,
-) {
-    debug_component_json(
-        debug_output,
-        "expression",
-        "sentence_llm",
-        &json!({"decision":decision}),
-        Some((channel_id, user_id)),
-    );
-}
-async fn record_sentence_expression_trace(
-    trace_context: Option<&TtsTraceContext>,
-    _input: &ExpressionInput,
-    _baseline: &SpeechExpression,
-    _patch: Option<&SentenceExpressionLlmPatch>,
-    _final_speech: &SpeechExpression,
-    decision: &str,
-) {
-    if let Some(trace) = trace_context {
-        trace
-            .record(
-                "sentence_expression_checked",
-                "provenance",
-                None,
-                json!({"decision":decision}),
-            )
-            .await;
-    }
-}
-
-async fn sentence_expression_llm_patch(
-    llm: &LlmService,
-    policy: &SentenceExpressionLlmPolicySection,
-    input: &ExpressionInput,
-    baseline: &SpeechExpression,
-) -> Option<SentenceExpressionLlmPatch> {
-    let messages = sentence_expression_messages(input, baseline);
-    let result = timeout(
-        Duration::from_millis(policy.timeout_ms.max(1)),
-        llm.text(&messages),
-    )
-    .await;
-
-    let raw = match result {
-        Ok(Ok(raw)) => raw,
-        Ok(Err(error)) => {
-            tracing::debug!(error = ?error, "sentence expression LLM failed; using baseline");
-            return None;
-        }
-        Err(_) => {
-            tracing::debug!(
-                timeout_ms = policy.timeout_ms,
-                "sentence expression LLM timed out; using baseline"
-            );
-            return None;
-        }
-    };
-
-    parse_sentence_expression_response(&raw)
-}
-
-fn sentence_expression_messages(
-    input: &ExpressionInput,
-    baseline: &SpeechExpression,
-) -> Vec<ChatMessage> {
-    let system = r#"You are a sentence-level expression reviewer for a voice assistant.
-You do not rewrite or answer the user. Review one TTS sentence and optionally patch the baseline expression.
-Return JSON only. No markdown fences, no explanation.
-
-Allowed dialogue_act values: respond, explain, warn, apologize, comfort, celebrate, focus, decline.
-Allowed content_tone values: neutral, technical, precise, serious, safety, supportive, playful, concise, minimal.
-Allowed style values: neutral, gentle, calm, cheerful, serious.
-Use low intensity for safety, apology, comfort, and technical explanation.
-Never make serious, safety, apology, or comfort content cheerful.
-Prefer calm or serious when the sentence contains caution, uncertainty, risk, or an instruction to stop/wait.
-Use cheerful only for clearly positive, safe celebration.
-
-Output schema:
-{"items":[{"sentence_index":0,"dialogue_act":"explain","content_tone":"technical","style":"calm","intensity":0.32,"prosody_delta":{"rate":0.0,"energy":0.0,"pitch_shift":0.0,"pause_bias":0.0},"confidence":0.8,"reason_code":"short_code"}]}"#;
-
-    let user = json!({
-        "sentence_index": 0,
-        "sentence": input.response_text,
-        "route": input.route,
-        "baseline": {
-            "dialogue_act": input.dialogue_act,
-            "content_tone": input.content_tone,
-            "style": baseline.style,
-            "intensity": baseline.intensity,
-            "prosody": baseline.prosody,
-        },
-        "conversation": {
-            "turn_kind": input.conversation_context.turn_kind,
-            "used_tools": input.conversation_context.used_tools,
-            "response_was_fallback": input.conversation_context.response_was_fallback,
-            "cache_hit": input.conversation_context.cache_hit,
-            "prior_message_count": input.conversation_context.prior_message_count,
-        },
-        "safety": {
-            "active_task_serious": input.safety_context.active_task_serious,
-            "minimal_expression": input.safety_context.minimal_expression,
-            "night_mode": input.safety_context.night_mode,
-            "volume_limit": input.safety_context.volume_limit,
-            "allow_playful": input.constraints.allow_playful,
-            "require_clarity": input.constraints.require_clarity,
-            "prefer_minimal": input.constraints.prefer_minimal,
-        },
-        "user_state": {
-            "frustration": input.user_state.frustration,
-            "engagement": input.user_state.engagement,
-        }
-    })
-    .to_string();
-
-    vec![
-        ChatMessage::new("system", system),
-        ChatMessage::new("user", user),
-    ]
-}
-
-fn parse_sentence_expression_response(raw: &str) -> Option<SentenceExpressionLlmPatch> {
-    let json = strip_code_fences(raw);
-    if let Ok(batch) = serde_json::from_str::<SentenceExpressionLlmBatch>(json)
-        && let Some(item) = batch.items.into_iter().next()
-    {
-        return Some(item);
-    }
-    serde_json::from_str::<SentenceExpressionLlmPatch>(json).ok()
-}
-
-fn strip_code_fences(s: &str) -> &str {
-    let trimmed = s.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        let rest = rest.trim_start();
-        let rest = rest
-            .strip_prefix("json")
-            .or_else(|| rest.strip_prefix("JSON"))
-            .unwrap_or(rest);
-        rest.strip_suffix("```").unwrap_or(rest).trim()
-    } else {
-        trimmed
-    }
-}
-
-fn normalize_dialogue_act(value: Option<&str>) -> Option<String> {
-    normalize_enum(
-        value,
-        &[
-            "respond",
-            "explain",
-            "warn",
-            "apologize",
-            "comfort",
-            "celebrate",
-            "focus",
-            "decline",
-        ],
-    )
-}
-
-fn normalize_content_tone(value: Option<&str>) -> Option<String> {
-    normalize_enum(
-        value,
-        &[
-            "neutral",
-            "technical",
-            "precise",
-            "serious",
-            "safety",
-            "supportive",
-            "playful",
-            "concise",
-            "minimal",
-        ],
-    )
-}
-
-fn normalize_style(value: Option<&str>) -> Option<String> {
-    normalize_enum(value, &["neutral", "gentle", "calm", "cheerful", "serious"])
-}
-
-fn normalize_enum(value: Option<&str>, allowed: &[&str]) -> Option<String> {
-    let value = value?.trim().to_ascii_lowercase();
-    allowed
-        .iter()
-        .any(|allowed| *allowed == value)
-        .then_some(value)
-}
-
-fn sentence_intensity_cap(input: &ExpressionInput, requested: f32) -> f32 {
-    let mut cap = requested.clamp(0.0, 1.0);
-    if let Some(max) = input.safety_context.max_expression_intensity {
-        cap = cap.min(max.clamp(0.0, 1.0));
-    }
-    if input.safety_context.night_mode || input.safety_context.minimal_expression {
-        cap = cap.min(0.25);
-    }
-    if input.safety_context.active_task_serious {
-        cap = cap.min(0.40);
-    }
-    cap
-}
-
-fn style_override_allowed(
-    style: &str,
-    input: &ExpressionInput,
-    baseline: &SpeechExpression,
-    patch: &SentenceExpressionLlmPatch,
-) -> bool {
-    if input.safety_context.night_mode || input.safety_context.minimal_expression {
-        return matches!(style, "neutral" | "gentle" | "calm");
-    }
-    if input.safety_context.active_task_serious {
-        return matches!(style, "gentle" | "calm" | "serious");
-    }
-    if style == "cheerful" {
-        return input.constraints.allow_playful
-            && input.user_state.frustration < 0.35
-            && (baseline.style == "cheerful" || patch.confidence >= 0.85);
-    }
-    true
-}
-
-fn apply_sentence_prosody_delta(
-    speech: &mut SpeechExpression,
-    delta: SentenceProsodyDelta,
-    input: &ExpressionInput,
-) {
-    let rate_delta = delta.rate.clamp(-0.12, 0.12);
-    let energy_delta = delta.energy.clamp(-0.15, 0.15);
-    let pitch_delta = delta.pitch_shift.clamp(-0.12, 0.12);
-    let pause_delta = delta.pause_bias.clamp(-0.18, 0.18);
-
-    speech.prosody.rate = (speech.prosody.rate + rate_delta).clamp(0.5, 2.0);
-    speech.prosody.energy = (speech.prosody.energy + energy_delta).clamp(0.0, 1.0);
-    speech.prosody.pitch_shift = (speech.prosody.pitch_shift + pitch_delta).clamp(-1.0, 1.0);
-    speech.prosody.pause_bias = (speech.prosody.pause_bias + pause_delta).clamp(-1.0, 1.0);
-
-    if let Some(volume_limit) = input.safety_context.volume_limit {
-        speech.prosody.energy = speech.prosody.energy.min(volume_limit.clamp(0.0, 1.0));
-    }
-    if input.safety_context.night_mode || input.safety_context.minimal_expression {
-        speech.prosody.energy = speech.prosody.energy.min(0.35);
-        speech.prosody.rate = speech.prosody.rate.min(1.0);
-        speech.prosody.pause_bias = speech.prosody.pause_bias.max(0.08);
-    }
-
-    if let Some(capabilities) = &input.tts_capabilities {
-        speech.prosody.rate = speech.prosody.rate.clamp(
-            capabilities.prosody_limits.min_rate,
-            capabilities.prosody_limits.max_rate,
-        );
-        speech.prosody.energy = speech.prosody.energy.clamp(
-            capabilities.prosody_limits.min_energy,
-            capabilities.prosody_limits.max_energy,
-        );
-        speech.prosody.pitch_shift = speech.prosody.pitch_shift.clamp(
-            capabilities.prosody_limits.min_pitch_shift,
-            capabilities.prosody_limits.max_pitch_shift,
-        );
-        speech.prosody.pause_bias = speech.prosody.pause_bias.clamp(
-            capabilities.prosody_limits.min_pause_bias,
-            capabilities.prosody_limits.max_pause_bias,
-        );
-    }
-}
-
 struct SentenceAudio {
     sentence: String,
     payload: AudioPayload,
@@ -1079,34 +683,24 @@ struct SentenceAudio {
 }
 
 async fn stream_tts_sentences(
-    context: Arc<crate::modules::memory::context::ContextService>,
+    mut admission: StreamContext,
     tts: Arc<dyn TtsAdapter>,
     budget: ResponseAudioBudget,
     expression: Arc<crate::expression::ExpressionRuntime>,
-    sentence_expression_llm: Option<Arc<LlmService>>,
     mut sentence_rx: mpsc::Receiver<String>,
     audio_tx: mpsc::Sender<SentenceAudio>,
     audio_started: Arc<AtomicBool>,
     speech_context: Option<SentenceSpeechContext>,
-    trace_context: Option<TtsTraceContext>,
     debug_output: bool,
     channel_id: String,
     user_id: String,
-    cancel_token: Option<CancellationToken>,
-    output: Option<Arc<crate::modules::delivery::OutputProducer>>,
+    trace: TtsTraceContext,
 ) -> anyhow::Result<()> {
     loop {
-        if let Some(output) = &output {
-            output.wait_open().await?;
-        }
-        let sentence = if let Some(cancel_token) = cancel_token.as_ref() {
-            tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => return Ok(()),
-                sentence = sentence_rx.recv() => sentence,
-            }
-        } else {
-            sentence_rx.recv().await
+        let sentence = tokio::select! {
+            biased;
+            _ = admission.turn.token.cancelled() => return Ok(()),
+            sentence = sentence_rx.recv() => sentence,
         };
         let Some(sentence) = sentence else {
             break;
@@ -1116,6 +710,7 @@ async fn stream_tts_sentences(
             continue;
         }
 
+        admission.check(false).await?;
         debug_component_text(
             debug_output,
             "tts",
@@ -1126,31 +721,15 @@ async fn stream_tts_sentences(
         let speech_context = speech_context
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("sentence synthesis has no frozen generation"))?;
-        if let Some(output) = &output {
-            output.wait_open().await?;
-        }
         let expression_input = speech_context.input_for_sentence(sentence);
-        let baseline_speech = expression
+        let speech = expression
             .speech_for_context(
-                &context,
+                &admission.context,
                 &speech_context.generation,
-                expression_input.clone(),
+                expression_input,
                 true,
             )
             .await?;
-        let speech = resolve_sentence_speech(
-            expression.clone(),
-            &context,
-            &speech_context.generation,
-            sentence_expression_llm.clone(),
-            expression_input,
-            baseline_speech,
-            trace_context.clone(),
-            debug_output,
-            &channel_id,
-            &user_id,
-        )
-        .await?;
         let request = TtsRequest::with_speech(sentence, &speech);
         let adjustments = tts.provider_adjustments(&request).await;
         if !adjustments.is_empty() {
@@ -1162,43 +741,14 @@ async fn stream_tts_sentences(
                 Some((&channel_id, &user_id)),
             );
         }
-        if let Some(output) = &output {
-            output.wait_open().await?;
-        }
-        let synth = tts.synthesize_request(&request, budget.clone());
-        let audio_bytes = if let Some(cancel_token) = cancel_token.as_ref() {
-            tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => return Ok(()),
-                result = synth => match result {
-                    Ok(audio_bytes) => audio_bytes,
-                    Err(error) => {
-                        return Err(error);
-                    }
-                },
-            }
-        } else {
-            match synth.await {
-                Ok(audio_bytes) => audio_bytes,
-                Err(error) => {
-                    return Err(error);
-                }
-            }
+        admission.check(true).await?;
+        let audio_bytes = tokio::select! {
+            biased;
+            _ = admission.turn.token.cancelled() => return Ok(()),
+            bytes = trace.call("sentence", tts.synthesize_request(&request, budget.clone())) => bytes?,
         };
-
-        if let Some(output) = &output {
-            output.wait_open().await?;
-        }
-        let payload = match tts_bytes_to_pcm_payload(audio_bytes.into_buffer()) {
-            Ok(payload) => payload,
-            Err(error) => {
-                return Err(error);
-            }
-        };
-
-        if payload.data.is_empty() {
-            continue;
-        }
+        admission.check(false).await?;
+        let payload = tts_bytes_to_pcm_payload(audio_bytes.into_buffer())?;
 
         let silence =
             pcm16_silence_payload(payload.sample_rate, payload.channels, TTS_SENTENCE_GAP_MS)?;
@@ -1220,93 +770,14 @@ async fn stream_tts_sentences(
 }
 
 pub fn tts_bytes_to_pcm_payload(bytes: AudioBuffer) -> anyhow::Result<AudioPayload> {
-    if let Some((data, sample_rate, channels)) = pcm16_payload_from_wav(&bytes)? {
-        return Ok(AudioPayload {
-            data: bytes.slice(data),
-            sample_rate,
-            channels,
-            format: AudioFormat::Pcm16,
-        });
-    }
-
-    // The TTS adapter contract historically returned WAV bytes, but keep a
-    // conservative raw-PCM fallback for test/noop/custom adapters.
+    let (data, sample_rate, channels) = crate::modules::delivery::audio::pcm16_wav(&bytes)?;
     Ok(AudioPayload {
-        data: bytes,
-        sample_rate: 24000,
-        channels: 1,
+        source: AudioSource::Tts,
+        data: bytes.slice(data),
+        sample_rate,
+        channels,
         format: AudioFormat::Pcm16,
     })
-}
-
-fn pcm16_payload_from_wav(
-    bytes: &[u8],
-) -> anyhow::Result<Option<(std::ops::Range<usize>, u32, u16)>> {
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Ok(None);
-    }
-
-    let mut pos = 12usize;
-    let mut channels = None;
-    let mut sample_rate = None;
-    let mut bits_per_sample = None;
-    let mut audio_format = None;
-    let mut data_range = None;
-
-    while pos + 8 <= bytes.len() {
-        let chunk_id = &bytes[pos..pos + 4];
-        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into()?) as usize;
-        let data_start = pos + 8;
-        let data_end = data_start.saturating_add(size);
-        if data_end > bytes.len() {
-            break;
-        }
-
-        match chunk_id {
-            b"fmt " if size >= 16 => {
-                audio_format = Some(u16::from_le_bytes(
-                    bytes[data_start..data_start + 2].try_into()?,
-                ));
-                channels = Some(u16::from_le_bytes(
-                    bytes[data_start + 2..data_start + 4].try_into()?,
-                ));
-                sample_rate = Some(u32::from_le_bytes(
-                    bytes[data_start + 4..data_start + 8].try_into()?,
-                ));
-                bits_per_sample = Some(u16::from_le_bytes(
-                    bytes[data_start + 14..data_start + 16].try_into()?,
-                ));
-            }
-            b"data" => data_range = Some((data_start, data_end)),
-            _ => {}
-        }
-
-        let padded = size + (size % 2);
-        pos = data_start.saturating_add(padded);
-    }
-
-    let Some((data_start, data_end)) = data_range else {
-        anyhow::bail!("WAV missing data chunk");
-    };
-    let channels = channels.unwrap_or(1);
-    let sample_rate = sample_rate.unwrap_or(24_000);
-    let bits_per_sample = bits_per_sample.unwrap_or(16);
-    let audio_format = audio_format.unwrap_or(1);
-
-    if audio_format != 1 || bits_per_sample != 16 {
-        anyhow::bail!(
-            "unsupported WAV format: audio_format={}, bits_per_sample={}",
-            audio_format,
-            bits_per_sample
-        );
-    }
-
-    let data_end = data_end - (data_end - data_start) % 2;
-    anyhow::ensure!(
-        data_end - data_start <= MAX_PCM_PAYLOAD_BYTES,
-        "PCM payload exceeds 2 MiB"
-    );
-    Ok(Some((data_start..data_end, sample_rate, channels.max(1))))
 }
 
 pub fn pcm16_silence_payload(
@@ -1323,6 +794,7 @@ pub fn pcm16_silence_payload(
         .ok_or_else(|| anyhow::anyhow!("PCM silence size overflow"))?;
     anyhow::ensure!(bytes <= MAX_PCM_PAYLOAD_BYTES, "PCM silence exceeds 2 MiB");
     Ok(AudioPayload {
+        source: AudioSource::Tts,
         data: AudioBuffer::input(vec![0u8; bytes]),
         sample_rate,
         channels: channels.max(1),
@@ -1370,25 +842,27 @@ fn drain_speakable_segment(buffer: &mut String, final_flush: bool) -> Option<Str
 
 pub(super) async fn stream_llm_response(
     modules: &InteractionServices,
-    llm: &LlmService,
     channel: &dyn ChannelAdapter,
     target: &DeliveryTarget,
     channel_id: &str,
     user_id: &str,
     event_bus: &EventBus,
-    messages: &[ChatMessage],
+    tokens: TextStream,
     debug_output: bool,
     turn: Option<&VoiceTurn>,
 ) -> anyhow::Result<String> {
+    let admitted = turn.ok_or_else(|| anyhow::anyhow!("text stream has no admitted turn"))?;
+    let Some(tokens) = start_response(modules, admitted, channel_id, user_id, tokens).await? else {
+        return Ok(String::new());
+    };
     stream_generated_text(
         modules,
-        llm,
         channel,
         target,
         channel_id,
         user_id,
         event_bus,
-        messages,
+        tokens,
         debug_output,
         turn,
         None,
@@ -1408,13 +882,12 @@ struct GeneratedText {
 /// the original writer or start another dispatch for the same representation.
 async fn stream_generated_text(
     modules: &InteractionServices,
-    llm: &LlmService,
     channel: &dyn ChannelAdapter,
     target: &DeliveryTarget,
     channel_id: &str,
     user_id: &str,
     event_bus: &EventBus,
-    messages: &[ChatMessage],
+    tokens: TextStream,
     debug_output: bool,
     turn: Option<&VoiceTurn>,
     sentence_tx: Option<mpsc::Sender<String>>,
@@ -1422,18 +895,24 @@ async fn stream_generated_text(
     use alia_core::text_delivery::{
         MAX_TEXT_BYTES, MAX_TEXT_CHUNK_BYTES, MAX_TEXT_CHUNKS, TextChunk, TextFrame,
     };
-    let mut tokens =
-        match cancellable_stage(turn, "llm_stream_start", llm.text_stream(messages)).await? {
-            Some(tokens) => tokens,
-            None => return Ok(String::new()),
-        };
+    let turn = turn.ok_or_else(|| anyhow::anyhow!("model stream has no admitted turn"))?;
+    let binding = turn.generation_context().await?.lease().binding();
+    let context = modules.context.clone();
+    let mut tokens = tokens;
     let generated = Arc::new(Mutex::new(GeneratedText::default()));
     let state = generated.clone();
     let stream_channel = channel_id.to_owned();
     let stream_user = user_id.to_owned();
     let bus = event_bus.clone();
-    let output = turn.and_then(|turn| turn.output.clone());
+    let mut admission = StreamContext {
+        context,
+        turn: turn.clone(),
+        binding,
+        purpose: ContextUse::ResponseCommit,
+        last_resume: None,
+    };
     let text = async_stream::try_stream! {
+        let mut first = true;
         let mut pending = String::new();
         let mut sentence_buffer = String::new();
         let mut sentence_tx = sentence_tx;
@@ -1441,7 +920,7 @@ async fn stream_generated_text(
         let mut offset = 0;
         let mut ended = false;
         loop {
-            if let Some(output) = &output { output.wait_open().await?; }
+            admission.check(first).await?;
             let next = if ended || pending.len() >= 512 {
                 None
             } else if pending.is_empty() {
@@ -1449,7 +928,8 @@ async fn stream_generated_text(
             } else {
                 tokio::time::timeout(Duration::from_millis(40), tokens.next()).await.ok()
             };
-            if let Some(output) = &output { output.wait_open().await?; }
+            admission.check(first).await?;
+            first = false;
             let timed_flush = next.is_none();
             match next {
                 Some(Some(Ok(chunk))) => {
@@ -1484,9 +964,11 @@ async fn stream_generated_text(
                 }
                 let chunk = pending[..boundary].to_owned();
                 pending.drain(..boundary);
+                admission.check(true).await?;
                 yield TextFrame::Chunk(TextChunk { sequence, utf8_offset: offset, text: chunk.clone() });
                 // The adapter requested the next frame only after durable offer
                 // and its previous write attempt. This event is not read evidence.
+                admission.check(false).await?;
                 bus.publish(ServerEvent::StreamChunk { channel_id: stream_channel.clone(), user_id: stream_user.clone(), chunk: chunk.clone() });
                 sequence += 1;
                 offset += chunk.len() as u64;
@@ -1495,7 +977,7 @@ async fn stream_generated_text(
                 drop(sentence_tx);
                 let error = state.lock().unwrap().error.clone();
                 if let Some(error) = error { Err(anyhow::anyhow!(error))?; }
-                if state.lock().unwrap().body.trim().is_empty() { Err(anyhow::anyhow!("model generated an empty response"))?; }
+                admission.check(true).await?;
                 state.lock().unwrap().complete = true;
                 yield TextFrame::End { chunks: sequence, utf8_bytes: offset };
                 break;
@@ -1506,7 +988,7 @@ async fn stream_generated_text(
         let record = super::delivery::text_stream(
             modules,
             target,
-            turn,
+            Some(turn),
             "text:response",
             json!({"representation":"plain_utf8","source":"model_stream"}),
             Box::pin(text),
@@ -1535,109 +1017,4 @@ async fn stream_generated_text(
         user_id: user_id.into(),
     });
     Ok(std::mem::take(&mut state.body))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::expression::ProsodyControls;
-
-    fn test_input() -> ExpressionInput {
-        ExpressionInput {
-            response_text: "好，问题找到了，但这里先别动。".to_string(),
-            route: Some("major_llm".to_string()),
-            channel_id: "test-channel".to_string(),
-            user_id: "test-user".to_string(),
-            dialogue_act: "respond".to_string(),
-            content_tone: "neutral".to_string(),
-            user_state: Default::default(),
-            device_context: Default::default(),
-            safety_context: Default::default(),
-            conversation_context: Default::default(),
-            constraints: ExpressionConstraints {
-                allow_playful: true,
-                ..Default::default()
-            },
-            memory_context: None,
-            voice_output: true,
-            hardware_control: false,
-            tts_capabilities: None,
-            expression_capabilities: None,
-        }
-    }
-
-    fn test_speech(style: &str) -> SpeechExpression {
-        SpeechExpression {
-            style: style.to_string(),
-            intensity: 0.5,
-            voice_profile: None,
-            prosody: ProsodyControls {
-                rate: 1.0,
-                energy: 0.5,
-                pitch_shift: 0.0,
-                pause_bias: 0.0,
-            },
-        }
-    }
-
-    #[test]
-    fn parses_sentence_expression_patch_from_fenced_batch() {
-        let patch = parse_sentence_expression_response(
-            r#"```json
-{"items":[{"sentence_index":0,"dialogue_act":"warn","content_tone":"safety","style":"serious","intensity":0.32,"prosody_delta":{"rate":-0.03,"energy":-0.05,"pitch_shift":0.0,"pause_bias":0.1},"confidence":0.86,"reason_code":"caution_after_progress"}]}
-```"#,
-        )
-        .unwrap();
-
-        assert_eq!(
-            normalize_dialogue_act(patch.dialogue_act.as_deref()).unwrap(),
-            "warn"
-        );
-        assert_eq!(normalize_style(patch.style.as_deref()).unwrap(), "serious");
-        assert_eq!(patch.prosody_delta.unwrap().pause_bias, 0.1);
-        assert!(patch.confidence > 0.8);
-    }
-
-    #[test]
-    fn cheerful_override_needs_high_confidence_when_baseline_is_serious() {
-        let input = test_input();
-        let baseline = test_speech("serious");
-        let patch = SentenceExpressionLlmPatch {
-            sentence_index: Some(0),
-            dialogue_act: Some("celebrate".to_string()),
-            content_tone: Some("playful".to_string()),
-            style: Some("cheerful".to_string()),
-            intensity: Some(0.5),
-            prosody_delta: None,
-            confidence: 0.7,
-            reason_code: None,
-        };
-
-        assert!(!style_override_allowed(
-            "cheerful", &input, &baseline, &patch
-        ));
-    }
-
-    #[test]
-    fn prosody_delta_respects_volume_and_night_caps() {
-        let mut input = test_input();
-        input.safety_context.volume_limit = Some(0.4);
-        input.safety_context.night_mode = true;
-        let mut speech = test_speech("calm");
-
-        apply_sentence_prosody_delta(
-            &mut speech,
-            SentenceProsodyDelta {
-                rate: 0.2,
-                energy: 0.5,
-                pitch_shift: 0.2,
-                pause_bias: -0.5,
-            },
-            &input,
-        );
-
-        assert!(speech.prosody.rate <= 1.0);
-        assert!(speech.prosody.energy <= 0.35);
-        assert!(speech.prosody.pause_bias >= 0.08);
-    }
 }

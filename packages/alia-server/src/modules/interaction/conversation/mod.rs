@@ -53,6 +53,11 @@ pub trait ConversationStore: Send + Sync {
         source_relationship_epoch: i64,
     ) -> anyhow::Result<Uuid>;
 
+    /// A voice source is one atomic insert. A text-only store cannot consume it.
+    async fn append_voice_source(&self, _source: VoiceSource<'_>) -> anyhow::Result<Uuid> {
+        anyhow::bail!("conversation store does not support device audio")
+    }
+
     /// Persist a traceable agent event, reporting any failure to the caller.
     async fn append_event(
         &self,
@@ -69,4 +74,18 @@ pub struct ConversationEventEntry {
     pub actor: String,
     pub summary: Option<String>,
     pub payload: serde_json::Value,
+}
+
+pub struct VoiceSource<'a> {
+    pub(super) owner: Uuid,
+    pub(super) session: Uuid,
+    pub(super) request: Uuid,
+    pub(super) channel: &'a str,
+    pub(super) text: &'a str,
+    pub(super) received: chrono::DateTime<chrono::Utc>,
+    pub(super) privacy: i64,
+    pub(super) relationship: i64,
+    /// One-shot clips arrive complete. A Live source is reserved at Begin,
+    /// before it is known whether the user will provide audio.
+    pub(super) facts: Option<&'a serde_json::Value>,
 }

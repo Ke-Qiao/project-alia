@@ -1,18 +1,14 @@
 use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result};
-use rig_core::{
-    message::ToolName,
-    tool::{DynamicTool, ToolOutput},
-};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{AdapterDescriptor, EmbodimentService};
 use crate::{
-    providers::adapter::ToolContext,
-    tools::entry::{ToolEntry, tool_error},
+    providers::adapter::ToolResult,
+    tools::entry::{DynamicTool, ToolEntry},
 };
 
 const SOURCE: &str = "component:embodiment";
@@ -28,31 +24,30 @@ fn id_schema() -> Value {
 }
 
 pub(super) fn status(owner: Weak<EmbodimentService>) -> Result<Arc<ToolEntry>> {
-    let dynamic = DynamicTool::new_with_context(
-        ToolName::new("embodiment_operation_status")?,
+    let dynamic = DynamicTool::new(
+        "embodiment_operation_status",
         "Read the current user's durable physical operation evidence. An accepted goal is not completed; cancellation is not proof that motion stopped.",
         id_schema(),
-        move |context, args| {
+        move |caller, args| {
             let owner = owner.clone();
+            let user_id = caller.user_id;
             Box::pin(async move {
-                let owner = owner
-                    .upgrade()
-                    .context("operation owner unavailable")
-                    .map_err(tool_error)?;
-                let caller = context.require::<ToolContext>().map_err(tool_error)?;
-                let arg: OperationArgument = serde_json::from_value(args).map_err(tool_error)?;
+                let owner = owner.upgrade().context("operation owner unavailable")?;
+                let arg: OperationArgument = serde_json::from_value(args)?;
                 let record = owner
-                    .get(caller.user_id, arg.operation_id)
-                    .await
-                    .map_err(tool_error)?
-                    .context("operation not found")
-                    .map_err(tool_error)?;
-                Ok(ToolOutput::json(
-                    serde_json::to_value(record).map_err(tool_error)?,
-                ))
+                    .get(user_id, arg.operation_id)
+                    .await?
+                    .context("operation not found")?;
+                Ok(ToolResult {
+                    presentation: None,
+                    call_id: String::new(),
+                    success: true,
+                    output: serde_json::to_value(record)?,
+                    display: None,
+                })
             })
         },
-    );
+    )?;
     ToolEntry::dynamic(
         dynamic,
         SOURCE,
@@ -88,33 +83,27 @@ pub(super) fn adapter_entries(
             let owner = owner.clone();
             let probe = owner.clone();
             let id = descriptor.adapter_id.clone();
-            let dynamic = DynamicTool::new_with_context(
-                ToolName::new(name)?,
-                description,
-                schema,
-                move |context, args| {
-                    let owner = owner.clone();
-                    let id = id.clone();
-                    Box::pin(async move {
-                        let owner = owner
-                            .upgrade()
-                            .context("operation owner unavailable")
-                            .map_err(tool_error)?;
-                        let caller = context.require::<ToolContext>().map_err(tool_error)?;
-                        let record = if cancel {
-                            let arg: OperationArgument =
-                                serde_json::from_value(args).map_err(tool_error)?;
-                            owner.cancel(&id, &caller, arg.operation_id).await
-                        } else {
-                            owner.submit(&id, &caller, args).await
-                        }
-                        .map_err(tool_error)?;
-                        Ok(ToolOutput::json(
-                            serde_json::to_value(record).map_err(tool_error)?,
-                        ))
+            let dynamic = DynamicTool::new(name, description, schema, move |caller, args| {
+                let owner = owner.clone();
+                let id = id.clone();
+                let caller = caller.clone();
+                Box::pin(async move {
+                    let owner = owner.upgrade().context("operation owner unavailable")?;
+                    let record = if cancel {
+                        let arg: OperationArgument = serde_json::from_value(args)?;
+                        owner.cancel(&id, &caller, arg.operation_id).await
+                    } else {
+                        owner.submit(&id, &caller, args).await
+                    }?;
+                    Ok(ToolResult {
+                        presentation: None,
+                        call_id: String::new(),
+                        success: true,
+                        output: serde_json::to_value(record)?,
+                        display: None,
                     })
-                },
-            )
+                })
+            })?
             .with_liveness(move || probe.upgrade().is_some_and(|owner| !owner.is_closed()));
             Ok(ToolEntry::dynamic(
                 dynamic,

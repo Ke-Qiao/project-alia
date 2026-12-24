@@ -14,6 +14,22 @@
 # url = "https://mcp.example.invalid/mcp"
 # token_env = "ALIA_NOTES_MCP_TOKEN"
 #
+# OAuth alternative for a pre-registered authorization-code client (PKCE S256).
+# Use this instead of token_env in the service's HTTP transport.
+# Register the exact callback below with the provider:
+# https://api.alia.example/api/v1/tools/mcp/services/notes/authorization/callback
+# Provision the credential file's parent directory for Alia only (mode 0700).
+# [plugins.mcp.transport.oauth]
+# issuer = "https://identity.example.invalid"
+# authorization_url = "https://identity.example.invalid/authorize"
+# token_url = "https://identity.example.invalid/token"
+# client_id = "registered-alia-client"
+# client_secret_env = "ALIA_NOTES_OAUTH_CLIENT_SECRET" # omit for a public client
+# scopes = ["notes.read"]
+# callback_origin = "https://api.alia.example"
+# console_origin = "https://alia.example"
+# credential_file = "/var/lib/alia/credentials/notes.json"
+#
 # A stdio service runs with host account permissions. Only use a trusted native
 # executable; this is not a WASM sandbox. The executable is copied after its hash
 # is verified; script interpreters, libraries and paths passed in args remain

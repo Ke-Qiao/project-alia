@@ -15,6 +15,8 @@ import { aliaApiUrl } from '@/lib/api-url';
 import { login } from '@/lib/api/generated';
 import { sessionStore } from '@/lib/auth/session';
 import { useMutation } from '@/lib/data';
+import { mockEnabled } from '@/lib/mock';
+import { mockDataset } from '@/lib/mock/dataset';
 
 export function LoginForm() {
   const { trigger, isMutating } = useMutation(login);
@@ -49,19 +51,25 @@ export function LoginForm() {
     }
   }
 
+  function signInToDemo() {
+    if (!mockEnabled) return;
+    const { user, password } = mockDataset.accounts[0];
+    void handleSubmit({ email: user.email, password });
+  }
+
   return (
-    <Card className="w-full max-w-sm">
+    <Card className="w-full max-w-[25rem]">
       <CardHeader>
-        <CardTitle render={<h1 />}>登录 Alia</CardTitle>
-        <CardDescription>使用邮箱和密码登录。</CardDescription>
+        <CardTitle className="font-medium text-base" render={<h1 />}>登录</CardTitle>
+        <CardDescription>使用账号邮箱与密码登录控制台。</CardDescription>
       </CardHeader>
       <CardPanel>
         <Form className="flex flex-col gap-4" errors={fieldErrors} onFormSubmit={handleSubmit}>
           {sessionExpired && !formError && (
             <Alert variant="warning">
               <TriangleAlertIcon />
-              <AlertTitle>登录已过期</AlertTitle>
-              <AlertDescription>请重新登录以继续。</AlertDescription>
+              <AlertTitle>会话已过期</AlertTitle>
+              <AlertDescription>当前登录状态已失效，请重新登录。</AlertDescription>
             </Alert>
           )}
           {formError && (
@@ -83,10 +91,15 @@ export function LoginForm() {
           </Field>
           <Button className="w-full" loading={isMutating} type="submit">登录</Button>
         </Form>
+        {mockEnabled && (
+          <Button className="mt-2 w-full" disabled={isMutating} onClick={signInToDemo} type="button" variant="outline">
+            用演示账号登录
+          </Button>
+        )}
       </CardPanel>
-      <CardFooter className="justify-center gap-1 text-muted-foreground text-sm">
-        还没有账号？
-        <Button render={<Link href="/register" />} variant="link">注册</Button>
+      <CardFooter className="justify-center gap-1 border-t py-3 text-muted-foreground text-sm">
+        尚未注册账号？
+        <Button render={<Link href="/register" />} variant="link">创建账号</Button>
       </CardFooter>
     </Card>
   );

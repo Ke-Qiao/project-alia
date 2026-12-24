@@ -29,6 +29,7 @@ function initClient() {
     auth: () => sessionStore.get()?.accessToken,
     fetch: createAuthFetch(
       refreshAccessToken,
+      sessionStore,
       mockEnabled && typeof window !== 'undefined' ? createBrowserMockHost().fetch : undefined
     )
   });

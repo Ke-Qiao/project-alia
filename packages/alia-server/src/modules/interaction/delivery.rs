@@ -1,5 +1,11 @@
 use super::turn::VoiceTurn;
-use crate::modules::delivery::transport::{AudioPayloadStream, DeliveryTarget, TextPayloadStream};
+use crate::modules::delivery::{
+    audio::{AudioBudgetOwner, EncodedAudio, ResponseAudioBudget, validate_native_wav},
+    transport::{
+        AudioFormat, AudioPayload, AudioPayloadStream, AudioSource, DeliveryTarget,
+        TextPayloadStream,
+    },
+};
 use crate::{
     modules::delivery::{
         AudioDelivery, TextDelivery,
@@ -22,6 +28,7 @@ pub(super) async fn prepare_response(
     let owner = Uuid::parse_str(user_id)
         .map_err(|_| anyhow::anyhow!("identity_unlinked: output requires a real account"))?;
     let mut state = turn.context.lock().await;
+    anyhow::ensure!(!turn.token.is_cancelled(), "output turn was cancelled");
     if let Some(id) = turn.response_id.get() {
         return Ok(*id);
     }
@@ -45,6 +52,7 @@ pub(super) async fn prepare_response(
     // Once admission has been attempted, even an unknown database acknowledgement
     // must be retried with this immutable context rather than a fresh lease.
     state.frozen = true;
+    state.tools_closed = true;
     let notice_text = lease.notice_text();
     let kind = if notice_text.is_some() {
         "source_notice"
@@ -217,7 +225,7 @@ pub(super) async fn audio(
         .ok_or_else(|| anyhow::anyhow!("audio has no pinned original channel"))?
         .clone();
     anyhow::ensure!(
-        target.voice == turn.voice_scope,
+        channel.capabilities().voice_output && target.voice == turn.voice_scope,
         "audio target differs from original voice scope"
     );
     if let Some(literal) = turn.context.lock().await.lease()?.notice_text() {
@@ -240,10 +248,95 @@ pub(super) async fn audio(
         .deliver_audio(AudioDelivery {
             response_id,
             output_key: output_key.into(),
-            content: json!({"text":text}),
+            content: json!({"source":AudioSource::Tts,"text":text}),
             channel,
             target: target.clone(),
             audio,
+            cancel: turn.token.clone(),
+        })
+        .await?)
+}
+
+/// A final audio-only reply enters the same single-dispatch ledger as TTS.
+/// Neither the candidate nor its bytes are persisted in the delivery intent.
+pub(super) async fn native_audio(
+    modules: &InteractionServices,
+    target: &DeliveryTarget,
+    turn: &VoiceTurn,
+    audio: EncodedAudio,
+) -> anyhow::Result<DeliveryRecord> {
+    use sha2::{Digest, Sha256};
+    let frames = validate_native_wav(&audio)?;
+    anyhow::ensure!(
+        turn.speech
+            .as_ref()
+            .is_some_and(|plan| plan.output.native())
+            && turn.native_reply.get().is_some_and(|reply| {
+                reply.frames == frames
+                    && audio.owner() == AudioBudgetOwner::StandaloneRequest(reply.id)
+                    && std::ptr::eq::<[u8]>(reply.audio.as_ref(), audio.as_ref())
+            }),
+        "native playback requires the frozen terminal audio"
+    );
+    let channel = turn
+        .output_channel
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("native audio has no pinned channel"))?;
+    let output = turn
+        .output
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("native audio has no original output"))?;
+    anyhow::ensure!(
+        channel.capabilities().voice_output
+            && target.voice == turn.voice_scope
+            && target.voice == Some(output.scope())
+            && output.owner() == Uuid::parse_str(&target.user_id)?
+            && output.request_id() == turn.id
+            && turn.context.lock().await.lease()?.notice_text().is_none(),
+        "native audio differs from original output or notice authority"
+    );
+    output.wait_open().await?;
+    let response_id = prepare_response(
+        modules,
+        Some(turn),
+        channel.channel_id(),
+        &target.user_id,
+        None,
+        "assistant_response",
+    )
+    .await?;
+    // Hold both credits during the copy. An exhausted global pool
+    // must not let candidates wait forever on their own reservations.
+    let budget = ResponseAudioBudget::for_response(response_id)?;
+    let audio = tokio::select! {
+        biased;
+        _ = turn.token.cancelled() => anyhow::bail!("audio transfer cancelled"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(2), budget.copy_from_slice(&audio)) => result??,
+    };
+    let content = json!({"source":AudioSource::Native, "format":"wav_pcm16le",
+        "sample_rate_hz":16_000, "channels":1, "sample_frames":frames,
+        "sha256":format!("{:x}", Sha256::digest(&audio))});
+    let payload = AudioPayload {
+        source: AudioSource::Native,
+        data: audio.into_buffer(),
+        sample_rate: 16_000,
+        channels: 1,
+        format: AudioFormat::Wav,
+    };
+    output.wait_open().await?;
+    anyhow::ensure!(
+        !turn.token.is_cancelled(),
+        "native reply cancelled before dispatch"
+    );
+    Ok(modules
+        .delivery
+        .deliver_audio(AudioDelivery {
+            response_id,
+            output_key: "speech:native".into(),
+            content,
+            channel,
+            target: target.clone(),
+            audio: Box::pin(futures::stream::iter([Ok(payload)])),
             cancel: turn.token.clone(),
         })
         .await?)

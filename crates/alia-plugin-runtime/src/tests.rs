@@ -179,6 +179,7 @@ async fn oversized_output_and_guest_error_are_bounded_before_copy() {
     // Direct vendor regression: the SDK itself, before Alia maps errors, is bounded.
     let error = tokio::task::spawn_blocking(move || {
         let mut plugin = extism::PluginBuilder::new(huge_error)
+            .with_wasmtime_config(runtime_config())
             .with_cache_disabled()
             .with_wasi(false)
             .build()

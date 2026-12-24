@@ -95,7 +95,7 @@ where
         db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
             "INSERT INTO chat_messages(id,session_id,user_id,role,content,source_received_at,source_privacy_epoch) VALUES($1,$2,$3,'user',$4,$5,0)",
             vec![source.into(),session.into(),owner.to_string().into(),query.into(),received_at.into()])).await.unwrap();
-        let context = ContextService::new(db.clone(), std::sync::Arc::new(alia_server::providers::embedding::NoopEmbedding));
+        let context = ContextService::new(db.clone(), std::sync::Arc::new(alia_server::providers::embedding::DisabledEmbedding));
         context.initialize_policy(ContextPolicy::from_config(&memory_config(), &Default::default()).unwrap()).await.unwrap();
         let generation = context.materialize(ContextSource {
             owner_id:owner,request_id:request,channel_id:"test-channel".into(),
@@ -391,4 +391,25 @@ async fn llm_selected_capture_updates_existing_preference_memory() {
         assert_eq!(stored[0].importance, 0.8);
     })
     .await;
+}
+
+#[tokio::test]
+async fn working_focus_capture_uses_a_separate_intraday_importance_threshold() {
+    with_capture_fixture(|memory, pending| async move {
+        let llm = StaticLlm::new(r#"{"memories":[
+            {"content":"今天下午三点去拔智齿","memory_layer":"episodic","importance":0.35,"confidence":0.9},
+            {"content":"刚把水烧上了","memory_layer":"episodic","importance":0.34,"confidence":0.9},
+            {"content":"今天晚饭吃了酸汤鱼","memory_layer":"episodic","importance":0.6,"confidence":0.64},
+            {"content":"喜欢微辣","memory_layer":"preference","importance":0.35,"confidence":0.9}]}"#);
+        let trace = capture_turn_memory_with_model(&llm.service(), &memory, &pending, &memory_config()).await;
+        assert_eq!((trace.stored,trace.skipped),(1,3),"{trace:?}");
+        let rows = memory.list(pending.user_id, MemoryListOpts::default()).await.unwrap();
+        assert_eq!(rows.len(),1);
+        let event = &rows[0];
+        assert_eq!(event.metadata["retention"],"intraday");
+        assert_eq!((&*event.memory_layer,&*event.kind,&*event.scope,&*event.node_type),("episodic","episodic","user","event"));
+        assert!(event.expires_at.is_none());
+        let retry = capture_turn_memory_with_model(&llm.service(), &memory, &pending, &memory_config()).await;
+        assert_eq!(retry.stored,0);
+    }).await;
 }

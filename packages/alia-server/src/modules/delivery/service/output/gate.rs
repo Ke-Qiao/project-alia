@@ -23,12 +23,16 @@ pub(super) struct Hold {
 #[derive(Debug)]
 pub(super) struct Gate {
     pub hold: Option<Hold>,
+    pub last_resumed: Option<Uuid>,
     pub retired: bool,
     pub producer_finished: bool,
+    pub tool_started: bool,
     pub media_owners: usize,
     pub last_speech: Option<u64>,
     pub deadline: Instant,
     pub budget: Duration,
+    decisions: std::collections::HashSet<Uuid>,
+    media_bytes: usize,
 }
 
 impl Gate {
@@ -39,13 +43,36 @@ impl Gate {
         );
         Ok(Self {
             hold: None,
+            last_resumed: None,
             retired: false,
             producer_finished: false,
+            tool_started: false,
             media_owners: 0,
             last_speech: None,
             deadline: now + OUTPUT_LIFETIME,
             budget,
+            decisions: Default::default(),
+            media_bytes: 0,
         })
+    }
+    /// This is a cumulative output limit. Last-drop ownership of the separate
+    /// in-flight pool must not let a long stream renew its answer allowance.
+    pub fn admit_media(&mut self, bytes: usize) -> anyhow::Result<()> {
+        use crate::modules::delivery::audio::MAX_RESPONSE_ENCODED_BYTES;
+        anyhow::ensure!(
+            bytes <= MAX_RESPONSE_ENCODED_BYTES - self.media_bytes,
+            "response audio exceeds 8 MiB"
+        );
+        self.media_bytes += bytes;
+        Ok(())
+    }
+    pub fn record_wait(&mut self, detection_id: Uuid) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.decisions.len() < alia_core::playback_control::MAX_CONTROL_COMMANDS
+                && self.decisions.insert(detection_id),
+            "wait detection is stale or capacity exhausted"
+        );
+        Ok(())
     }
     pub fn deadline(&self) -> Instant {
         self.hold.as_ref().map_or(self.deadline, |hold| {
@@ -121,23 +148,28 @@ impl Gate {
             return None;
         }
         let hold = self.hold.as_mut()?;
-        if hold.reason == HoldReason::ExplicitWait {
+        if hold.reason == HoldReason::ExplicitWait || through_sequence < hold.through_sequence {
             return None;
         }
         hold.reason = HoldReason::ExplicitWait;
+        hold.through_sequence = through_sequence;
         hold.semantic_deadline = None;
         Some(hold.id)
     }
     pub fn can_resume(&self, hold_id: Uuid, evidence: ResumeAuthorization, now: Instant) -> bool {
         self.is_alive(now)
             && !evidence.detection_id.is_nil()
+            && self.decisions.len() < alia_core::playback_control::MAX_CONTROL_COMMANDS
+            && !self.decisions.contains(&evidence.detection_id)
             && self
                 .last_speech
                 .is_none_or(|sequence| sequence <= evidence.through_sequence)
             && self.hold.as_ref().is_some_and(|hold| {
                 hold.id == hold_id
+                    && evidence.through_sequence >= hold.through_sequence
                     && (hold.reason == HoldReason::AcousticCandidate
-                        || evidence.kind == ResumeKind::ExplicitContinue)
+                        || (evidence.kind == ResumeKind::ExplicitContinue
+                            && evidence.through_sequence > hold.through_sequence))
             })
     }
     pub fn resume(&mut self, hold_id: Uuid, evidence: ResumeAuthorization, now: Instant) -> bool {
@@ -145,6 +177,8 @@ impl Gate {
             return false;
         }
         self.hold = None;
+        self.decisions.insert(evidence.detection_id);
+        self.last_resumed = Some(hold_id);
         true
     }
 }
@@ -182,11 +216,27 @@ mod tests {
             authorization(ResumeKind::FreshBackchannel, 20),
             now
         ));
-        assert!(gate.resume(
+        assert!(!gate.resume(
             hold.id,
             authorization(ResumeKind::ExplicitContinue, 20),
             now
         ));
+        let stale = authorization(ResumeKind::ExplicitContinue, 21);
+        gate.record_wait(stale.detection_id).unwrap();
+        assert!(!gate.resume(hold.id, stale, now));
+        let fresh = authorization(ResumeKind::ExplicitContinue, 21);
+        assert!(gate.resume(hold.id, fresh, now));
+        let second = gate.hold(HoldReason::AcousticCandidate, 21, now).unwrap();
+        assert!(!gate.resume(second.id, fresh, now));
+    }
+    #[test]
+    fn response_limit_is_not_renewed_between_deliveries() {
+        let mut gate = Gate::new(Instant::now(), DEFAULT_HOLD).unwrap();
+        for _ in 0..8 {
+            gate.admit_media(1_048_576).unwrap();
+        }
+        assert!(gate.admit_media(1).is_err());
+        assert_eq!(gate.media_bytes, 8_388_608);
     }
     #[test]
     fn expiry_cancellation_and_new_speech_never_release_old_hold() {

@@ -199,18 +199,6 @@ async fn memory_policy_settings_are_registered_without_backend_slot() {
     );
     assert!(
         settings
-            .get_entry("core.llm.roles.memory_capture")
-            .await
-            .is_some()
-    );
-    assert!(
-        settings
-            .get_entry("core.llm.roles.sentence_expression")
-            .await
-            .is_some()
-    );
-    assert!(
-        settings
             .get_entry("core.policies.insights.memory_consolidation_prompt")
             .await
             .is_some()
@@ -239,42 +227,6 @@ async fn expression_policy_settings_are_registered() {
     assert!(
         settings
             .get_entry("core.policies.expression.default_style")
-            .await
-            .is_some()
-    );
-    assert!(
-        settings
-            .get_entry("core.policies.expression.sentence_llm.enabled")
-            .await
-            .is_some()
-    );
-    assert!(
-        settings
-            .get_entry("core.policies.expression.sentence_llm.timeout_ms")
-            .await
-            .is_some()
-    );
-    assert!(
-        settings
-            .get_entry("core.policies.expression.sentence_llm.min_confidence")
-            .await
-            .is_some()
-    );
-    assert!(
-        settings
-            .get_entry("core.policies.expression.sentence_llm.cache_enabled")
-            .await
-            .is_some()
-    );
-    assert!(
-        settings
-            .get_entry("core.providers.gpt_sovits.max_speed_factor")
-            .await
-            .is_some()
-    );
-    assert!(
-        settings
-            .get_entry("core.providers.gpt_sovits.max_pitch_shift_semitones")
             .await
             .is_some()
     );
@@ -366,71 +318,41 @@ async fn core_services_are_not_exposed_as_replaceable_module_slots() {
 }
 
 #[tokio::test]
-async fn decision_routing_identity_restarts_and_legacy_restore_survives_persistence() {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut config = ServerConfig::load(&workspace.join("config/server.example.toml")).unwrap();
+async fn persisted_settings_cannot_select_a_model_or_replay_credentials() {
+    let config: ServerConfig =
+        toml::from_str(include_str!("../../../config/server.example.toml")).unwrap();
     let directory = SettingsDirectory::new();
     let path = directory.0.join("settings.toml");
     let settings = SettingsRegistry::new();
     settings.seed_from_config(&config).await;
     settings.set_persist_path(path.clone()).await;
+    let allowed = "core.policies.tools.max_tools_per_turn";
+    let initial = settings.get(allowed).await;
     for key in [
+        "core.deployment.conversation",
+        "core.deployment.profiles.chat.model",
+        "core.deployment.providers.local.credential_env",
+        "core.modules.stt",
+        "core.modules.tts",
+        "core.providers.llm.vendor.api_key",
+        "core.profiles.llm.chat.model",
         "core.llm.roles.routing",
-        "core.profiles.llm.jev.provider",
-        "core.profiles.llm.jev.kind",
-        "core.profiles.llm.jev.model",
-        "core.profiles.llm.jev.provider_specific.expected_model",
-        "core.providers.llm.typesafe.type",
-        "core.providers.llm.typesafe.base_url",
-        "core.providers.llm.typesafe.api_key",
-        "core.providers.llm.typesafe.api_key_env",
+        "core.policies.expression.sentence_llm.enabled",
+        "core.policies.tools.llm_candidate_filter_enabled",
+        "core.policies.routing.timeout_sec",
+        "core.profiles.voice.default.provider_specific.gpt_weights_path",
     ] {
-        let entry = settings.get_entry(key).await.unwrap();
-        assert!(entry.schema.unwrap().requires_restart, "{key}");
+        assert!(settings.get_entry(key).await.is_none(), "{key}");
+        let content = format!("\"{allowed}\" = 99\n\"{key}\" = 'invalid'\n");
+        std::fs::write(&path, &content).unwrap();
+        assert!(settings.load_persisted(&path).await.is_err(), "{key}");
+        assert_eq!(settings.get(allowed).await, initial);
+        assert!(settings.get_entry(key).await.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
     }
-    assert!(
-        settings
-            .get_entry("core.providers.llm.typesafe.api_key")
-            .await
-            .unwrap()
-            .schema
-            .unwrap()
-            .secret
-    );
-    assert!(
-        settings
-            .get_entry("core.profiles.llm.jev.temperature")
-            .await
-            .is_none()
-    );
-    settings.set("core.llm.roles.routing", json!("jev")).await;
     settings.save().await.unwrap();
-    let reloaded = SettingsRegistry::new();
-    reloaded.seed_from_config(&config).await;
-    reloaded.load_persisted(&path).await.unwrap();
-    let values = reloaded
-        .all()
-        .await
-        .into_iter()
-        .map(|(key, entry)| (key, entry.value))
-        .collect();
-    config.apply_routing_settings(&values).unwrap();
-    assert_eq!(config.llm.roles.routing, "jev");
-    // A non-null disabled value must override even a base config that now enables Jev.
-    reloaded
-        .set("core.llm.roles.routing", json!("legacy"))
-        .await;
-    reloaded.save().await.unwrap();
-    let restored = SettingsRegistry::new();
-    restored.seed_from_config(&config).await;
-    restored.load_persisted(&path).await.unwrap();
-    let values = restored
-        .all()
-        .await
-        .into_iter()
-        .map(|(key, entry)| (key, entry.value))
-        .collect();
-    config.apply_routing_settings(&values).unwrap();
-    assert_eq!(config.llm.roles.routing, "legacy");
-    assert!(std::fs::read_to_string(path).unwrap().contains("legacy"));
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains(allowed));
+    assert!(!saved.contains("deployment"));
+    assert!(!saved.contains(&config.deployment.profiles["chat"].model));
 }

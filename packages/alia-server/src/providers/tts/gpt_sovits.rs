@@ -4,17 +4,14 @@
 //! Connects to GPT-SoVITS HTTP API for high-quality voice synthesis.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::Client;
 use serde::Serialize;
-use serde_json::Value;
-use tokio::sync::RwLock;
 
-use super::http_body::{ERROR_BODY_BYTES, check_length, error_body, read_body};
+use super::http_body::{check_length, error_body, read_body};
 use crate::config::{ExpressionStyleSection, GptSovitsProviderSection, VoiceProfileSection};
 use crate::modules::delivery::audio::{
     EncodedAudio, MAX_ENCODED_PAYLOAD_BYTES, MAX_RESPONSE_ENCODED_BYTES, ResponseAudioBudget,
@@ -24,7 +21,6 @@ use crate::providers::adapter::{
     TtsAdapter, TtsAudioStream, TtsCapabilities, TtsProsodyLimits, TtsProviderAdjustment,
     TtsRequest,
 };
-use crate::settings::values::{bool_setting, f32_setting, string_setting, u64_setting};
 
 const MAX_TTS_STREAM_BYTES: usize = MAX_RESPONSE_ENCODED_BYTES;
 
@@ -67,23 +63,11 @@ struct SovitsRequest {
 /// GPT-SoVITS TTS adapter
 pub struct GptSovitsTts {
     client: Client,
-    config: Arc<RwLock<SovitsConfig>>,
-    weight_gate: Arc<RwLock<()>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WeightState {
-    PreloadedUnverified,
-    Unconfirmed {
-        gpt_acknowledged: bool,
-        sovits_acknowledged: bool,
-    },
-    Acknowledged,
+    config: SovitsConfig,
 }
 
 #[derive(Debug, Clone)]
 struct SovitsConfig {
-    weight_state: WeightState,
     endpoint: String,
     default_voice: String,
     default_profile: SovitsVoiceProfile,
@@ -127,8 +111,6 @@ struct SovitsProsodyMapping {
 #[derive(Debug, Clone)]
 struct SovitsVoiceProfile {
     model_name: Option<String>,
-    gpt_weights_path: Option<String>,
-    sovits_weights_path: Option<String>,
     ref_audio_path: Option<String>,
     aux_ref_audio_paths: Vec<String>,
     prompt_text: Option<String>,
@@ -155,55 +137,27 @@ impl GptSovitsTts {
         default_voice: &str,
         voice_profiles: &BTreeMap<String, VoiceProfileSection>,
         expression_styles: &BTreeMap<String, ExpressionStyleSection>,
-    ) -> Self {
-        Self::with_client(
-            Client::new(),
-            provider,
-            default_voice,
-            voice_profiles,
-            expression_styles,
-        )
-    }
-
-    fn with_client(
-        client: Client,
-        provider: &GptSovitsProviderSection,
-        default_voice: &str,
-        voice_profiles: &BTreeMap<String, VoiceProfileSection>,
-        expression_styles: &BTreeMap<String, ExpressionStyleSection>,
-    ) -> Self {
-        let voice_config = voice_profiles
-            .get(default_voice)
-            .cloned()
-            .unwrap_or_default();
-        if voice_config.provider != "gpt_sovits" {
-            tracing::warn!(
-                provider = %voice_config.provider,
-                "default voice profile is not configured for GPT-SoVITS; applying shared voice fields anyway"
-            );
-        }
-        let default_profile = SovitsVoiceProfile::from_voice_config(&voice_config);
-        let mut voice_profiles = voice_profiles
+    ) -> anyhow::Result<Self> {
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
+        let voice_config = voice_profiles.get(default_voice).ok_or_else(|| {
+            anyhow::anyhow!("profiles.default_voice must reference a declared voice")
+        })?;
+        anyhow::ensure!(
+            voice_config.provider == "gpt_sovits",
+            "profiles.default_voice: unsupported provider"
+        );
+        let default_profile = SovitsVoiceProfile::from_voice_config(voice_config);
+        let voice_profiles = voice_profiles
             .iter()
             .map(|(name, profile)| (name.clone(), SovitsVoiceProfile::from_voice_config(profile)))
             .collect::<BTreeMap<_, _>>();
-        voice_profiles
-            .entry(default_voice.to_owned())
-            .or_insert_with(|| default_profile.clone());
-        Self {
+        Ok(Self {
             client,
-            weight_gate: Arc::new(RwLock::new(())),
-            config: Arc::new(RwLock::new(SovitsConfig {
-                weight_state: if default_profile.gpt_weights_path.is_some()
-                    || default_profile.sovits_weights_path.is_some()
-                {
-                    WeightState::Unconfirmed {
-                        gpt_acknowledged: false,
-                        sovits_acknowledged: false,
-                    }
-                } else {
-                    WeightState::PreloadedUnverified
-                },
+            config: SovitsConfig {
                 endpoint: provider.endpoint.clone(),
                 default_voice: default_voice.to_owned(),
                 default_profile,
@@ -213,8 +167,8 @@ impl GptSovitsTts {
                 sample_rate_pitch_fallback_enabled: provider.sample_rate_pitch_fallback_enabled,
                 request_timeout_sec: provider.request_timeout_sec,
                 stream_idle_timeout_sec: provider.stream_idle_timeout_sec,
-            })),
-        }
+            },
+        })
     }
 }
 
@@ -291,8 +245,6 @@ impl SovitsVoiceProfile {
         let specific = &config.provider_specific;
         Self {
             model_name: non_empty(config.model_name.as_deref()),
-            gpt_weights_path: provider_string(specific, "gpt_weights_path"),
-            sovits_weights_path: provider_string(specific, "sovits_weights_path"),
             ref_audio_path: non_empty(config.reference_voice.as_deref()),
             aux_ref_audio_paths: provider_string_vec(specific, "aux_ref_audio_paths"),
             prompt_text: non_empty(config.style_prompt.as_deref()),
@@ -366,110 +318,7 @@ fn provider_bool(values: &BTreeMap<String, serde_json::Value>, key: &str, defaul
         .unwrap_or(default)
 }
 
-fn apply_sovits_provider_specific_setting(
-    profile: &mut SovitsVoiceProfile,
-    field: &str,
-    value: &serde_json::Value,
-) {
-    match field {
-        "gpt_weights_path" => {
-            profile.gpt_weights_path = value.as_str().and_then(|v| non_empty(Some(v)))
-        }
-        "sovits_weights_path" => {
-            profile.sovits_weights_path = value.as_str().and_then(|v| non_empty(Some(v)))
-        }
-        "aux_ref_audio_paths" => {
-            profile.aux_ref_audio_paths = value
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
-                .filter_map(|v| non_empty(Some(v)))
-                .collect();
-        }
-        "prompt_language" => {
-            if let Some(v) = value.as_str().and_then(|v| non_empty(Some(v))) {
-                profile.prompt_lang = v;
-            }
-        }
-        "text_split_method" => {
-            if let Some(v) = value.as_str().and_then(|v| non_empty(Some(v))) {
-                profile.text_split_method = v;
-            }
-        }
-        "batch_size" => {
-            if let Some(v) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
-                profile.batch_size = v;
-            }
-        }
-        "batch_threshold" => {
-            if let Some(v) = value.as_f64() {
-                profile.batch_threshold = v as f32;
-            }
-        }
-        "split_bucket" => {
-            if let Some(v) = value.as_bool() {
-                profile.split_bucket = v;
-            }
-        }
-        "speed_factor" => {
-            if let Some(v) = value.as_f64() {
-                profile.speed_factor = v as f32;
-            }
-        }
-        "fragment_interval" => {
-            if let Some(v) = value.as_f64() {
-                profile.fragment_interval = v as f32;
-            }
-        }
-        "seed" => {
-            if let Some(v) = value.as_i64().and_then(|v| i32::try_from(v).ok()) {
-                profile.seed = v;
-            }
-        }
-        "parallel_infer" => {
-            if let Some(v) = value.as_bool() {
-                profile.parallel_infer = v;
-            }
-        }
-        "repetition_penalty" => {
-            if let Some(v) = value.as_f64() {
-                profile.repetition_penalty = v as f32;
-            }
-        }
-        "sample_steps" => {
-            if let Some(v) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
-                profile.sample_steps = v;
-            }
-        }
-        "super_sampling" => {
-            if let Some(v) = value.as_bool() {
-                profile.super_sampling = v;
-            }
-        }
-        "overlap_length" => {
-            if let Some(v) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
-                profile.overlap_length = v;
-            }
-        }
-        "min_chunk_length" => {
-            if let Some(v) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
-                profile.min_chunk_length = v;
-            }
-        }
-        _ => {}
-    }
-}
-
 impl SovitsConfig {
-    fn ensure_weights_ready(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !matches!(self.weight_state, WeightState::Unconfirmed { .. }),
-            "GPT-SoVITS weight state unconfirmed; reapply configured weights before synthesis"
-        );
-        Ok(())
-    }
-
     fn request(
         &self,
         request: &TtsRequest,
@@ -772,91 +621,6 @@ impl StreamingWavPitchRewriter {
     }
 }
 
-async fn configure_remote_weights(
-    client: &Client,
-    config: &SovitsConfig,
-    current: &RwLock<SovitsConfig>,
-) -> anyhow::Result<()> {
-    let mut gpt_acknowledged = false;
-    let mut sovits_acknowledged = false;
-    // Cancellation leaves an unconfirmed state; HTTP cancellation cannot undo a remote switch.
-    current.write().await.weight_state = WeightState::Unconfirmed {
-        gpt_acknowledged,
-        sovits_acknowledged,
-    };
-    let timeout = Duration::from_secs(config.request_timeout_sec.max(1));
-    if let Some(path) = &config.default_profile.gpt_weights_path {
-        set_remote_weights(
-            client,
-            &config.endpoint,
-            "set_gpt_weights",
-            "weights_path",
-            path,
-            timeout,
-        )
-        .await?;
-        gpt_acknowledged = true;
-        current.write().await.weight_state = WeightState::Unconfirmed {
-            gpt_acknowledged,
-            sovits_acknowledged,
-        };
-    }
-    if let Some(path) = &config.default_profile.sovits_weights_path {
-        set_remote_weights(
-            client,
-            &config.endpoint,
-            "set_sovits_weights",
-            "weights_path",
-            path,
-            timeout,
-        )
-        .await?;
-        sovits_acknowledged = true;
-    }
-    current.write().await.weight_state = if gpt_acknowledged || sovits_acknowledged {
-        WeightState::Acknowledged
-    } else {
-        WeightState::PreloadedUnverified
-    };
-    Ok(())
-}
-
-async fn set_remote_weights(
-    client: &Client,
-    endpoint: &str,
-    path: &str,
-    param: &str,
-    value: &str,
-    timeout: Duration,
-) -> anyhow::Result<()> {
-    // Settings must not wait for audio capacity outside the request deadline.
-    tokio::time::timeout(timeout, async {
-        let budget = ResponseAudioBudget::for_standalone_request(uuid::Uuid::new_v4())?;
-        let reservation = budget.reserve(ERROR_BODY_BYTES).await?;
-        let base = endpoint.trim_end_matches("/tts").trim_end_matches('/');
-        let response = client
-            .get(format!("{base}/{path}"))
-            .query(&[(param, value)])
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = error_body(response, &reservation).await;
-            anyhow::bail!("GPT-SoVITS {path} failed {status}: {body}");
-        }
-
-        Ok(())
-    })
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "GPT-SoVITS {path} timed out after {}ms including audio capacity admission",
-            timeout.as_millis()
-        )
-    })?
-}
-
 #[async_trait]
 impl ModuleLifecycle for GptSovitsTts {
     fn name(&self) -> &'static str {
@@ -864,10 +628,7 @@ impl ModuleLifecycle for GptSovitsTts {
     }
 
     async fn init(&mut self) -> anyhow::Result<()> {
-        let _switch = self.weight_gate.write().await;
-        let configured = self.config.read().await.clone();
-        configure_remote_weights(&self.client, &configured, &self.config).await?;
-
+        let configured = &self.config;
         tracing::info!(
             endpoint = %configured.endpoint,
             model = configured.default_profile.model_name.as_deref().unwrap_or("unspecified"),
@@ -877,20 +638,7 @@ impl ModuleLifecycle for GptSovitsTts {
     }
 
     async fn health_check(&self) -> ModuleHealth {
-        let Ok(_weights) = self.weight_gate.try_read() else {
-            return ModuleHealth::Degraded("GPT-SoVITS weight update in progress".into());
-        };
-        let config = self.config.read().await.clone();
-        if let WeightState::Unconfirmed {
-            gpt_acknowledged,
-            sovits_acknowledged,
-        } = config.weight_state
-        {
-            return ModuleHealth::Unhealthy(format!(
-                "GPT-SoVITS weight state unconfirmed (GPT acknowledged: {gpt_acknowledged}, SoVITS acknowledged: {sovits_acknowledged}); reapply weights before synthesis"
-            ));
-        }
-
+        let config = &self.config;
         // The GET handler normalizes languages before validating parameters.
         // Supply them, but leave text empty and omit reference audio so this
         // reachability probe is rejected before synthesis can start.
@@ -908,177 +656,15 @@ impl ModuleLifecycle for GptSovitsTts {
         {
             Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 400 => {
                 // 400 is expected from the intentionally incomplete request.
-                match config.weight_state {
-                    WeightState::PreloadedUnverified => ModuleHealth::Degraded(
-                        "GPT-SoVITS reachable; preloaded model identity is unverified".into(),
-                    ),
-                    _ => ModuleHealth::Healthy,
-                }
+                ModuleHealth::Degraded(
+                    "GPT-SoVITS reachable; preloaded model identity is unverified".into(),
+                )
             }
             Ok(resp) => {
                 ModuleHealth::Unhealthy(format!("GPT-SoVITS returned status {}", resp.status()))
             }
             Err(e) => ModuleHealth::Unhealthy(format!("Cannot connect to GPT-SoVITS: {}", e)),
         }
-    }
-
-    async fn apply_settings(
-        &self,
-        updates: &BTreeMap<String, Value>,
-    ) -> anyhow::Result<Vec<String>> {
-        let _switch = self.weight_gate.write().await;
-        let mut applied = Vec::new();
-        let (configured, weights_changed) = {
-            let mut config = self.config.write().await;
-
-            if let Some(value) = string_setting(updates, "core.providers.gpt_sovits.endpoint") {
-                config.endpoint = value;
-                applied.push("core.providers.gpt_sovits.endpoint".to_string());
-            }
-            if let Some(value) =
-                u64_setting(updates, "core.providers.gpt_sovits.request_timeout_sec")
-            {
-                config.request_timeout_sec = value;
-                applied.push("core.providers.gpt_sovits.request_timeout_sec".to_string());
-            }
-            if let Some(value) =
-                u64_setting(updates, "core.providers.gpt_sovits.stream_idle_timeout_sec")
-            {
-                config.stream_idle_timeout_sec = value;
-                applied.push("core.providers.gpt_sovits.stream_idle_timeout_sec".to_string());
-            }
-            if let Some(value) = f32_setting(updates, "core.providers.gpt_sovits.min_speed_factor")
-            {
-                config.prosody_limits.min_speed_factor = value.max(0.1);
-                applied.push("core.providers.gpt_sovits.min_speed_factor".to_string());
-            }
-            if let Some(value) = f32_setting(updates, "core.providers.gpt_sovits.max_speed_factor")
-            {
-                config.prosody_limits.max_speed_factor =
-                    value.max(config.prosody_limits.min_speed_factor);
-                applied.push("core.providers.gpt_sovits.max_speed_factor".to_string());
-            }
-            if let Some(value) = f32_setting(updates, "core.providers.gpt_sovits.min_temperature") {
-                config.prosody_limits.min_temperature = value.max(0.0);
-                applied.push("core.providers.gpt_sovits.min_temperature".to_string());
-            }
-            if let Some(value) = f32_setting(updates, "core.providers.gpt_sovits.max_temperature") {
-                config.prosody_limits.max_temperature =
-                    value.max(config.prosody_limits.min_temperature);
-                applied.push("core.providers.gpt_sovits.max_temperature".to_string());
-            }
-            if let Some(value) = f32_setting(updates, "core.providers.gpt_sovits.min_top_p") {
-                config.prosody_limits.min_top_p = value.clamp(0.0, 1.0);
-                applied.push("core.providers.gpt_sovits.min_top_p".to_string());
-            }
-            if let Some(value) = f32_setting(updates, "core.providers.gpt_sovits.max_top_p") {
-                config.prosody_limits.max_top_p = value.clamp(config.prosody_limits.min_top_p, 1.0);
-                applied.push("core.providers.gpt_sovits.max_top_p".to_string());
-            }
-            if let Some(value) =
-                f32_setting(updates, "core.providers.gpt_sovits.min_repetition_penalty")
-            {
-                config.prosody_limits.min_repetition_penalty = value.max(0.0);
-                applied.push("core.providers.gpt_sovits.min_repetition_penalty".to_string());
-            }
-            if let Some(value) =
-                f32_setting(updates, "core.providers.gpt_sovits.max_repetition_penalty")
-            {
-                config.prosody_limits.max_repetition_penalty =
-                    value.max(config.prosody_limits.min_repetition_penalty);
-                applied.push("core.providers.gpt_sovits.max_repetition_penalty".to_string());
-            }
-            if let Some(value) =
-                f32_setting(updates, "core.providers.gpt_sovits.min_fragment_interval")
-            {
-                config.prosody_limits.min_fragment_interval = value.max(0.0);
-                applied.push("core.providers.gpt_sovits.min_fragment_interval".to_string());
-            }
-            if let Some(value) =
-                f32_setting(updates, "core.providers.gpt_sovits.max_fragment_interval")
-            {
-                config.prosody_limits.max_fragment_interval =
-                    value.max(config.prosody_limits.min_fragment_interval);
-                applied.push("core.providers.gpt_sovits.max_fragment_interval".to_string());
-            }
-            if let Some(value) = f32_setting(
-                updates,
-                "core.providers.gpt_sovits.max_pitch_shift_semitones",
-            ) {
-                config.prosody_limits.max_pitch_shift_semitones = value.clamp(0.0, 12.0);
-                applied.push("core.providers.gpt_sovits.max_pitch_shift_semitones".to_string());
-            }
-            if let Some(value) = bool_setting(
-                updates,
-                "core.providers.gpt_sovits.sample_rate_pitch_fallback_enabled",
-            ) {
-                config.sample_rate_pitch_fallback_enabled = value;
-                applied.push(
-                    "core.providers.gpt_sovits.sample_rate_pitch_fallback_enabled".to_string(),
-                );
-            }
-
-            if let Some(value) = string_setting(updates, "core.profiles.voice.default.model_name") {
-                config.default_profile.model_name = non_empty(Some(&value));
-                applied.push("core.profiles.voice.default.model_name".to_string());
-            }
-            if let Some(value) =
-                string_setting(updates, "core.profiles.voice.default.reference_voice")
-            {
-                config.default_profile.ref_audio_path = non_empty(Some(&value));
-                applied.push("core.profiles.voice.default.reference_voice".to_string());
-            }
-            if let Some(value) = string_setting(updates, "core.profiles.voice.default.style_prompt")
-            {
-                config.default_profile.prompt_text = non_empty(Some(&value));
-                applied.push("core.profiles.voice.default.style_prompt".to_string());
-            }
-            if let Some(value) = string_setting(updates, "core.profiles.voice.default.language") {
-                config.default_profile.text_lang = value;
-                applied.push("core.profiles.voice.default.language".to_string());
-            }
-            let provider_prefix = "core.profiles.voice.default.provider_specific.";
-            for (key, field, value) in updates.iter().filter_map(|(key, value)| {
-                key.strip_prefix(provider_prefix)
-                    .map(|field| (key, field, value))
-            }) {
-                apply_sovits_provider_specific_setting(&mut config.default_profile, field, value);
-                applied.push(key.clone());
-            }
-            if applied
-                .iter()
-                .any(|key| key.starts_with("core.profiles.voice.default."))
-            {
-                let default_voice = config.default_voice.clone();
-                let default_profile = config.default_profile.clone();
-                config.voice_profiles.insert(default_voice, default_profile);
-            }
-
-            let weights_changed = applied.iter().any(|key| {
-                matches!(
-                    key.as_str(),
-                    "core.providers.gpt_sovits.endpoint"
-                        | "core.profiles.voice.default.provider_specific.gpt_weights_path"
-                        | "core.profiles.voice.default.provider_specific.sovits_weights_path"
-                )
-            });
-            if weights_changed {
-                config.weight_state = WeightState::Unconfirmed {
-                    gpt_acknowledged: false,
-                    sovits_acknowledged: false,
-                };
-            }
-            (config.clone(), weights_changed)
-        };
-
-        if weights_changed {
-            configure_remote_weights(&self.client, &configured, &self.config).await?;
-        }
-
-        if !applied.is_empty() {
-            tracing::info!(module = self.name(), applied = ?applied, "runtime settings applied");
-        }
-        Ok(applied)
     }
 }
 
@@ -1089,9 +675,7 @@ impl TtsAdapter for GptSovitsTts {
         tts: &TtsRequest,
         budget: ResponseAudioBudget,
     ) -> anyhow::Result<EncodedAudio> {
-        let _weights = self.weight_gate.read().await;
-        let config = self.config.read().await.clone();
-        config.ensure_weights_ready()?;
+        let config = &self.config;
         let (request, prosody) = config.request(tts, 0);
         let reservation = budget.reserve(MAX_ENCODED_PAYLOAD_BYTES).await?;
         let response = self
@@ -1116,9 +700,7 @@ impl TtsAdapter for GptSovitsTts {
         tts: &TtsRequest,
         budget: ResponseAudioBudget,
     ) -> anyhow::Result<TtsAudioStream> {
-        let weights = self.weight_gate.clone().read_owned().await;
-        let config = self.config.read().await.clone();
-        config.ensure_weights_ready()?;
+        let config = &self.config;
         let (request, prosody) = config.request(tts, 1);
         let mut header_reservation = if pitch_is_neutral(prosody.pitch_factor) {
             None
@@ -1141,7 +723,6 @@ impl TtsAdapter for GptSovitsTts {
         check_length(&response, MAX_TTS_STREAM_BYTES)?;
         let idle_timeout = Duration::from_secs(config.stream_idle_timeout_sec.max(1));
         Ok(Box::pin(async_stream::try_stream! {
-            let _weights = weights;
             let mut chunks = response.bytes_stream();
             let mut first = Some(first);
             let mut pitch = StreamingWavPitchRewriter::new(prosody);
@@ -1178,7 +759,7 @@ impl TtsAdapter for GptSovitsTts {
     }
 
     async fn provider_adjustments(&self, request: &TtsRequest) -> Vec<TtsProviderAdjustment> {
-        let config = self.config.read().await.clone();
+        let config = &self.config;
         let mut adjustments = config.tts_capabilities().provider_adjustments(request);
         let provider_specific_adjustments = config.provider_adjustments(request);
         if provider_specific_adjustments
@@ -1202,7 +783,7 @@ impl TtsAdapter for GptSovitsTts {
     }
 
     async fn tts_capabilities(&self) -> TtsCapabilities {
-        let config = self.config.read().await;
+        let config = &self.config;
         config.tts_capabilities()
     }
 }
@@ -1210,7 +791,6 @@ impl TtsAdapter for GptSovitsTts {
 #[cfg(test)]
 mod tests {
     mod http;
-    mod settings_waits;
     use super::*;
     use crate::expression::ProsodyControls;
 
@@ -1369,7 +949,6 @@ mod tests {
 
     fn test_config() -> SovitsConfig {
         SovitsConfig {
-            weight_state: WeightState::PreloadedUnverified,
             endpoint: "http://localhost:9880/tts".to_string(),
             default_voice: "default".to_string(),
             default_profile: SovitsVoiceProfile::default(),

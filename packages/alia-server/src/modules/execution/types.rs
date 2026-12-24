@@ -19,6 +19,32 @@ pub struct EffectKey {
     pub invocation_key: String,
 }
 
+impl EffectKey {
+    pub(crate) fn from_context(ctx: &crate::providers::adapter::ToolContext) -> Self {
+        Self {
+            user_id: ctx.user_id,
+            request_id: ctx.request_id,
+            invocation_key: ctx.invocation_key.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ToolAdmission {
+    Rejected(ExecutionError),
+    Recorded(EffectRecord),
+    SubmissionUnconfirmed {
+        key: EffectKey,
+        effect_id: Option<Uuid>,
+    },
+}
+
+/// Set only after validating intent and immediately before sending COMMIT.
+pub(super) struct SubmissionIdentity {
+    pub intent_digest: String,
+    pub effect_id: Uuid,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewEffect {
     pub key: EffectKey,
@@ -158,6 +184,21 @@ pub enum ExecutionError {
     Database(#[from] sea_orm::DbErr),
     #[error("invalid execution data: {0}")]
     Data(#[from] serde_json::Error),
+}
+
+impl ExecutionError {
+    pub(crate) fn public_code(&self) -> &'static str {
+        match self {
+            Self::IdentityUnlinked => "identity_unlinked",
+            Self::Unauthorized(_) => "unauthorized",
+            Self::IdempotencyConflict => "idempotency_conflict",
+            Self::CapacityExceeded => "capacity_exceeded",
+            Self::VersionChanged => "version_changed",
+            Self::InvalidTransition(_) => "invalid_transition",
+            Self::InvalidInput(_) => "invalid_input",
+            _ => "execution_unavailable",
+        }
+    }
 }
 
 pub type ExecutionResult<T> = Result<T, ExecutionError>;

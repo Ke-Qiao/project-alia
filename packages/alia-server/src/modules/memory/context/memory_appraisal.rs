@@ -26,7 +26,7 @@ async fn memory_message_ids(
     owner: Uuid,
     id: Uuid,
 ) -> ContextResult<Vec<Uuid>> {
-    let row=db.query_one(stmt("SELECT to_jsonb(source_event_ids) AS sources FROM memory_items WHERE id=$1 AND user_id=$2 AND tenant_id=$3 FOR SHARE",vec![id.into(),owner.into(),Uuid::nil().into()])).await?.ok_or_else(||revoked("memory source is missing"))?;
+    let row=db.query_one(stmt("SELECT to_jsonb(source_event_ids) AS sources FROM memory_items WHERE id=$1 AND user_id=$2 AND persona_scope=conversation_persona_scope($2) AND tenant_id=$3 FOR SHARE",vec![id.into(),owner.into(),Uuid::nil().into()])).await?.ok_or_else(||revoked("memory source is missing"))?;
     source_ids(row.try_get("", "sources")?)
 }
 
@@ -57,7 +57,7 @@ async fn message_pins(
         }
         let epoch: i64 = pin.try_get("", "source_privacy_epoch")?;
         let content_digest: String = pin.try_get("", "content_digest")?;
-        let message=db.query_one(stmt("SELECT m.content FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE m.id=$1 AND m.user_id=$2 AND s.creator_id=$2 AND m.role='user' AND m.source_received_at IS NOT NULL AND m.source_privacy_epoch=$3 FOR SHARE OF m",vec![source.into(),owner.to_string().into(),epoch.into()])).await?.ok_or_else(||revoked("pinned memory message source disappeared or changed epoch"))?;
+        let message=db.query_one(stmt("SELECT m.content FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE m.id=$1 AND m.user_id=$2 AND s.creator_id=$2 AND m.persona_scope=conversation_persona_scope($2::text::uuid) AND m.role='user' AND m.source_received_at IS NOT NULL AND m.source_privacy_epoch=$3 FOR SHARE OF m",vec![source.into(),owner.to_string().into(),epoch.into()])).await?.ok_or_else(||revoked("pinned memory message source disappeared or changed epoch"))?;
         if digest(&json!(message.try_get::<String>("", "content")?))? != content_digest {
             return Err(revoked("pinned memory message content changed"));
         }
@@ -110,7 +110,7 @@ async fn bind_memory_message_sources(
                 "unproven historical memory message source cannot acquire a new pin",
             ));
         }
-        let row=tx.query_one(stmt("SELECT m.content,m.source_privacy_epoch FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE m.id=$1 AND m.user_id=$2 AND s.creator_id=$2 AND m.role='user' AND m.source_received_at IS NOT NULL AND m.source_privacy_epoch=$3 FOR SHARE OF m",vec![(*source).into(),context.user_id.to_string().into(),context.privacy_epoch.into()])).await?.ok_or_else(||revoked("new memory message source is outside the admitted owner/epoch"))?;
+        let row=tx.query_one(stmt("SELECT m.content,m.source_privacy_epoch FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE m.id=$1 AND m.user_id=$2 AND s.creator_id=$2 AND m.persona_scope=conversation_persona_scope($2::text::uuid) AND m.role='user' AND m.source_received_at IS NOT NULL AND m.source_privacy_epoch=$3 FOR SHARE OF m",vec![(*source).into(),context.user_id.to_string().into(),context.privacy_epoch.into()])).await?.ok_or_else(||revoked("new memory message source is outside the admitted owner/epoch"))?;
         let content_digest = digest(&json!(row.try_get::<String>("", "content")?))?;
         tx.execute(stmt("INSERT INTO memory_message_sources(memory_id,source_event_id,owner_id,source_privacy_epoch,content_digest) VALUES($1,$2,$3,$4,$5) ON CONFLICT(memory_id,source_event_id) DO NOTHING",vec![id.into(),(*source).into(),context.user_id.into(),context.privacy_epoch.into(),content_digest.into()])).await?;
     }
@@ -123,7 +123,7 @@ pub(crate) async fn direct_roots(
     owner: Uuid,
     id: Uuid,
 ) -> ContextResult<(Vec<ContextEvidence>, Option<DateTime<Utc>>)> {
-    let row=tx.query_one(stmt("SELECT to_jsonb(source_event_ids) AS sources,expires_at FROM memory_items WHERE id=$1 AND user_id=$2 AND tenant_id=$3 FOR SHARE",vec![id.into(),owner.into(),Uuid::nil().into()])).await?.ok_or_else(||revoked("memory source is missing"))?;
+    let row=tx.query_one(stmt("SELECT to_jsonb(source_event_ids) AS sources,expires_at FROM memory_items WHERE id=$1 AND user_id=$2 AND persona_scope=conversation_persona_scope($2) AND tenant_id=$3 FOR SHARE",vec![id.into(),owner.into(),Uuid::nil().into()])).await?.ok_or_else(||revoked("memory source is missing"))?;
     let sources = source_ids(row.try_get("", "sources")?)?;
     let mut roots = message_pins(tx, owner, id, &sources, true).await?;
     let mut expiry = row.try_get("", "expires_at")?;
@@ -170,7 +170,7 @@ pub(crate) async fn memory_source_roots(
         if visited.len() > MAX_EVIDENCE_REFS {
             return Err(ContextError::BoundsExceeded.into());
         }
-        if tx.query_one(stmt("SELECT id FROM memory_items WHERE id=$1 AND user_id=$2 AND tenant_id=$3 AND revision=$4 AND status='active' AND NOT sensitive AND visibility<>'private_runtime' AND (expires_at IS NULL OR expires_at>clock_timestamp()) FOR SHARE",vec![id.into(),owner.into(),Uuid::nil().into(),revision.into()])).await?.is_none() {return Err(revoked("memory ancestor revision is unavailable"));}
+        if tx.query_one(stmt("SELECT id FROM memory_items WHERE id=$1 AND user_id=$2 AND persona_scope=conversation_persona_scope($2) AND tenant_id=$3 AND revision=$4 AND status='active' AND NOT sensitive AND visibility<>'private_runtime' AND (expires_at IS NULL OR expires_at>clock_timestamp()) FOR SHARE",vec![id.into(),owner.into(),Uuid::nil().into(),revision.into()])).await?.is_none() {return Err(revoked("memory ancestor revision is unavailable"));}
         let (direct, until) = direct_roots(tx, owner, id).await?;
         merge(&mut roots, &direct)?;
         expiry = earliest(expiry, until);
@@ -248,7 +248,8 @@ pub(crate) async fn validated_graph_projection(
         source_privacy_epoch: privacy,
     };
     lock_authority(tx, &source, policy.version).await?;
-    let Some((projection, mut dependencies, valid_until)) = graph_projection(tx, owner, id).await?
+    let Some((projection, mut dependencies, valid_until)) =
+        graph_projection_inner(tx, owner, id, true).await?
     else {
         return Ok(None);
     };

@@ -4,23 +4,19 @@ use alia_server::modules::interaction::tools::{
 use alia_server::providers::adapter::{ToolDefinition, ToolRoutingIndexEntry};
 
 fn tool(name: &str, description: &str) -> ToolDefinition {
-    ToolDefinition {
-        function: rig_core::completion::ToolDefinition::new(
-            rig_core::message::ToolName::new(name.to_string()).unwrap(),
-            description.to_string(),
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string"},
-                    "timezone": {"type": "string"}
-                }
-            }),
-        ),
-        routing_hints: Vec::new(),
-        source: "builtin".to_string(),
-        require_confirmation: false,
-        required_role: None,
-    }
+    ToolDefinition::new(
+        name,
+        description,
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "timezone": {"type": "string"}
+            }
+        }),
+        "builtin",
+    )
+    .unwrap()
 }
 
 fn routing_entry(name: &str, keywords: &[&str], routing_text: &str) -> ToolRoutingIndexEntry {

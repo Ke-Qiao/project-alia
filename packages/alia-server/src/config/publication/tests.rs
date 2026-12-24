@@ -439,3 +439,96 @@ fn a_base_symlink_keeps_its_canonical_overlay_but_a_candidate_symlink_is_rejecte
     );
     assert!(has_pending(&alias));
 }
+
+#[test]
+fn deployment_writers_compare_durable_version_under_one_lock() {
+    use std::sync::Barrier;
+    let f = Fixture::new();
+    let path = f.target();
+    fs::write(&path, template()).unwrap();
+    let original = ServerConfig::load(&path).unwrap().deployment;
+    let contenders = ["blue", "green"].map(|model| {
+        let mut candidate = original.clone();
+        candidate.version += 1;
+        candidate.profiles.get_mut("chat").unwrap().model = model.into();
+        candidate
+    });
+    let start = Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let handles = contenders.each_ref().map(|candidate| {
+            scope.spawn(|| {
+                start.wait();
+                commit_deployment(&path, original.version, candidate)
+            })
+        });
+        handles.map(|h| h.join().unwrap())
+    });
+    assert_eq!(results.iter().filter(|outcome| outcome.is_ok()).count(), 1);
+    let saved = snapshot(&path).unwrap();
+    for (candidate, outcome) in contenders.iter().zip(results) {
+        match outcome {
+            Ok(()) => {
+                assert_eq!(*candidate, ServerConfig::load(&path).unwrap().deployment);
+                commit_deployment(&path, original.version, candidate).unwrap();
+            }
+            Err(error) => assert!(error.to_string().contains("deployment.version conflict")),
+        }
+    }
+    assert_eq!(
+        snapshot(&path).unwrap(),
+        saved,
+        "retry rewrote the winning file"
+    );
+    assert!(!has_pending(&path));
+    assert_private(&path);
+}
+
+#[test]
+fn deployment_faults_recover_only_after_durable_intent() {
+    for stage in [
+        Stage::FileSync,
+        Stage::DirectorySync,
+        Stage::MarkerDurable,
+        Stage::Published,
+        Stage::MarkerRemoved,
+    ] {
+        let f = Fixture::new();
+        let path = f.target();
+        let original = template();
+        fs::write(&path, &original).unwrap();
+        let before = ServerConfig::load(&path).unwrap().deployment;
+        let mut after = before.clone();
+        after.version += 1;
+        after.profiles.get_mut("chat").unwrap().model = "new".into();
+        let guard = fail_once(&path, stage);
+        let error = commit_deployment(&path, before.version, &after).unwrap_err();
+        let has_intent = matches!(
+            stage,
+            Stage::MarkerDurable | Stage::Published | Stage::MarkerRemoved
+        );
+        assert_eq!(
+            error.downcast_ref::<PendingPublication>().is_some(),
+            has_intent
+        );
+        if !has_intent {
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        let loaded = ServerConfig::load(&path).unwrap();
+        assert_eq!(
+            loaded.deployment,
+            if has_intent { &after } else { &before }.clone()
+        );
+        assert!(!has_pending(&path));
+        commit_deployment(&path, before.version, &after).unwrap();
+        assert_eq!(ServerConfig::load(&path).unwrap().deployment, after);
+        assert_eq!(
+            guard
+                .events()
+                .iter()
+                .filter(|event| event.stage == Stage::Published)
+                .count(),
+            1
+        );
+        assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+    }
+}

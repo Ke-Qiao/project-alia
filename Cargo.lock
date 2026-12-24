@@ -56,6 +56,8 @@ dependencies = [
 name = "alia-core"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "rubato",
  "serde",
  "serde_json",
  "sha2",
@@ -89,7 +91,6 @@ dependencies = [
  "ort-sys",
  "prost 0.13.5",
  "rand 0.9.4",
- "rubato",
  "serde",
  "serde_json",
  "sha2",
@@ -168,6 +169,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "ed25519-dalek",
+ "flate2",
  "futures",
  "handlebars",
  "html-to-markdown-rs",
@@ -176,25 +178,29 @@ dependencies = [
  "libc",
  "mdns-sd",
  "network-interface",
+ "oauth2",
  "pgvector",
+ "quick-xml",
  "rand 0.9.4",
  "reqwest",
- "rig-agent",
  "rig-core",
  "rig-reqwest",
- "rig-typesafeai",
  "rmcp",
+ "rustls",
  "schemars",
  "sea-orm",
  "serde",
  "serde_json",
  "sha2",
  "sse-stream",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
+ "tokio-tungstenite",
  "tokio-util",
  "toml 0.8.23",
+ "toml_edit 0.22.27",
  "tonic",
  "tower-http",
  "tracing",
@@ -203,6 +209,8 @@ dependencies = [
  "utoipa-axum",
  "utoipa-scalar",
  "uuid",
+ "webpki-roots 1.0.7",
+ "zip",
 ]
 
 [[package]]
@@ -1997,21 +2005,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "generator"
-version = "0.8.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1be81b31c9ce4caf7f3178eeb90662bb1864d3ad363ec6bdada3201adff19c37"
-dependencies = [
- "cc",
- "cfg-if",
- "libc",
- "log",
- "rustversion",
- "windows-link",
- "windows-result 0.4.1",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2887,19 +2880,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
-name = "loom"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "419e0dc8046cb947daa77eb95ae174acfbddb7673b4151f56d1eed8e93fbfaca"
-dependencies = [
- "cfg-if",
- "generator",
- "scoped-tls",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "lru-slab"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3349,6 +3329,25 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "oauth2"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51e219e79014df21a225b1860a479e2dcd7cbd9130f4defd4bd0e191ea31d67d"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "getrandom 0.2.17",
+ "http",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "sha2",
+ "thiserror 1.0.69",
+ "url",
 ]
 
 [[package]]
@@ -4017,6 +4016,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4387,25 +4395,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-agent"
-version = "0.44.0"
-source = "git+https://github.com/Ke-Qiao/rig.git?rev=c2ff3e30e6b8d84fc6759eab030656a42cae14ca#c2ff3e30e6b8d84fc6759eab030656a42cae14ca"
-dependencies = [
- "async-stream",
- "futures",
- "http",
- "indexmap",
- "loom",
- "rig-core",
- "schemars",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tracing",
- "tracing-futures",
-]
-
-[[package]]
 name = "rig-core"
 version = "0.44.0"
 source = "git+https://github.com/Ke-Qiao/rig.git?rev=c2ff3e30e6b8d84fc6759eab030656a42cae14ca#c2ff3e30e6b8d84fc6759eab030656a42cae14ca"
@@ -4473,17 +4462,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-tungstenite",
-]
-
-[[package]]
-name = "rig-typesafeai"
-version = "0.44.0"
-source = "git+https://github.com/Ke-Qiao/rig.git?rev=c2ff3e30e6b8d84fc6759eab030656a42cae14ca#c2ff3e30e6b8d84fc6759eab030656a42cae14ca"
-dependencies = [
- "http",
- "rig-core",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4797,12 +4775,6 @@ dependencies = [
  "serde_derive_internals",
  "syn 3.0.9",
 ]
-
-[[package]]
-name = "scoped-tls"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
 name = "scopeguard"
@@ -6134,18 +6106,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tracing-futures"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97d095ae15e245a057c8e8451bab9b3ee1e1f68e9ba2b4fbc18d0ac5237835f2"
-dependencies = [
- "futures",
- "futures-task",
- "pin-project",
- "tracing",
-]
-
-[[package]]
 name = "tracing-log"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6299,6 +6259,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]

@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use tokio::task::{Id, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -7,16 +9,65 @@ use tokio_util::sync::CancellationToken;
 pub(super) const MAX_CONCURRENT_REQUESTS: usize = 4;
 pub(super) const CHANNEL_QUEUE_CAPACITY: usize = 8;
 
-/// Owns every running request, including those draining dispatched tools.
-#[derive(Default)]
+// The four active permits are also shared with resumed requests. Keeping
+// the parked tasks in the JoinSet preserves their cancellation and ownership.
+const MAX_SUPERVISED: usize = MAX_CONCURRENT_REQUESTS + CHANNEL_QUEUE_CAPACITY;
+
+struct RunSlot {
+    active: Arc<Semaphore>,
+    changed: Arc<Notify>,
+    permit: Mutex<Option<OwnedSemaphorePermit>>,
+}
+
+tokio::task_local! {
+    static SLOT: Arc<RunSlot>;
+}
+
+/// Only park after persisting the dependency. The waiter includes its own
+/// deadline/cancellation and returns only after reacquiring an execution slot.
+/// Direct callers outside the interaction runtime have no permit to release.
+pub(super) async fn wait_for_dependency<T>(work: impl Future<Output = T>) -> T {
+    let Ok(slot) = SLOT.try_with(Arc::clone) else {
+        return work.await;
+    };
+    let released = slot.permit.lock().unwrap().take();
+    if released.is_none() {
+        return work.await;
+    }
+    drop(released);
+    slot.changed.notify_one();
+    let result = work.await;
+    let resumed = slot
+        .active
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("live supervisor");
+    *slot.permit.lock().unwrap() = Some(resumed);
+    result
+}
+
 pub(super) struct InteractionTasks {
     tasks: JoinSet<()>,
     tokens: HashMap<Id, CancellationToken>,
+    active: Arc<Semaphore>,
+    pub(super) changed: Arc<Notify>,
+}
+
+impl Default for InteractionTasks {
+    fn default() -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            tokens: HashMap::new(),
+            active: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            changed: Arc::new(Notify::new()),
+        }
+    }
 }
 
 impl InteractionTasks {
     pub(super) fn has_capacity(&self) -> bool {
-        self.tasks.len() < MAX_CONCURRENT_REQUESTS
+        self.tasks.len() < MAX_SUPERVISED && self.active.available_permits() > 0
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -29,13 +80,31 @@ impl InteractionTasks {
         work: impl Future<Output = ()> + Send + 'static,
     ) {
         assert!(
-            self.has_capacity(),
-            "pipeline admission exceeded request limit"
+            self.tasks.len() < MAX_SUPERVISED,
+            "pipeline admission exceeded task limit"
         );
+        let active = self.active.clone();
+        let changed = self.changed.clone();
+        // A resumed task can win the last permit after select admits an
+        // input. Reserve synchronously where possible, otherwise queue fairly.
+        let ready = active.clone().try_acquire_owned().ok();
         let check = token.clone();
         let handle = self.tasks.spawn(async move {
+            let permit = match ready {
+                Some(permit) => permit,
+                None => tokio::select! {
+                    biased;
+                    _ = check.cancelled() => return,
+                    permit = active.clone().acquire_owned() => permit.expect("live supervisor"),
+                },
+            };
             if !check.is_cancelled() {
-                work.await;
+                let slot = Arc::new(RunSlot {
+                    active,
+                    changed,
+                    permit: Mutex::new(Some(permit)),
+                });
+                SLOT.scope(slot, work).await;
             }
         });
         self.tokens.insert(handle.id(), token);
@@ -85,6 +154,54 @@ mod tests {
         }
         assert!(!tasks.has_capacity());
         tasks.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn p1_03_parked_requests_release_active_slots_and_rejoin_once() {
+        let mut tasks = InteractionTasks::default();
+        let (waiting, mut parked) = tokio::sync::mpsc::unbounded_channel();
+        let (ready, mut resumed) = tokio::sync::mpsc::unbounded_channel();
+        let mut wakeups = Vec::new();
+        for id in 0..CHANNEL_QUEUE_CAPACITY {
+            let (send, receive) = oneshot::channel();
+            wakeups.push(send);
+            let waiting = waiting.clone();
+            let ready = ready.clone();
+            tasks.spawn(CancellationToken::new(), async move {
+                wait_for_dependency(async {
+                    waiting.send(id).unwrap();
+                    receive.await.unwrap()
+                })
+                .await;
+                ready.send(id).unwrap();
+            });
+            assert_eq!(parked.recv().await, Some(id));
+            assert_eq!(tasks.active.available_permits(), MAX_CONCURRENT_REQUESTS);
+        }
+        let busy = CancellationToken::new();
+        for _ in 0..MAX_CONCURRENT_REQUESTS {
+            tasks.spawn(busy.clone(), busy.clone().cancelled_owned());
+        }
+        assert_eq!(tasks.tasks.len(), MAX_SUPERVISED);
+        assert_eq!(tasks.active.available_permits(), 0);
+        assert!(!tasks.has_capacity());
+        for wake in wakeups {
+            wake.send(()).unwrap();
+        }
+        tokio::task::yield_now().await;
+        assert!(resumed.try_recv().is_err());
+        busy.cancel();
+        while !tasks.is_empty() {
+            tasks.join_next().await;
+        }
+        let mut observed = Vec::new();
+        while let Ok(id) = resumed.try_recv() {
+            observed.push(id);
+        }
+        observed.sort_unstable();
+        assert_eq!(observed, (0..CHANNEL_QUEUE_CAPACITY).collect::<Vec<_>>());
+        assert_eq!(tasks.active.available_permits(), MAX_CONCURRENT_REQUESTS);
+        assert!(tasks.tokens.is_empty());
     }
 
     #[tokio::test]

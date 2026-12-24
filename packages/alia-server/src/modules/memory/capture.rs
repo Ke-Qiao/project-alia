@@ -51,8 +51,10 @@ Return exactly one JSON object with this schema:
 }
 
 Rules:
-- Store only durable user facts, explicit preferences, stable profile details, long-term goals, recurring habits, or relationship context.
-- Do not store one-off requests, transient task details, assistant guesses, secrets, current time/weather/news, tool outputs, or anything uncertain.
+- For long-term memory: Store only durable user facts, explicit preferences, stable profile details, long-term goals, recurring habits, or relationship context.
+- Also allow concrete real-world events, completed actions or definite plans from today or the near future. Examples: 刚把水烧上了, 下午三点去拔智齿, 晚饭吃了酸汤鱼. Use memory_layer "episodic", node_type "event", kind "episodic", scope "user". Include meaningful topic_tags.
+- Exclude momentary companion interactions, greetings, exclamations and emotional filler (正在摸猫尾巴, 哈哈好软, 打招呼). For these alone return {"memories":[]}.
+- Do not store transient chat tasks, assistant guesses, secrets, current time/weather/news, tool outputs, or anything uncertain.
 - Do not store secrets or sensitive personal categories from chat-derived context. Sensitive memories can only be stored by a direct user memory-management action.
 - If nothing should be remembered, return {"memories":[]}.
 - Write memories in third person or neutral wording, without mentioning internal prompts or this policy.
@@ -221,10 +223,6 @@ async fn llm_selected_turn_memory(
     memory_config: &MemorySection,
 ) -> MemoryCaptureTrace {
     let model = llm.name().to_string();
-    if llm.name() == "noop_llm" {
-        tracing::debug!("memory capture skipped because minor LLM is unavailable");
-        return MemoryCaptureTrace::skipped(MemoryCaptureMode::LlmSelected, "llm_unavailable");
-    }
 
     let mut context = match memory.write_snapshot(pending.user_id).await {
         Ok(context) => context,
@@ -354,31 +352,48 @@ async fn store_memory_capture_candidates(
     for candidate in candidates {
         let content = candidate.content.trim();
         let confidence = candidate.confidence.unwrap_or(1.0).clamp(0.0, 1.0);
-        let layer = candidate
+        let supplied_layer = candidate
             .memory_layer
-            .or(candidate.layer)
-            .map(|layer| normalize_memory_layer(&layer))
-            .unwrap_or_else(|| "core".to_string());
-        let node_type = candidate
-            .node_type
             .as_deref()
-            .map(normalize_memory_node_type)
-            .unwrap_or_else(|| "fact".to_string());
+            .or(candidate.layer.as_deref())
+            .unwrap_or("core");
+        let intraday = matches!(
+            supplied_layer.trim().to_ascii_lowercase().as_str(),
+            "episodic" | "event" | "events"
+        );
+        let layer = normalize_memory_layer(supplied_layer);
+        let node_type = if intraday {
+            "event".into()
+        } else {
+            candidate
+                .node_type
+                .as_deref()
+                .map(normalize_memory_node_type)
+                .unwrap_or_else(|| "fact".into())
+        };
         let importance = candidate.importance.unwrap_or(0.6).clamp(0.0, 1.0);
         let salience = candidate.salience.unwrap_or(importance).clamp(0.0, 1.0);
-        let kind = candidate
-            .kind
-            .as_deref()
-            .map(normalize_memory_kind)
-            .unwrap_or_else(|| infer_kind_from_layer_and_type(&layer, &node_type));
-        let scope = candidate
-            .scope
-            .as_deref()
-            .map(normalize_memory_scope)
-            .unwrap_or_else(|| match kind.as_str() {
-                "episodic" => "session".to_string(),
-                _ => "user".to_string(),
-            });
+        let kind = if intraday {
+            "episodic".into()
+        } else {
+            candidate
+                .kind
+                .as_deref()
+                .map(normalize_memory_kind)
+                .unwrap_or_else(|| infer_kind_from_layer_and_type(&layer, &node_type))
+        };
+        let scope = if intraday {
+            "user".into()
+        } else {
+            candidate
+                .scope
+                .as_deref()
+                .map(normalize_memory_scope)
+                .unwrap_or_else(|| match kind.as_str() {
+                    "episodic" => "session".to_string(),
+                    _ => "user".to_string(),
+                })
+        };
         let reason = candidate.reason;
 
         if content.is_empty() {
@@ -425,7 +440,7 @@ async fn store_memory_capture_candidates(
             ));
             continue;
         }
-        if importance < min_importance {
+        if importance < super::policy::capture_importance_threshold(min_importance, intraday) {
             skipped += 1;
             traces.push(candidate_trace(
                 MemoryCandidateAction::Skipped,
@@ -440,7 +455,7 @@ async fn store_memory_capture_candidates(
             continue;
         }
 
-        let metadata = serde_json::json!({
+        let mut metadata = serde_json::json!({
             "source": "pipeline",
             "capture_mode": "llm_selected",
             "confidence": confidence,
@@ -449,6 +464,10 @@ async fn store_memory_capture_candidates(
             "conversation_id": pending.session_id,
             "user_id_text": pending.user_id_text,
         });
+        if intraday {
+            metadata["retention"] = "intraday".into();
+            metadata["observed_at"] = serde_json::json!(context.source_received_at);
+        }
         let mut incoming = MemoryNode::new(
             layer.clone(),
             node_type.clone(),
@@ -555,6 +574,20 @@ async fn upsert_memory_candidate(
         .await?;
 
     for node in existing {
+        // A repeated event tomorrow is a new occurrence, even if its wording is identical.
+        if incoming.metadata["retention"] == "intraday"
+            && !node
+                .metadata
+                .get("observed_at")
+                .and_then(|v| {
+                    serde_json::from_value::<chrono::DateTime<chrono::Utc>>(v.clone()).ok()
+                })
+                .is_some_and(|at| {
+                    (context.source_received_at - at).abs() < chrono::Duration::hours(24)
+                })
+        {
+            continue;
+        }
         if memory_content_equivalent(&node.content, &incoming.content) {
             return Ok(MemoryUpsertAction::SkippedDuplicate);
         }

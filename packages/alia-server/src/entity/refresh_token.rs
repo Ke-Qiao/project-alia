@@ -7,6 +7,7 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
     pub user_id: Uuid,
+    pub session_id: Option<Uuid>,
     pub token_hash: String,
     pub user_agent: Option<String>,
     pub ip_address: Option<String>,

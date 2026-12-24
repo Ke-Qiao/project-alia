@@ -21,6 +21,7 @@ pub struct Model {
     pub edges_created: i32,
     #[sea_orm(column_type = "String(StringLen::N(50))", nullable)]
     pub model_used: Option<String>,
+    pub model_steps: Json,
     #[sea_orm(nullable)]
     pub duration_ms: Option<i32>,
     pub created_at: chrono::DateTime<chrono::Utc>,

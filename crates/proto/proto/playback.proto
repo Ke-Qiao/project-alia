@@ -30,10 +30,16 @@ message PlaybackFrame {
   }
 }
 
+enum PlaybackSource {
+  PLAYBACK_SOURCE_UNSPECIFIED = 0;
+  PLAYBACK_SOURCE_TTS = 1;
+  PLAYBACK_SOURCE_NATIVE = 2; // Complete model reply, PCM16LE mono at 16 kHz.
+}
+
 message PlaybackStart {
   uint32 sample_rate_hz = 1;
   uint32 channels = 2; // Currently mono only.
-  string source = 3;
+  PlaybackSource source = 3; // Required. Unknown or absent sources are rejected.
   uint32 contract_version = 4; // Must equal 3; ACK before first Audio.
   OutputBinding output_binding = 5; // Must exactly match prior RegisterOutput.
 }

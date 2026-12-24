@@ -2,17 +2,20 @@
 
 use crate::channels::adapter::ChannelEvent;
 use crate::config::InsightsSection;
+use crate::deployment::DeploymentManager;
 use crate::entity::{chat_session, insight_log};
 use crate::event::{EventBus, ServerEvent};
 use crate::modules::interaction::cache::review::{
     CacheReviewRuntime, review_pending_cache_entries,
 };
+use crate::modules::interaction::plan::BackgroundWork;
 use crate::modules::memory::MemoryService;
 use crate::modules::memory::maintenance::{self, MemoryMaintenanceUser};
 use crate::modules::platform::lifecycle::{ModuleHealth, ModuleLifecycle};
 use crate::providers::adapter::{
     EmbeddingAdapter, ScheduleConfig, ScheduledTask, SchedulerBackend,
 };
+#[cfg(all(test, feature = "insights"))]
 use crate::providers::llm::LlmService;
 use crate::providers::llm::response::join_model_labels;
 use crate::scheduler::ConditionRegistry;
@@ -72,7 +75,7 @@ pub struct InsightService {
     disabled: bool,
     config: Arc<Mutex<Option<InsightsSection>>>,
     db: Mutex<Option<DatabaseConnection>>,
-    llm: Mutex<Option<Arc<LlmService>>>,
+    deployment: Mutex<Option<Arc<DeploymentManager>>>,
     memory: Mutex<Option<Arc<MemoryService>>>,
     cache_review: Mutex<CacheReviewRuntime>,
     event_bus: Mutex<Option<EventBus>>,
@@ -95,7 +98,7 @@ pub struct InsightDependencies {
     pub db: DatabaseConnection,
     pub event_bus: EventBus,
     pub cancel_token: CancellationToken,
-    pub llm: Option<Arc<LlmService>>,
+    pub deployment: Option<Arc<DeploymentManager>>,
     pub memory: Option<Arc<MemoryService>>,
     pub cache: Option<Arc<dyn crate::modules::interaction::cache::CacheStore>>,
     pub embedding: Option<Arc<dyn EmbeddingAdapter>>,
@@ -119,7 +122,7 @@ impl InsightService {
             disabled: !enabled,
             config: Arc::new(Mutex::new(None)),
             db: Mutex::new(None),
-            llm: Mutex::new(None),
+            deployment: Mutex::new(None),
             memory: Mutex::new(None),
             cache_review: Mutex::new(CacheReviewRuntime::default()),
             event_bus: Mutex::new(None),
@@ -172,7 +175,7 @@ impl InsightService {
     async fn execute_phase(
         db: &DatabaseConnection,
         event_bus: &EventBus,
-        llm: Option<Arc<LlmService>>,
+        deployment: Option<Arc<DeploymentManager>>,
         memory: Option<Arc<MemoryService>>,
         cache_review: CacheReviewRuntime,
         user: MemoryMaintenanceUser,
@@ -183,6 +186,8 @@ impl InsightService {
     ) -> anyhow::Result<InsightLog> {
         let phase_str = phase.as_str();
         let start = tokio::time::Instant::now();
+        let log_id = Uuid::new_v4();
+        let mut work = BackgroundWork::new(log_id, None);
         let result = Self::bounded_phase(semaphore, async {
             // A queued event is not continuing account authorization.
             let account = tokio::time::timeout(
@@ -199,7 +204,17 @@ impl InsightService {
                 phase: phase_str.to_string(),
                 trigger: trigger.to_string(),
             });
-            Self::run_phase(db, llm, memory, cache_review, phase, &user, config).await
+            Box::pin(Self::run_phase(
+                db,
+                deployment,
+                memory,
+                cache_review,
+                phase,
+                &user,
+                config,
+                &mut work,
+            ))
+            .await
         })
         .await;
         let duration_ms = start.elapsed().as_millis().min(i32::MAX as u128) as i32;
@@ -234,7 +249,6 @@ impl InsightService {
         };
 
         // Persist log to database
-        let log_id = Uuid::new_v4();
         let active_model = insight_log::ActiveModel {
             id: Set(log_id),
             user_id: Set(user.user_id),
@@ -246,6 +260,7 @@ impl InsightService {
             nodes_merged: Set(log.nodes_merged),
             edges_created: Set(log.edges_created),
             model_used: Set(log.model_used.clone()),
+            model_steps: Set(serde_json::Value::Array(work.payloads())),
             duration_ms: Set(Some(log.duration_ms)),
             created_at: Set(Utc::now()),
         };
@@ -279,20 +294,49 @@ impl InsightService {
     /// Run a specific insights phase.
     async fn run_phase(
         db: &DatabaseConnection,
-        llm: Option<Arc<LlmService>>,
+        deployment: Option<Arc<DeploymentManager>>,
         memory: Option<Arc<MemoryService>>,
         cache_review: CacheReviewRuntime,
         phase: &InsightPhase,
         user: &MemoryMaintenanceUser,
         config: &InsightsSection,
+        work: &mut BackgroundWork,
     ) -> anyhow::Result<PhaseStats> {
+        // Take a single lease after account authorization. Related phases may
+        // share a client only when they explicitly name the same profile.
+        let snapshot = deployment.as_ref().map(|d| d.snapshot()).transpose()?;
+        let binding = snapshot.as_ref().and_then(|deployment| match phase {
+            InsightPhase::Extraction | InsightPhase::Consolidation => {
+                deployment.maintenance.as_ref()
+            }
+            InsightPhase::Reflection | InsightPhase::HabitDetection => deployment.insights.as_ref(),
+        });
+        let model = binding.map(|b| b.client.clone());
+        let review_binding = snapshot.as_ref().and_then(|d| d.cache_review.as_ref());
+        let reviewer = review_binding.map(|b| b.client.clone());
+        if model.is_none() {
+            tracing::info!(phase = phase.as_str(), "skipping unbound inference task");
+        }
+        if reviewer.is_none()
+            && matches!(
+                phase,
+                InsightPhase::Consolidation | InsightPhase::Reflection
+            )
+        {
+            tracing::info!("skipping unbound cache review");
+        }
         match phase {
             InsightPhase::Extraction => {
                 tracing::info!("executing Phase 1: memory extraction");
-                let stats = maintenance::extract_memories_from_recent_conversation(
-                    db, memory, llm, user, 24, config,
-                )
-                .await?;
+                let stats = work
+                    .run(
+                        "maintenance",
+                        binding,
+                        maintenance::extract_memories_from_recent_conversation(
+                            db, memory, model, user, 24, config,
+                        ),
+                    )
+                    .await?;
                 Ok(PhaseStats {
                     summary: stats.summary,
                     nodes_created: stats.created as i32,
@@ -304,17 +348,27 @@ impl InsightService {
             }
             InsightPhase::Consolidation => {
                 tracing::info!("executing Phase 2: memory consolidation");
-                let memory_stats = maintenance::consolidate_memories(
-                    db,
-                    memory.clone(),
-                    llm.clone(),
-                    user,
-                    50,
-                    config,
-                )
-                .await?;
-                let cache_stats =
-                    review_pending_cache_entries(&cache_review, llm, user.user_id, 16).await?;
+                let memory_stats = work
+                    .run(
+                        "maintenance",
+                        binding,
+                        maintenance::consolidate_memories(
+                            db,
+                            memory.clone(),
+                            model,
+                            user,
+                            50,
+                            config,
+                        ),
+                    )
+                    .await?;
+                let cache_stats = work
+                    .run(
+                        "cache_review",
+                        review_binding,
+                        review_pending_cache_entries(&cache_review, reviewer, user.user_id, 16),
+                    )
+                    .await?;
                 Ok(PhaseStats {
                     summary: format!(
                         "{} Cache review approved {}, deleted {}, unconfirmed {}.",
@@ -335,17 +389,27 @@ impl InsightService {
             }
             InsightPhase::Reflection => {
                 tracing::info!("executing Phase 3: self-reflection");
-                let memory_stats = maintenance::reflect_on_user_context(
-                    db,
-                    memory.clone(),
-                    llm.clone(),
-                    user,
-                    40,
-                    config,
-                )
-                .await?;
-                let cache_stats =
-                    review_pending_cache_entries(&cache_review, llm, user.user_id, 24).await?;
+                let memory_stats = work
+                    .run(
+                        "insights",
+                        binding,
+                        maintenance::reflect_on_user_context(
+                            db,
+                            memory.clone(),
+                            model,
+                            user,
+                            40,
+                            config,
+                        ),
+                    )
+                    .await?;
+                let cache_stats = work
+                    .run(
+                        "cache_review",
+                        review_binding,
+                        review_pending_cache_entries(&cache_review, reviewer, user.user_id, 16),
+                    )
+                    .await?;
                 Ok(PhaseStats {
                     summary: format!(
                         "{} Cache review approved {}, deleted {}, unconfirmed {}.",
@@ -366,15 +430,20 @@ impl InsightService {
             }
             InsightPhase::HabitDetection => {
                 tracing::info!("executing Phase 4: habit detection");
-                let stats = maintenance::detect_habits_from_context(
-                    db,
-                    memory.clone(),
-                    llm.clone(),
-                    user,
-                    40,
-                    config,
-                )
-                .await?;
+                let stats = work
+                    .run(
+                        "insights",
+                        binding,
+                        maintenance::detect_habits_from_context(
+                            db,
+                            memory.clone(),
+                            model,
+                            user,
+                            40,
+                            config,
+                        ),
+                    )
+                    .await?;
                 Ok(PhaseStats {
                     summary: stats.summary,
                     nodes_created: stats.created as i32,
@@ -392,7 +461,7 @@ impl InsightService {
     async fn event_listener_loop(
         db: DatabaseConnection,
         event_bus: EventBus,
-        llm: Option<Arc<LlmService>>,
+        deployment: Option<Arc<DeploymentManager>>,
         memory: Option<Arc<MemoryService>>,
         cache_review: CacheReviewRuntime,
         cancel_token: CancellationToken,
@@ -420,7 +489,7 @@ impl InsightService {
                             }
                             let config = config.lock().await.clone().unwrap_or_default();
                             Self::handle_event(
-                                &db, &event_bus, llm.clone(), memory.clone(), cache_review.clone(), &event, &enabled,
+                                &db, &event_bus, deployment.clone(), memory.clone(), cache_review.clone(), &event, &enabled,
                                 &pending_tasks, &semaphore, &state, &config,
                                 reflection_task_id, habit_task_id,
                             ).await;
@@ -442,7 +511,7 @@ impl InsightService {
     async fn handle_event(
         db: &DatabaseConnection,
         event_bus: &EventBus,
-        llm: Option<Arc<LlmService>>,
+        deployment: Option<Arc<DeploymentManager>>,
         memory: Option<Arc<MemoryService>>,
         cache_review: CacheReviewRuntime,
         event: &ServerEvent,
@@ -511,7 +580,7 @@ impl InsightService {
                         let _ = Self::execute_phase(
                             db,
                             event_bus,
-                            llm.clone(),
+                            deployment.clone(),
                             memory.clone(),
                             cache_review.clone(),
                             user,
@@ -552,7 +621,7 @@ impl InsightService {
                 match Self::execute_phase(
                     &db,
                     &event_bus,
-                    llm.clone(),
+                    deployment.clone(),
                     memory.clone(),
                     cache_review.clone(),
                     user,
@@ -612,7 +681,7 @@ impl InsightService {
                 let _ = Self::execute_phase(
                     db,
                     event_bus,
-                    llm.clone(),
+                    deployment.clone(),
                     memory.clone(),
                     cache_review.clone(),
                     user.clone(),
@@ -625,7 +694,7 @@ impl InsightService {
                 let _ = Self::execute_phase(
                     db,
                     event_bus,
-                    llm.clone(),
+                    deployment.clone(),
                     memory.clone(),
                     cache_review.clone(),
                     user,
@@ -649,7 +718,7 @@ impl InsightService {
     async fn idle_check_loop(
         db: DatabaseConnection,
         event_bus: EventBus,
-        llm: Option<Arc<LlmService>>,
+        deployment: Option<Arc<DeploymentManager>>,
         memory: Option<Arc<MemoryService>>,
         cache_review: CacheReviewRuntime,
         cancel_token: CancellationToken,
@@ -695,7 +764,7 @@ impl InsightService {
                         };
                         let _pending = PendingTask::new(&pending_tasks);
                         let _ = Self::execute_phase(
-                            &db, &event_bus, llm.clone(), memory.clone(), cache_review.clone(), user,
+                            &db, &event_bus, deployment.clone(), memory.clone(), cache_review.clone(), user,
                             &InsightPhase::Consolidation, "idle", &config, &semaphore,
                         ).await;
 
@@ -991,7 +1060,7 @@ impl ModuleLifecycle for InsightService {
 
         *self.config.lock().await = Some(insights_config);
         *self.db.lock().await = Some(dependencies.db);
-        *self.llm.lock().await = dependencies.llm;
+        *self.deployment.lock().await = dependencies.deployment;
         *self.memory.lock().await = dependencies.memory;
         *self.cache_review.lock().await = CacheReviewRuntime {
             cache: dependencies.cache,
@@ -1037,7 +1106,7 @@ impl ModuleLifecycle for InsightService {
         let mut background = self.background.begin_start(&cancel_token).await?;
         let cancel_token = background.token();
         let _tasks = self.scheduler_task_gate.lock().await;
-        let llm = self.llm.lock().await.clone();
+        let deployment = self.deployment.lock().await.clone();
         let memory = self.memory.lock().await.clone();
         let cache_review = self.cache_review.lock().await.clone();
 
@@ -1083,14 +1152,14 @@ impl ModuleLifecycle for InsightService {
         let sem_clone = semaphore.clone();
         let st_clone = state.clone();
         let cfg_clone = self.config.clone();
-        let listener_llm = llm.clone();
+        let listener_deployment = deployment.clone();
         let listener_memory = memory.clone();
         let listener_cache_review = cache_review.clone();
         background.spawn_loop("insights events", async move {
             Self::event_listener_loop(
                 db_clone,
                 eb_clone,
-                listener_llm,
+                listener_deployment,
                 listener_memory,
                 listener_cache_review,
                 ct_clone,
@@ -1118,7 +1187,7 @@ impl ModuleLifecycle for InsightService {
             Self::idle_check_loop(
                 db_clone,
                 eb_clone,
-                llm,
+                deployment,
                 memory,
                 cache_review,
                 ct_clone,
@@ -1271,7 +1340,7 @@ impl InsightService {
             .await
             .clone()
             .ok_or_else(|| anyhow::anyhow!("insights not initialized"))?;
-        let llm = self.llm.lock().await.clone();
+        let deployment = self.deployment.lock().await.clone();
         let memory = self.memory.lock().await.clone();
         let cache_review = self.cache_review.lock().await.clone();
         let users = Self::resolve_phase_users(&db, &self.state, Some(task.user_id)).await;
@@ -1290,7 +1359,7 @@ impl InsightService {
             Self::execute_phase(
                 &db,
                 &event_bus,
-                llm.clone(),
+                deployment.clone(),
                 memory.clone(),
                 cache_review.clone(),
                 user,
@@ -1367,7 +1436,7 @@ impl InsightService {
             .await
             .clone()
             .ok_or_else(|| anyhow::anyhow!("insights not initialized"))?;
-        let llm = self.llm.lock().await.clone();
+        let deployment = self.deployment.lock().await.clone();
         let memory = self.memory.lock().await.clone();
         let cache_review = self.cache_review.lock().await.clone();
         let user = Self::resolve_phase_users(&db, &self.state, Some(user_id))
@@ -1386,7 +1455,7 @@ impl InsightService {
         let result = Self::execute_phase(
             &db,
             &event_bus,
-            llm,
+            deployment,
             memory,
             cache_review,
             user,

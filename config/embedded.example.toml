@@ -78,6 +78,9 @@ playback_device = "default"
 playback_sample_rate = 24000
 playback_channels = 1
 playback_volume = 1.0
+# Local-only playback ceilings (restart to change). Live gain is clamped again
+# after restoring SQLite settings. Night mode uses the lower of both ceilings.
+playback_limits = { muted = false, max_gain = 8.0, night_mode = false, night_max_gain = 0.25 }
 playback_buffer_ms = 60
 # Playback queue tuning. Keep the target cushion small for lower latency, and
 # let the max cap guard against runaway buffering when the network outruns the
@@ -101,14 +104,22 @@ jitter_buffer_ms = 60
 [speech]
 # Exact [[channels]].id on the bound server; this is not a channel-type alias.
 channel_id = "pi-living-room"
-# The only voice path uses continuous VoiceSession v2 capture after wake word.
-# Pair with the server's [providers.easy_turn] enabled = true.
-# Upload continues during playback; VAD supplies activity evidence only.
+# wakeword and system use continuous VoiceSession with local VAD evidence.
+# live_manual uses the bound server's Live deployment. Only local calls to
+# SpeechPipeline::open_live, set_grants and begin enable collection. Each
+# connection starts with both sources off. No wakeword, VAD or pre-roll.
+# Optional local controls after End require modules.wakeword = "sherpa_onnx"
+# and wakeword.keywords = ["等一下", "继续", "停"] with matching keywords_file.
+# This listens only while mic consent remains valid. Control PCM stays local.
+trigger = "wakeword"
 # Requires [audio] capture_sample_rate = 16000 and capture_channels = 1.
-# Disconnect, queue overflow, or invalid evidence ends the session; wake again.
+# Disconnect, audio loss or invalid evidence requires a fresh session.
 # Scoped playback rejects stale owners. Hardware AEC/acoustic quality is unverified.
 pre_roll_ms = 200
 upload_queue_frames = 32
+# Opt in only after testing the microphone and echo path in the room.
+# With dialogue_tasks, sustained speech softens only the current reply.
+duck_during_overlap = false
 
 [vad]
 model_path = "models/silero-vad/silero_vad.onnx"

@@ -34,5 +34,7 @@ pub fn sanitize_assistant_name(input: &str) -> String {
 }
 
 mod service;
+pub(crate) mod versions;
+pub(crate) use service::DEFAULT_SYSTEM_PROMPT;
 
 pub use service::PersonaService;

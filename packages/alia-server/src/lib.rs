@@ -1,23 +1,28 @@
 #![allow(dead_code)]
 
 pub mod adapters;
+pub mod agent_runner;
 pub mod api;
 pub mod auth;
 pub mod bootstrap;
 pub mod channels;
 pub mod config;
+pub mod deployment;
 pub mod discovery;
 pub mod entity;
 pub mod error;
 pub mod event;
 pub mod expression;
+pub mod graph;
 #[cfg(feature = "channel-embedded")]
 pub mod grpc;
+pub mod media;
 pub mod modules;
 pub mod oobe;
 pub mod openapi;
 pub mod plugins;
 pub mod providers;
+pub(crate) mod realtime;
 pub mod registry;
 pub mod rules;
 pub mod scheduler;

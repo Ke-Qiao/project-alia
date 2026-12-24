@@ -46,7 +46,7 @@ fn audio(response: &ResponseRecord, owner_id: Uuid) -> NewDelivery {
     NewDelivery {
         response_id: response.response_id,
         output_key: INVITATION_MEDIA_KEY.into(),
-        content: json!({"text": content.text}),
+        content: json!({"source":"tts","text": content.text}),
         owner_id,
         identity: Some(PlaybackIdentity {
             scope: content.voice_scope,
@@ -201,6 +201,8 @@ async fn invitation_rejects_changed_envelopes_final_text_and_additional_media_at
         tx.commit().await.unwrap();
         let instance = Uuid::new_v4();
         let valid_audio = audio(&response, instance);
+        let mut wrong_source = valid_audio.clone(); wrong_source.content["source"] = json!("native");
+        assert!(delivery.prepare_delivery(f.owner, wrong_source).await.is_err());
         let mut altered = valid_audio.clone(); altered.content["extra"] = json!(true);
         assert!(delivery.prepare_delivery(f.owner, altered).await.is_err());
         let mut altered = valid_audio.clone(); altered.identity.as_mut().unwrap().scope.generation_epoch += 1;

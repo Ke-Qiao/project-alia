@@ -70,7 +70,7 @@ pub enum ObservationEnd {
     InvalidRecord,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceRecord {
     pub timing: AudioTiming,
@@ -85,6 +85,15 @@ pub struct EvidenceRecord {
     /// negative zero. Normalizing i64/u64 may already have lost integer precision.
     #[serde(deserialize_with = "deserialize_samples")]
     pub samples_f64_bits: Vec<u64>,
+}
+impl std::fmt::Debug for EvidenceRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EvidenceRecord")
+            .field("sequence", &self.sequence)
+            .field("boundary", &self.boundary)
+            .field("sample_count", &self.samples_f64_bits.len())
+            .finish_non_exhaustive()
+    }
 }
 impl EvidenceRecord {
     fn from_block(block: AudioReferenceBlock) -> Result<Self> {

@@ -3,11 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "next dev --port 3100",
+    "dev": "next dev --webpack --port 3100",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"lib/**/*.test.mjs\"",
-    "build": "next build",
+    "build": "next build --webpack",
     "openapi:ts": "openapi-ts",
     "ui:add": "shadcn add"
   },

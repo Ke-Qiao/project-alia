@@ -4,8 +4,7 @@ use std::time::Duration as StdDuration;
 
 use crate::config::{
     AffectPolicySection, DialoguePolicyResourceSection, ExpressionPolicySection,
-    ExpressionStyleSection, RegulationPolicySection, SentenceExpressionLlmPolicySection,
-    ServerConfig,
+    ExpressionStyleSection, RegulationPolicySection, ServerConfig,
 };
 use crate::providers::adapter::TtsCapabilities;
 use chrono::{DateTime, Duration, Utc};
@@ -688,10 +687,6 @@ impl ExpressionRuntime {
         self.speech_for_expression_input(input).await
     }
 
-    pub fn sentence_llm_policy(&self) -> SentenceExpressionLlmPolicySection {
-        self.policy.sentence_llm.clone()
-    }
-
     pub async fn speech_for_text_for_user(
         &self,
         text: &str,
@@ -1061,6 +1056,11 @@ fn apply_builtin_safety_policy(
             ));
         }
 
+        if night_or_minimal {
+            speech.prosody.energy = speech.prosody.energy.min(0.35);
+            speech.prosody.rate = speech.prosody.rate.min(1.0);
+            speech.prosody.pause_bias = speech.prosody.pause_bias.max(0.08);
+        }
         if let Some(volume_limit) = safety.volume_limit {
             let before = speech.prosody.energy;
             speech.prosody.energy = speech.prosody.energy.min(volume_limit.clamp(0.0, 1.0));
@@ -1722,7 +1722,7 @@ mod tests {
             .plan_with_snapshot(
                 ExpressionInput {
                     response_text: "Okay.".to_string(),
-                    route: Some("minor_llm".to_string()),
+                    route: Some("conversation".to_string()),
                     channel_id: "cli".to_string(),
                     user_id: "user".to_string(),
                     dialogue_act: "respond".to_string(),
@@ -1786,7 +1786,7 @@ mod tests {
             .plan_with_snapshot(
                 ExpressionInput {
                     response_text: "I understand, let us look at it again.".to_string(),
-                    route: Some("minor_llm".to_string()),
+                    route: Some("conversation".to_string()),
                     channel_id: "cli".to_string(),
                     user_id: "user".to_string(),
                     dialogue_act: "respond".to_string(),
@@ -2146,7 +2146,7 @@ mod tests {
         let without_capability = runtime
             .plan(ExpressionInput {
                 response_text: "Great, awesome!".to_string(),
-                route: Some("minor_llm".to_string()),
+                route: Some("conversation".to_string()),
                 channel_id: "embedded".to_string(),
                 user_id: "user".to_string(),
                 dialogue_act: "respond".to_string(),
@@ -2168,7 +2168,7 @@ mod tests {
         let with_capability = runtime
             .plan(ExpressionInput {
                 response_text: "Great, awesome!".to_string(),
-                route: Some("minor_llm".to_string()),
+                route: Some("conversation".to_string()),
                 channel_id: "embedded".to_string(),
                 user_id: "user".to_string(),
                 dialogue_act: "respond".to_string(),
@@ -2322,6 +2322,13 @@ mod tests {
         input.hardware_control = true;
         input.expression_capabilities = Some(capabilities_with_action("small_nod", 0.8));
         input.safety_context.minimal_expression = true;
+        input.safety_context.night_mode = true;
+        input.safety_context.volume_limit = Some(0.2);
+        let speech = runtime.speech_for_sentence(input.clone()).await;
+        assert_ne!(speech.style, "cheerful");
+        assert!(speech.prosody.energy <= 0.2);
+        assert!(speech.prosody.rate <= 1.0);
+        assert!(speech.prosody.pause_bias >= 0.08);
 
         let plan = runtime.plan(input).await;
 
@@ -2495,7 +2502,7 @@ mod tests {
         let plan = runtime
             .plan(ExpressionInput {
                 response_text: "Great, awesome!".to_string(),
-                route: Some("minor_llm".to_string()),
+                route: Some("conversation".to_string()),
                 channel_id: "cli".to_string(),
                 user_id: "user".to_string(),
                 dialogue_act: "respond".to_string(),
@@ -2583,7 +2590,7 @@ mod tests {
     fn test_expression_input(text: &str) -> ExpressionInput {
         ExpressionInput {
             response_text: text.to_string(),
-            route: Some("minor_llm".to_string()),
+            route: Some("conversation".to_string()),
             channel_id: "cli".to_string(),
             user_id: "user".to_string(),
             dialogue_act: "respond".to_string(),

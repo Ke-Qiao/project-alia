@@ -4,28 +4,24 @@ use super::cache::{
     semantic_candidate_is_safe_reference,
 };
 use super::context::{ensure_turn_context, merge_turn_cache, validate_generation_context};
-use super::debug::{
-    debug_component, debug_component_route, debug_component_text, route_decision_name,
-};
+use super::debug::{debug_component, debug_component_text};
 use super::delivery;
 use super::expression::{
     build_sentence_speech_context, observe_user_affect_for_turn, plan_expression_for_response,
 };
-use super::llm::{
-    LlmExecutionOutcome, allow_streaming_for_tools, escalation_reason, execute_llm_response,
-};
+use super::llm::{LlmExecutionOutcome, allow_streaming_for_tools, execute_llm_response};
 use super::persistence::{
     PendingTextPersistence, persist_interrupted_input_context, persist_text_interaction,
 };
 use super::prompt::{
-    RuntimePromptContext, build_base_system_messages, build_llm_messages, preview_for_prompt,
-    runtime_context_has_user_memory, stt_transcript_context_prompt, system_message,
-    tts_optimized_output_prompt,
+    build_base_system_messages, build_llm_messages, runtime_context_has_user_memory,
+    stt_transcript_context_prompt, system_message, tts_optimized_output_prompt,
 };
 use super::services::InteractionServices;
 use super::skills::SkillCatalog;
+use super::speech::SpeechOutput;
 use super::streaming::TtsTraceContext;
-use super::tools::{ToolSelection, select_all_tools, select_tools_for_skill};
+use super::tools::{ToolSelection, select_tools};
 use super::trace::AgentTrace;
 use super::turn::{VoiceTurn, cancellable_stage, turn_is_interrupted};
 use crate::channels::adapter::ChannelAdapter;
@@ -33,16 +29,11 @@ use crate::config::{
     CachePolicyResourceSection, CacheSection, ConversationSection, MemorySection, ToolsSection,
 };
 use crate::event::EventBus;
-use crate::expression::{ExpressionInput, ExpressionPlan};
+use crate::expression::ExpressionPlan;
 use crate::modules::delivery::transport::DeliveryTarget;
-use crate::providers::llm::LlmService;
-use crate::{
-    modules::interaction::{
-        cache::DEFAULT_CACHE_SCOPE,
-        routing::{RouteDecision, RouterInput},
-    },
-    providers::adapter::ChatMessage,
-};
+use crate::modules::interaction::cache::{DEFAULT_CACHE_SCOPE, guess_text_language};
+use crate::modules::memory::context::FocusMaterializeOpts;
+use crate::providers::adapter::ChatMessage;
 use uuid::Uuid;
 
 /// Result of `process_text` — carries the full response text and whether it
@@ -57,11 +48,12 @@ pub(super) struct TextResult {
     pub(super) audio_streamed: bool,
     /// `true` when processing stopped because the active voice turn was interrupted.
     pub(super) interrupted: bool,
+    pub(super) silent: bool,
     /// Persist this interaction after downstream delivery if the caller deferred
     /// history/cache writes to avoid storing interrupted assistant output.
     pub(super) pending_persistence: Option<PendingTextPersistence>,
     pub(super) expression_plan: Option<ExpressionPlan>,
-    pub(super) expression_input: Option<ExpressionInput>,
+
     pub(super) tts_trace: Option<TtsTraceContext>,
 }
 
@@ -72,9 +64,10 @@ impl TextResult {
             streamed: false,
             audio_streamed: false,
             interrupted: true,
+            silent: false,
             pending_persistence: None,
             expression_plan: None,
-            expression_input: None,
+
             tts_trace: None,
         }
     }
@@ -102,6 +95,11 @@ pub(super) fn process_text<'a>(
     // Keep the generation state machine on the heap across all text and voice
     // callers; nesting it in ingress futures can overflow default worker stacks.
     Box::pin(async move {
+        // A native reply has its own terminal and never enters the text-to-speech path.
+        let audio_response = audio_response
+            && turn
+                .and_then(|turn| turn.speech.as_deref())
+                .is_some_and(|plan| plan.output == SpeechOutput::Synthesize);
         let request = GenerationRequest {
             text,
             user_id,
@@ -124,10 +122,45 @@ pub(super) fn process_text<'a>(
         let Some(mut prepared) = prepare_turn(&request).await? else {
             return Ok(TextResult::interrupted());
         };
+        let notice = turn.and_then(|turn| turn.output.as_ref()?.dialogue_notice.as_deref());
+        // An attachment does not authorize the model to guess an action target.
+        // Keep this answer local even when the model can accept the media.
+        if notice.is_some() || prepared.clarification {
+            let text = notice.unwrap_or_else(|| match guess_text_language(text) {
+                "zh" => "你想让我操作哪个对象？",
+                _ => "Which item do you mean?",
+            });
+            if !observe_turn_affect(&request).await? {
+                return Ok(TextResult::interrupted());
+            }
+            return complete_answer(
+                &request,
+                &mut prepared,
+                CompletedAnswer {
+                    outcome: LlmExecutionOutcome {
+                        text: text.into(),
+                        streamed: false,
+                        audio_streamed: false,
+                        used_tools: false,
+                    },
+                    route: if notice.is_some() {
+                        "dialogue_notice"
+                    } else {
+                        "clarification"
+                    },
+                    cache_write: None,
+                    cache_hit: false,
+                    response_was_fallback: false,
+                    cache_kind: None,
+                    similarity: None,
+                },
+            )
+            .await;
+        }
         let cached = lookup_cache(&request, &mut prepared).await?;
         if let Some(turn) = turn.filter(|turn| turn.token.is_cancelled()) {
             // A cancelled lookup has already admitted the user source. Preserve
-            // its terminal audit here even though routing/output never begins.
+            // its terminal audit here even though generation never begins.
             // A cancellation during the cache trace await may not have a stage.
             turn.mark_interrupted_stage("after_cache_lookup");
             persist_interrupted_input_context(
@@ -158,6 +191,9 @@ pub(super) fn process_text<'a>(
             });
         }
         if let Some(cached) = cached {
+            if !observe_turn_affect(&request).await? {
+                return Ok(TextResult::interrupted());
+            }
             return complete_answer(
                 &request,
                 &mut prepared,
@@ -178,13 +214,13 @@ pub(super) fn process_text<'a>(
             )
             .await;
         }
-        let Some(routed) = Box::pin(route_response(&request, &mut prepared)).await? else {
+        let Some(generated) = Box::pin(generate_answer(&request, &mut prepared)).await? else {
             return Ok(TextResult {
                 tts_trace: Some(TtsTraceContext::from_agent_trace(modules, &prepared.trace)),
                 ..TextResult::interrupted()
             });
         };
-        finish_generation(&request, &mut prepared, routed).await
+        finish_generation(&request, &mut prepared, generated).await
     })
 }
 
@@ -216,8 +252,8 @@ struct PreparedTurn {
     source_received_at: chrono::DateTime<chrono::Utc>,
     source_privacy_epoch: i64,
     history: Vec<ChatMessage>,
+    clarification: bool,
     base_system_messages: Vec<ChatMessage>,
-    runtime_context: RuntimePromptContext,
     skill_catalog: Option<SkillCatalog>,
     memory_context_used: bool,
     effective_cache: CacheSection,
@@ -231,7 +267,7 @@ struct CachedAnswer {
     similarity: Option<f32>,
 }
 
-struct RoutedAnswer {
+struct GeneratedAnswer {
     outcome: LlmExecutionOutcome,
     skill_cacheable: Option<bool>,
     route: &'static str,
@@ -246,6 +282,136 @@ struct CompletedAnswer {
     cache_kind: Option<&'static str>,
     similarity: Option<f32>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Focus {
+    Continue,
+    Reset,
+    Recall,
+}
+
+/// A topic boundary is a user instruction. History and tool output cannot request one.
+fn explicit_focus(text: &str) -> Focus {
+    let text = text.trim().to_lowercase();
+    let starts = |prefixes: &[&str]| {
+        prefixes.iter().any(|prefix| {
+            text.strip_prefix(prefix).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, ':' | '：' | ',' | '，' | '。' | '.' | '!' | '！')
+                    })
+            })
+        })
+    };
+    if starts(&[
+        "/reset",
+        "换个话题",
+        "换个话题吧",
+        "新话题",
+        "重新开始",
+        "new topic",
+        "change the subject",
+        "start over",
+    ]) {
+        Focus::Reset
+    } else if starts(&[
+        "/recall",
+        "回到之前的话题",
+        "回到刚才的话题",
+        "接着之前的话题",
+        "back to our previous topic",
+        "recall our earlier discussion",
+    ]) {
+        Focus::Recall
+    } else {
+        Focus::Continue
+    }
+}
+
+/// Do not let a preferred or forced tool turn an unresolved reference into an action.
+/// Check each clause so a trailing instruction cannot supply permission.
+fn unresolved_action(text: &str) -> bool {
+    text.to_lowercase()
+        .split(['.', '!', '?', ',', ';', '。', '！', '？', '，', '；', '\n'])
+        .any(|part| {
+            let part = part.trim();
+            let words: Vec<_> = part.split_whitespace().collect();
+            let actions = [
+                "open", "close", "turn", "switch", "start", "stop", "delete", "remove", "send",
+                "set", "change", "activate", "disable", "enable", "run", "execute", "do",
+            ];
+            let command = match words.as_slice() {
+                ["can" | "could" | "would" | "will", "you", rest @ ..] => rest,
+                ["i", "want" | "need", "you", "to", rest @ ..] => rest,
+                rest => rest,
+            };
+            let mut command = command
+                .iter()
+                .copied()
+                .skip_while(|word| matches!(*word, "please" | "just" | "kindly" | "then" | "now"));
+            if command.next().is_some_and(|word| actions.contains(&word)) {
+                let object = command.find(|word| {
+                    !matches!(
+                        *word,
+                        "on" | "off" | "please" | "now" | "the" | "up" | "down"
+                    )
+                });
+                if object.is_none()
+                    || object.is_some_and(|word| {
+                        matches!(
+                            word,
+                            "it" | "that"
+                                | "this"
+                                | "them"
+                                | "those"
+                                | "these"
+                                | "something"
+                                | "one"
+                        )
+                    })
+                {
+                    return true;
+                }
+            }
+            let compact = part.replace(char::is_whitespace, "");
+            let command =
+                compact.trim_start_matches(['请', '你', '先', '再', '帮', '我', '把', '给']);
+            let verbs = [
+                "打开", "关掉", "关闭", "启动", "开启", "执行", "删除", "发送", "调高", "调低",
+                "调大", "调小", "切换", "改成", "设置", "处理", "停掉",
+            ];
+            let ambiguous = [
+                "它",
+                "那个",
+                "这个",
+                "那些",
+                "这些",
+                "上一个",
+                "刚才的",
+                "这盏",
+                "那盏",
+                "这台",
+                "那台",
+            ];
+            let imperative = verbs
+                .iter()
+                .chain(ambiguous.iter())
+                .any(|p| command.starts_with(p))
+                || ["能不能", "能否", "可以", "麻烦", "帮忙", "能帮我"]
+                    .iter()
+                    .any(|p| command.starts_with(p));
+            imperative
+                && verbs.iter().any(|v| compact.contains(v))
+                && (ambiguous.iter().any(|p| compact.contains(p))
+                    || verbs.iter().any(|v| {
+                        compact
+                            .trim_end_matches(['吧', '下', '一', '啊'])
+                            .ends_with(v)
+                    }))
+        })
+}
+
 async fn prepare_turn(request: &GenerationRequest<'_>) -> anyhow::Result<Option<PreparedTurn>> {
     let GenerationRequest {
         text,
@@ -263,16 +429,70 @@ async fn prepare_turn(request: &GenerationRequest<'_>) -> anyhow::Result<Option<
     if turn_is_interrupted(turn) {
         return Ok(None);
     }
-    let generation = match cancellable_stage(
+    // A receipt is evidence about the same user input. It cannot issue a
+    // second focus command, reset the idle timer or consult the answer cache.
+    let receipt_only = admitted_turn
+        .output
+        .as_ref()
+        .is_some_and(|o| o.dialogue_lookup.is_some());
+    let continuation = admitted_turn.is_duplex_revision() || receipt_only;
+    let mut generation = match cancellable_stage(
         turn,
         "materialize_context",
-        ensure_turn_context(modules, admitted_turn, channel_id, user_id, text),
+        ensure_turn_context(
+            modules,
+            admitted_turn,
+            channel_id,
+            user_id,
+            text,
+            FocusMaterializeOpts {
+                enabled: request.conversation_config.focus_enabled,
+                max_messages: request.conversation_config.focus_max_messages,
+                idle_reset_seconds: request.conversation_config.focus_idle_reset_seconds,
+                skip_idle_reset: continuation,
+            },
+        ),
     )
     .await?
     {
         Some(context) => context,
         None => return Ok(None),
     };
+    admitted_turn.model()?;
+    let binding = super::plan::Binding::for_turn(admitted_turn)?;
+    let (generation_id, deployment_version, protocol) = binding.metadata();
+    if text.trim().is_empty() {
+        // No text was authorized for this source. Projection can still use
+        // other admitted evidence, but must not appraise an empty utterance.
+        admitted_turn.context.lock().await.user_appraised = true;
+    }
+    let focus = if request.conversation_config.focus_enabled && !continuation {
+        explicit_focus(text)
+    } else {
+        Focus::Continue
+    };
+    if focus != Focus::Continue {
+        let Some(next) = cancellable_stage(turn, "align_working_focus", async {
+            let mut state = admitted_turn.context.lock().await;
+            anyhow::ensure!(
+                !state.frozen,
+                "cannot change focus after output preparation"
+            );
+            let next = match focus {
+                Focus::Reset => modules.context.rebind_fresh_focus(&generation).await?,
+                Focus::Recall => modules.context.expand_session_history(&generation).await?,
+                Focus::Continue => unreachable!(),
+            };
+            state.generation = Some(next.clone());
+            Ok(next)
+        })
+        .await?
+        else {
+            return Ok(None);
+        };
+        generation = next;
+    }
+    let clarification = !receipt_only && unresolved_action(text);
     let uid = generation.source().owner_id;
     let session_id = generation
         .source()
@@ -284,49 +504,85 @@ async fn prepare_turn(request: &GenerationRequest<'_>) -> anyhow::Result<Option<
         .ok_or_else(|| anyhow::anyhow!("generation has no original source"))?;
     let source_received_at = generation.source().source_received_at;
     let source_privacy_epoch = generation.source().source_privacy_epoch;
-    let history = generation.history_messages();
-    let skill_catalog = match cancellable_stage(turn, "skill_catalog", async {
-        match modules.skills.catalog().await {
-            Ok(catalog) => Ok(Some(catalog)),
-            Err(error) => {
-                tracing::warn!(%error, "skill catalog unavailable; omitting skill context and cache reuse");
-                Ok(None)
+    crate::media::bind_history(&generation).await?;
+    // Device clips expire with their turn. A past clip without authorized
+    // text is a history fact only, never an empty utterance for the model.
+    let (history_ids, history): (Vec<_>, Vec<_>) = generation
+        .history()
+        .iter()
+        .filter(|item| admitted_turn.speech.is_none() || !item.message().content.trim().is_empty())
+        .map(|item| (item.id(), item.message().clone()))
+        .unzip();
+    let (skill_catalog, base_system_messages, memory_context_used) = if receipt_only {
+        (None, Vec::new(), false)
+    } else {
+        let skill_catalog = match cancellable_stage(turn, "skill_catalog", async {
+            if !admitted_turn.requests("skills") { return Ok(None); }
+            match modules.skills.catalog().await {
+                Ok(catalog) => Ok(Some(catalog)),
+                Err(error) => {
+                    tracing::warn!(%error, "skill catalog unavailable; omitting skill context and cache reuse");
+                    Ok(None)
+                }
             }
+        }).await? {
+            Some(catalog) => catalog,
+            None => return Ok(None),
+        };
+        admitted_turn.context.lock().await.skill_catalog =
+            skill_catalog.clone().map(std::sync::Arc::new);
+        let available_skills = skill_catalog
+            .as_ref()
+            .map(|catalog| {
+                catalog
+                    .candidates
+                    .iter()
+                    .map(|skill| serde_json::to_string(skill).expect("serializable skill metadata"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (mut base_system_messages, runtime_context) = match cancellable_stage(
+            turn,
+            "context_prompt",
+            build_base_system_messages(
+                uid,
+                modules,
+                &generation,
+                available_skills,
+                admitted_turn.live.is_some(),
+            ),
+        )
+        .await?
+        {
+            Some(context) => context,
+            None => return Ok(None),
+        };
+        if input_from_stt {
+            base_system_messages.push(system_message(stt_transcript_context_prompt()));
         }
-    }).await? {
-        Some(catalog) => catalog,
-        None => return Ok(None),
+        if audio_response {
+            base_system_messages.push(system_message(tts_optimized_output_prompt(text)));
+        }
+        let memory_context_used = runtime_context_has_user_memory(&runtime_context);
+        (skill_catalog, base_system_messages, memory_context_used)
     };
-    let available_skills = skill_catalog
-        .as_ref()
-        .map(|catalog| {
-            catalog
-                .candidates
-                .iter()
-                .map(|skill| skill.display_name.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    let (mut base_system_messages, runtime_context) = match cancellable_stage(
-        turn,
-        "context_prompt",
-        build_base_system_messages(uid, modules, &generation, available_skills),
-    )
-    .await?
-    {
-        Some(context) => context,
-        None => return Ok(None),
-    };
-    if input_from_stt {
-        base_system_messages.push(system_message(stt_transcript_context_prompt()));
-    }
-    if audio_response {
-        base_system_messages.push(system_message(tts_optimized_output_prompt(text)));
-    }
-    let memory_context_used = runtime_context_has_user_memory(&runtime_context);
     let policy = generation.policy();
     let mut effective_cache = cache_config.clone();
-    effective_cache.enabled = policy.cache_enabled;
+    effective_cache.enabled = policy.cache_enabled
+        && admitted_turn.requests("memory")
+        && admitted_turn.requests("skills")
+        && admitted_turn.requests("tools")
+        && !admitted_turn.graph().is_some_and(|g| g.mode == "composite")
+        && !continuation
+        && !text.trim().is_empty()
+        && !admitted_turn
+            .speech
+            .as_ref()
+            .is_some_and(|p| p.output.native())
+        && crate::media::current_parts().is_none()
+        && !generation.history().iter().any(|item| item.has_media)
+        && !clarification
+        && focus == Focus::Continue;
     effective_cache.exact_match_enabled = policy.cache_exact_enabled;
     effective_cache.semantic_match_enabled = policy.cache_semantic_enabled;
     effective_cache.semantic_threshold = policy.cache_semantic_threshold;
@@ -340,10 +596,12 @@ async fn prepare_turn(request: &GenerationRequest<'_>) -> anyhow::Result<Option<
     effective_memory.capture_min_confidence = policy.capture_min_confidence;
     effective_memory.capture_min_importance = policy.capture_min_importance;
 
-    let mut trace = AgentTrace::new(session_id);
-    if let Some(turn) = turn {
-        trace.turn_id = turn.id;
-    }
+    let mut trace = AgentTrace::new(session_id, admitted_turn.id);
+    let producer = admitted_turn.output.as_ref();
+    let (work_id, revision) = producer
+        .and_then(|p| p.dialogue_task)
+        .unwrap_or((admitted_turn.id, 1));
+    let attempt = producer.map_or(1, |p| p.dialogue_attempt.max(1));
     trace
         .record(
             modules,
@@ -353,22 +611,54 @@ async fn prepare_turn(request: &GenerationRequest<'_>) -> anyhow::Result<Option<
             serde_json::json!({
                 "channel_id": channel_id,
                 "user_id": user_id,
-                "input_preview": preview_for_prompt(text, 240),
+                "input_chars": text.chars().count(),
+                "owner_id": uid,
+                "work_id": work_id,
+                "revision": revision,
+                "attempt": attempt,
+                "receipt_for": producer.and_then(|p| p.dialogue_lookup),
+                "source_received_at": source_received_at,
+                "deployment_version": deployment_version,
+                "graph": super::graph_run::trace_topology(admitted_turn),
+                "model_generation": generation_id,
+                "protocol": protocol,
+                "focus": focus,
+                "clarification_only": clarification,
                 "history_messages": history.len(),
+                "history_skipped_no_text": generation.history().len() - history.len(),
+                "history_ids": history_ids,
+                "source_event_id": source_event_id,
+                "context_id": generation.lease().id(),
+                "persona_scope": generation.persona_scope,
+                "skill_catalog": skill_catalog.as_ref().map(|catalog| &catalog.fingerprint),
                 "voice_scope": turn.and_then(|turn| turn.voice_scope.as_ref()),
                 "memory_context_used": memory_context_used,
             }),
         )
         .await;
-    match cancellable_stage(turn, "observe_user_affect_for_turn", async {
-        observe_user_affect_for_turn(modules, admitted_turn).await
-    })
-    .await?
-    {
-        Some(value) => value,
-        None => return Ok(None),
-    };
-
+    let direct_audio_inputs = crate::media::current_parts().map_or(0, |parts| {
+        parts
+            .iter()
+            .filter(|part| matches!(part, crate::media::NativePart::Audio { .. }))
+            .count()
+    });
+    let speech = admitted_turn.speech.as_deref();
+    if admitted_turn.live.is_none() && (speech.is_some() || direct_audio_inputs > 0) {
+        trace
+            .record(
+                modules,
+                "speech_plan",
+                "pipeline",
+                None,
+                serde_json::json!({
+                    "input_facts": speech.and_then(|p| p.input_facts.as_ref()),
+                    "output": speech.map_or(SpeechOutput::Text, |p| p.output),
+                    "direct_audio_inputs": direct_audio_inputs,
+                    "independent_stt_calls": 0
+                }),
+            )
+            .await;
+    }
     Ok(Some(PreparedTurn {
         uid,
         session_id,
@@ -376,8 +666,8 @@ async fn prepare_turn(request: &GenerationRequest<'_>) -> anyhow::Result<Option<
         source_received_at,
         source_privacy_epoch,
         history,
+        clarification,
         base_system_messages,
-        runtime_context,
         skill_catalog,
         memory_context_used,
         effective_cache,
@@ -385,6 +675,19 @@ async fn prepare_turn(request: &GenerationRequest<'_>) -> anyhow::Result<Option<
         trace,
     }))
 }
+async fn observe_turn_affect(request: &GenerationRequest<'_>) -> anyhow::Result<bool> {
+    let turn = request
+        .turn
+        .ok_or_else(|| anyhow::anyhow!("affect observation has no admitted turn"))?;
+    Ok(cancellable_stage(
+        Some(turn),
+        "observe_user_affect_for_turn",
+        observe_user_affect_for_turn(request.modules, turn),
+    )
+    .await?
+    .is_some())
+}
+
 async fn lookup_cache(
     request: &GenerationRequest<'_>,
     prepared: &mut PreparedTurn,
@@ -404,6 +707,18 @@ async fn lookup_cache(
     let memory_context_used = prepared.memory_context_used;
     let cache_config = &prepared.effective_cache;
     let trace = &mut prepared.trace;
+    if !prepared.history.is_empty() {
+        trace
+            .record(
+                modules,
+                "cache_miss",
+                "cache",
+                None,
+                serde_json::json!({"reason": "active_focus_context"}),
+            )
+            .await;
+        return Ok(None);
+    }
     let Some(catalog) = prepared.skill_catalog.as_ref() else {
         return Ok(None);
     };
@@ -437,7 +752,7 @@ async fn lookup_cache(
                 merge_turn_cache(modules, admitted_turn, &cached).await?;
                 let cache_metadata = cached.metadata.clone();
                 let response_text = cached.response_text;
-                tracing::debug!(query = text, "pipeline cache hit");
+                tracing::debug!("pipeline cache hit");
                 debug_component_text(
                     debug_output,
                     "cache",
@@ -463,7 +778,7 @@ async fn lookup_cache(
                     similarity: None,
                 }));
             }
-            tracing::debug!(query = text, "cache candidate ignored by safety policy");
+            tracing::debug!("cache candidate ignored by safety policy");
             debug_component(
                 debug_output,
                 "cache",
@@ -502,7 +817,12 @@ async fn lookup_cache(
     if cache_config.enabled && cache_config.semantic_match_enabled && !memory_context_used {
         let semantic_candidates =
             match cancellable_stage(turn, "semantic_cache_candidates", async {
-                Ok(semantic_cache_candidates(modules, uid, text, debug_output).await)
+                Ok(tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    semantic_cache_candidates(modules, uid, text, debug_output),
+                )
+                .await
+                .unwrap_or_default())
             })
             .await?
             {
@@ -529,7 +849,7 @@ async fn lookup_cache(
             let cache_metadata = candidate.cached.metadata.clone();
             let response_text = candidate.cached.response_text.clone();
             let similarity = candidate.similarity;
-            tracing::debug!(query = text, similarity, "pipeline cache hit (semantic)");
+            tracing::debug!(similarity, "pipeline cache hit (semantic)");
             debug_component_text(
                 debug_output,
                 "cache",
@@ -584,322 +904,96 @@ async fn lookup_cache(
 
     Ok(None)
 }
-async fn route_response(
+async fn generate_answer(
     request: &GenerationRequest<'_>,
     prepared: &mut PreparedTurn,
-) -> anyhow::Result<Option<RoutedAnswer>> {
+) -> anyhow::Result<Option<GeneratedAnswer>> {
     let GenerationRequest {
         text,
         user_id,
         modules,
-        channel_id,
-        debug_output,
-        conversation_config,
         turn,
+        conversation_config,
         ..
     } = *request;
-    let uid = prepared.uid;
-    let session_id = prepared.session_id;
-    let history = &prepared.history;
-    let base_system_messages = &mut prepared.base_system_messages;
-    let runtime_context = &prepared.runtime_context;
-    let trace = &mut prepared.trace;
-    // 3. Route the input
-    debug_component_text(
-        debug_output,
-        "router",
-        "call",
-        text,
-        Some((channel_id, user_id)),
-    );
-    let route_input = RouterInput {
-        text: text.to_string(),
-        user_id: uid,
-        conversation_context: history.to_vec(),
-        assistant_name: runtime_context.assistant_name.clone(),
-        available_skills: prepared
-            .skill_catalog
-            .as_ref()
-            .map(|catalog| catalog.candidates.clone())
-            .unwrap_or_default(),
-    };
     validate_generation_context(modules, turn).await?;
-    let routing_started = tokio::time::Instant::now();
-    let mut routed_decision =
-        match cancellable_stage(turn, "router", modules.router.route_observed(&route_input)).await?
-        {
-            Some(decision) => decision,
-            None => {
-                let mut observation = modules.router.decision_observation();
-                observation.elapsed_ms = routing_started.elapsed().as_secs_f64() * 1000.0;
-                trace
-                    .record(
-                        modules,
-                        "route_decision",
-                        "router",
-                        Some("cancelled".into()),
-                        serde_json::json!({
-                            "route": null,
-                            "routing": observation,
-                            "cancelled": true,
-                        }),
-                    )
-                    .await;
-                if let Some(turn) = turn {
-                    persist_interrupted_input_context(
-                        modules,
-                        session_id,
-                        uid,
-                        user_id,
-                        text,
-                        channel_id,
-                        turn,
-                        debug_output,
-                    )
-                    .await;
-                }
-                trace
-                    .record(
-                        modules,
-                        "turn_interrupted",
-                        "pipeline",
-                        Some("Turn interrupted during router stage".to_string()),
-                        serde_json::json!({
-                            "stage": "router",
-                        }),
-                    )
-                    .await;
-                return Ok(None);
-            }
-        };
-    let decision = &mut routed_decision.decision;
-    let resolution = if let RouteDecision::Skill { skill_name } = decision {
-        let catalog = prepared
-            .skill_catalog
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("skill route has no catalog"))?;
-        let Some(resolution) = cancellable_stage(
-            turn,
-            "skill_context",
-            modules.skills.resolve(catalog, skill_name),
-        )
+    if !observe_turn_affect(request).await? {
+        return Ok(None);
+    }
+    let resolution = if let Some(catalog) = &prepared.skill_catalog {
+        let Some(resolution) = cancellable_stage(turn, "skill_context", async {
+            let selected = modules.skills.match_skill(text).await?;
+            let resolved = match selected {
+                Some(skill) => modules.skills.resolve(catalog, &skill.name).await?,
+                None => None,
+            };
+            // Never merge a replacement prompt into a turn that saw a different catalog.
+            anyhow::ensure!(
+                modules.skills.is_current(catalog).await?,
+                "skill catalog changed"
+            );
+            Ok(resolved)
+        })
         .await?
         else {
-            trace
-                .record(
-                    modules,
-                    "route_decision",
-                    "router",
-                    Some("cancelled".into()),
-                    serde_json::json!({
-                        "route": null,
-                        "routing": routed_decision.observation,
-                        "cancelled": true,
-                        "stage": "skill_context",
-                    }),
-                )
-                .await;
             return Ok(None);
         };
-        if resolution.is_none() {
-            *decision = modules
-                .router
-                .fallback(&runtime_context.assistant_name)
-                .await;
-            routed_decision.observation.fallback_reason = Some("skill_catalog_changed");
-            tracing::debug!(
-                "selected skill changed during classification; using current model fallback"
-            );
-        }
         resolution
     } else {
         None
     };
-    debug_component_route(
-        debug_output,
-        "router",
-        "result",
-        route_decision_name(decision),
-        Some((channel_id, user_id)),
-    );
-    trace
-        .record(
-            modules,
-            "route_decision",
-            "router",
-            Some(route_decision_name(decision).to_string()),
-            serde_json::json!({
-                "route": route_decision_name(decision),
-                "routing": routed_decision.observation,
-                "clarification_only": routed_decision.clarification_only,
-                "cancelled": false,
-            }),
-        )
-        .await;
-
-    let allow_tools = !routed_decision.clarification_only;
-    let routed = match routed_decision.decision {
-        RouteDecision::Skill { .. } => {
-            let resolution = resolution
-                .ok_or_else(|| anyhow::anyhow!("skill route has no current resolution"))?;
-            trace
-                .record(
-                    modules,
-                    "skill_resolved",
-                    "skills",
-                    Some(resolution.skill_name.clone()),
-                    serde_json::json!({
-                        "active_skills": [resolution.skill_name.clone()],
-                        "cacheable": resolution.cacheable,
-                        "preferred_tools": resolution.preferred_tools.clone(),
-                    }),
-                )
-                .await;
-            let mut messages = base_system_messages.clone();
-            if let Some(prompt) = &resolution.system_prompt {
-                messages.push(ChatMessage::new("system", prompt));
-            }
-            messages.push(ChatMessage::new("system", "The active skill provides domain context only. Preferred tools are ranking hints, not restrictions; use whichever available tool best matches the user's request."));
-            messages.extend_from_slice(history);
-            messages.push(ChatMessage {
-                role: "user".into(),
-                content: text.into(),
-                user_id: Some(user_id.into()),
-                ..ChatMessage::default()
-            });
-            let Some(outcome) = run_model(
-                request,
-                prepared,
-                modules.llm.as_ref(),
-                messages,
-                true,
-                Some(&resolution.preferred_tools),
-                "skill",
-                conversation_config.streaming_enabled,
+    let route = if let Some(skill) = &resolution {
+        prepared
+            .trace
+            .record(
+                modules,
+                "skill_resolved",
+                "skills",
+                Some(skill.skill_name.clone()),
+                serde_json::json!({"active_skills":[skill.skill_name], "cacheable":skill.cacheable,
+                "preferred_tools":skill.preferred_tools}),
             )
-            .await?
-            else {
-                return Ok(None);
-            };
-            RoutedAnswer {
-                outcome,
-                skill_cacheable: Some(resolution.cacheable),
-                route: "skill",
-            }
-        }
-        RouteDecision::MinorLlm {
-            system_prompt,
-            escalation_prompt,
-        } => {
-            let messages =
-                build_llm_messages(base_system_messages, history, system_prompt, text, user_id);
-            let Some(minor) = run_model(
-                request,
-                prepared,
-                modules.minor_llm.as_ref(),
-                messages,
-                allow_tools,
-                None,
-                "minor_llm",
-                conversation_config.streaming_enabled && escalation_prompt.is_none(),
-            )
-            .await?
-            else {
-                return Ok(None);
-            };
-            if let Some(reason) = escalation_reason(&minor.text)
-                && let Some(major_prompt) = escalation_prompt
-            {
-                tracing::info!(channel_id, user_id, reason = %reason, "minor LLM escalated turn to major LLM");
-                debug_component_text(
-                    debug_output,
-                    "llm",
-                    "escalate",
-                    reason,
-                    Some((channel_id, user_id)),
-                );
-                let mut messages = build_llm_messages(
-                    &prepared.base_system_messages,
-                    &prepared.history,
-                    Some(major_prompt),
-                    text,
-                    user_id,
-                );
-                messages.push(ChatMessage::new("system", format!("The minor model escalated this request instead of answering. Escalation reason: {reason}. Answer the original user request directly.")));
-                let Some(outcome) = run_model(
-                    request,
-                    prepared,
-                    modules.major_llm.as_ref(),
-                    messages,
-                    allow_tools,
-                    None,
-                    "major_llm_escalated",
-                    conversation_config.streaming_enabled,
-                )
-                .await?
-                else {
-                    return Ok(None);
-                };
-                RoutedAnswer {
-                    outcome,
-                    skill_cacheable: None,
-                    route: "major_llm_escalated",
-                }
-            } else {
-                RoutedAnswer {
-                    outcome: minor,
-                    skill_cacheable: None,
-                    route: "minor_llm",
-                }
-            }
-        }
-        RouteDecision::MajorLlm { system_prompt } => {
-            let messages =
-                build_llm_messages(base_system_messages, history, system_prompt, text, user_id);
-            let Some(outcome) = run_model(
-                request,
-                prepared,
-                modules.major_llm.as_ref(),
-                messages,
-                allow_tools,
-                None,
-                "major_llm",
-                conversation_config.streaming_enabled,
-            )
-            .await?
-            else {
-                return Ok(None);
-            };
-            RoutedAnswer {
-                outcome,
-                skill_cacheable: None,
-                route: "major_llm",
-            }
-        }
+            .await;
+        "skill"
+    } else {
+        "conversation"
     };
-    prepared
-        .trace
-        .record(
-            modules,
-            "route_execution",
-            "router",
-            Some(routed.route.into()),
-            serde_json::json!({
-                "route": routed.route,
-                "clarification_only": routed_decision.clarification_only,
-            }),
-        )
-        .await;
-    Ok(Some(routed))
+    let system = resolution.as_ref().and_then(|s| s.system_prompt.clone());
+    prepared.base_system_messages.push(system_message(
+        "Ask for clarification if the user has not identified an action target. Never invent a device or execute an action based on an unresolved reference. Skills supply context only. Tool availability and permissions are enforced independently.".to_owned()
+    ));
+    let messages = build_llm_messages(
+        &prepared.base_system_messages,
+        &prepared.history,
+        system,
+        text,
+        user_id,
+    );
+    let Some(outcome) = run_model(
+        request,
+        prepared,
+        messages,
+        resolution
+            .as_ref()
+            .map(|skill| skill.preferred_tools.as_slice()),
+        route,
+        conversation_config.streaming_enabled,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(GeneratedAnswer {
+        outcome,
+        skill_cacheable: resolution.map(|s| s.cacheable),
+        route,
+    }))
 }
 
-/// Shared skill/minor/major execution keeps tool selection and output policy identical.
 async fn run_model(
     request: &GenerationRequest<'_>,
     prepared: &mut PreparedTurn,
-    llm: &LlmService,
     messages: Vec<ChatMessage>,
-    allow_tools: bool,
     preferred_tools: Option<&[String]>,
     route: &'static str,
     allow_streaming: bool,
@@ -919,36 +1013,49 @@ async fn run_model(
         ..
     } = *request;
     let admitted_turn = turn.ok_or_else(|| anyhow::anyhow!("input has no admitted turn"))?;
+    let llm = admitted_turn.model()?;
+    let live = admitted_turn.live_binding()?;
+    let composite = admitted_turn.graph().is_some_and(|g| g.mode == "composite");
+    let native = !composite
+        && (crate::media::prior_media()
+            || crate::media::current_parts().is_some_and(|parts| crate::media::has_media(&parts)));
+    let allow_streaming = allow_streaming
+        && !admitted_turn
+            .graph()
+            .is_some_and(|g| g.steps.contains_key("tts"))
+        && !admitted_turn
+            .speech
+            .as_ref()
+            .is_some_and(|p| p.output.native())
+        && llm.supports_stream(native);
     let selection = async {
-        if !allow_tools {
-            // Missing references must be clarified without advertising any executable tool.
+        if !admitted_turn.requests("tools")
+            || tools_config.max_tool_call_depth == 0
+            || tools_config.max_tools_per_turn == 0
+            || !modules.runner.supports_tool_loop()
+            || !live.map_or_else(|| llm.supports_tools(native), |binding| binding.tools)
+        {
             return Ok(ToolSelection::default());
         }
-        match preferred_tools {
-            Some(preferred) => {
-                select_tools_for_skill(
-                    modules,
-                    prepared.uid,
-                    preferred,
-                    text,
-                    tools_config,
-                    channel_id,
-                    &prepared.runtime_context.assistant_name,
-                )
-                .await
-            }
-            None => {
-                select_all_tools(
-                    modules,
-                    prepared.uid,
-                    text,
-                    tools_config,
-                    channel_id,
-                    &prepared.runtime_context.assistant_name,
-                )
-                .await
-            }
+        let choice = if live.is_some() {
+            None
+        } else {
+            llm.default_tool_choice().await?
+        };
+        if choice == Some(crate::agent_runner::ToolChoice::None) {
+            return Ok(ToolSelection::default());
         }
+        select_tools(
+            modules,
+            prepared.uid,
+            preferred_tools,
+            choice,
+            text,
+            tools_config,
+            live.is_some(),
+            admitted_turn.requests("memory"),
+        )
+        .await
     };
     let Some(tool_selection) = cancellable_stage(
         turn,
@@ -991,35 +1098,72 @@ async fn run_model(
     else {
         return Ok(None);
     };
-    execute_llm_response(
-        modules,
-        llm,
-        messages,
-        tool_selection,
-        prepared.uid,
-        prepared.session_id,
-        channel,
-        target,
-        channel_id,
-        user_id,
-        event_bus,
-        route,
-        audio_response,
-        allow_streaming,
-        tools_config,
-        debug_output,
-        &mut prepared.trace,
-        turn,
-        sentence_context,
-    )
-    .await
-    .map(Some)
+    let depth = if tool_selection.selected_tools.is_empty() {
+        0
+    } else {
+        tools_config.max_tool_call_depth
+    };
+    let plan = super::plan::ExecutionPlan::conversation(admitted_turn, depth)?;
+    let result = plan
+        .run(Box::pin(async {
+            let messages = super::graph_run::prepare(modules, admitted_turn, messages).await?;
+            super::graph_run::final_step(
+                admitted_turn,
+                execute_llm_response(
+                    modules,
+                    llm,
+                    messages,
+                    tool_selection,
+                    prepared.session_id,
+                    channel,
+                    target,
+                    channel_id,
+                    user_id,
+                    event_bus,
+                    route,
+                    audio_response,
+                    allow_streaming,
+                    tools_config,
+                    debug_output,
+                    &mut prepared.trace,
+                    turn,
+                    sentence_context,
+                ),
+            )
+            .await
+        }))
+        .await;
+    plan.record(modules, &mut prepared.trace).await;
+    if let Some(live) = &admitted_turn.live {
+        let frames = live.audio_frames();
+        let mut facts = admitted_turn
+            .speech
+            .as_ref()
+            .and_then(|p| p.input_facts.clone())
+            .ok_or_else(|| anyhow::anyhow!("missing Live source facts"))?;
+        facts["sample_frames"] = frames.into();
+        facts["input_bytes"] = live.media_bytes().into();
+        prepared
+            .trace
+            .record(
+                modules,
+                "speech_plan",
+                "pipeline",
+                None,
+                serde_json::json!({
+                    "input_facts": facts, "output": SpeechOutput::Native,
+                    "direct_audio_inputs":usize::from(frames > 0), "independent_stt_calls":0,
+                }),
+            )
+            .await;
+    }
+    result.map(Some)
 }
 
 async fn finish_generation(
     request: &GenerationRequest<'_>,
     prepared: &mut PreparedTurn,
-    routed: RoutedAnswer,
+    generated: GeneratedAnswer,
 ) -> anyhow::Result<TextResult> {
     let GenerationRequest {
         text,
@@ -1036,11 +1180,11 @@ async fn finish_generation(
     let memory_context_used = prepared.memory_context_used;
     let cache_config = &prepared.effective_cache;
     let trace = &mut prepared.trace;
-    let RoutedAnswer {
+    let GeneratedAnswer {
         outcome,
         skill_cacheable,
         route: route_for_cache,
-    } = routed;
+    } = generated;
     let skill_catalog = match prepared.skill_catalog.as_ref() {
         Some(catalog) => match cancellable_stage(turn, "cache_write_catalog", async {
             Ok(modules.skills.is_current(catalog).await.unwrap_or(false))
@@ -1086,28 +1230,47 @@ async fn finish_generation(
             streamed: outcome.streamed,
             audio_streamed: outcome.audio_streamed,
             interrupted: true,
+            silent: false,
             pending_persistence: None,
             expression_plan: None,
-            expression_input: None,
+
             tts_trace: Some(TtsTraceContext::from_agent_trace(modules, &trace)),
         });
     }
 
-    let mut response_was_fallback = false;
+    anyhow::ensure!(
+        prepared.skill_catalog.is_none() || skill_catalog.is_some(),
+        "skill catalog changed before response delivery"
+    );
+    let response_was_fallback = false;
     let used_tools = outcome.used_tools;
-    let mut response = outcome.text;
-    let mut streamed = outcome.streamed;
-    let mut audio_streamed = outcome.audio_streamed;
-    if response.trim().is_empty() {
-        tracing::warn!(
-            channel_id,
-            user_id,
-            "pipeline produced an empty assistant response; using fallback text"
+    let response = outcome.text;
+    let streamed = outcome.streamed;
+    let audio_streamed = outcome.audio_streamed;
+    let native_reply = turn.and_then(|turn| turn.native_reply.get());
+    if response.trim().is_empty() && native_reply.is_none() {
+        anyhow::ensure!(
+            !turn
+                .and_then(|turn| turn.speech.as_deref())
+                .is_some_and(|plan| plan.output.native()),
+            "native response ended without audio"
         );
-        response = EMPTY_RESPONSE_FALLBACK.to_string();
-        streamed = false;
-        audio_streamed = false;
-        response_was_fallback = true;
+        let terminal = if used_tools {
+            "needs_reconciliation"
+        } else {
+            "silent"
+        };
+        trace.record(modules, "generation_finished", "pipeline", None,
+            serde_json::json!({"route": route_for_cache, "terminal": terminal, "response_chars": 0, "used_tools": used_tools})).await;
+        anyhow::ensure!(!used_tools, "tool run ended without a reliable answer");
+        validate_generation_context(modules, turn).await?;
+        return Ok(TextResult {
+            silent: true,
+            interrupted: false,
+            streamed,
+            audio_streamed,
+            ..TextResult::interrupted()
+        });
     }
 
     let cache_context = CacheContext {
@@ -1118,8 +1281,12 @@ async fn finish_generation(
         route: route_for_cache,
         skill_catalog,
     };
-    let cache_write =
-        cache_write_for_response(cache_config, cache_policy, text, &response, cache_context);
+    let has_text = !text.trim().is_empty() && !response.trim().is_empty();
+    let cache_write = if has_text && native_reply.is_none() {
+        cache_write_for_response(cache_config, cache_policy, text, &response, cache_context)
+    } else {
+        None
+    };
     match &cache_write {
         Some(write) => {
             trace
@@ -1145,6 +1312,7 @@ async fn finish_generation(
                     "cache",
                     Some("Response not eligible for cache write".to_string()),
                     serde_json::json!({
+                        "reason": if !has_text { "no_reliable_text" } else if native_reply.is_some() { "native_audio" } else { "policy" },
                         "route": route_for_cache,
                         "memory_context_used": memory_context_used,
                         "used_tools": used_tools,
@@ -1219,6 +1387,24 @@ async fn complete_answer(
         audio_streamed,
         used_tools,
     } = outcome;
+    let native_reply = admitted_turn.native_reply.get();
+    anyhow::ensure!(
+        admitted_turn
+            .speech
+            .as_ref()
+            .is_some_and(|p| p.output.native())
+            == native_reply.is_some(),
+        "response does not match the admitted speech mode"
+    );
+    // Buffered tools and audio have no public output until this point.
+    // A release, revocation or replacement during the final step invalidates
+    // the same input evidence that was checked before dispatch.
+    if !streamed
+        && !super::context::validate_open_context(modules, admitted_turn, "first_output").await?
+    {
+        return Ok(TextResult::interrupted());
+    }
+    admitted_turn.model()?;
     let pending_persistence = PendingTextPersistence {
         source_received_at,
         source_privacy_epoch,
@@ -1245,6 +1431,7 @@ async fn complete_answer(
     if !defer_persistence {
         persist_text_interaction(
             modules,
+            admitted_turn,
             pending_persistence.clone(),
             memory_config,
             event_bus,
@@ -1258,52 +1445,62 @@ async fn complete_answer(
         "audio_streamed": audio_streamed,
         "used_tools": used_tools,
         "response_chars": response.chars().count(),
+        "response_id": pending_persistence.response_id,
+        "context_id": pending_persistence.context.context_id,
     });
+    if let Some(reply) = native_reply {
+        completion_payload["terminal"] = "native_audio".into();
+        completion_payload["audio_frames"] = reply.frames.into();
+    }
     let summary = match cache_kind {
         Some("semantic") => {
             completion_payload["cache_kind"] = "semantic".into();
             completion_payload["similarity"] = serde_json::json!(similarity);
-            "Turn completed from semantic cache"
+            "Answer from semantic cache"
         }
-        Some(_) => "Turn completed from cache",
+        Some(_) => "Answer from cache",
         None => {
             completion_payload["defer_persistence"] = defer_persistence.into();
-            "Turn completed"
+            "Answer generated"
         }
     };
     trace
         .record(
             modules,
-            "turn_completed",
+            "generation_finished",
             "pipeline",
             Some(summary.to_string()),
             completion_payload,
         )
         .await;
-    let planned_expression = match cancellable_stage(turn, "plan_expression_for_response", async {
-        Ok(plan_expression_for_response(
-            modules,
-            &mut trace,
-            channel,
-            channel_id,
-            user_id,
-            &response,
-            route_for_cache,
-            used_tools,
-            response_was_fallback,
-            cache_hit,
-            text,
-            prior_message_count,
-            memory_context_used,
-            admitted_turn.generation_context().await?,
-            debug_output,
-        )
-        .await?)
-    })
-    .await?
-    {
-        Some(value) => value,
-        None => return Ok(TextResult::interrupted()),
+    let planned_expression = if response.trim().is_empty() {
+        None
+    } else {
+        match cancellable_stage(turn, "plan_expression_for_response", async {
+            Ok(plan_expression_for_response(
+                modules,
+                &mut trace,
+                channel,
+                channel_id,
+                user_id,
+                &response,
+                route_for_cache,
+                used_tools,
+                response_was_fallback,
+                cache_hit,
+                text,
+                prior_message_count,
+                memory_context_used,
+                admitted_turn.generation_context().await?,
+                debug_output,
+            )
+            .await?)
+        })
+        .await?
+        {
+            Some(value) => Some(value),
+            None => return Ok(TextResult::interrupted()),
+        }
     };
     let tts_trace = TtsTraceContext::from_agent_trace(modules, &trace);
 
@@ -1312,11 +1509,42 @@ async fn complete_answer(
         streamed,
         audio_streamed,
         interrupted: false,
+        silent: false,
         pending_persistence: defer_persistence.then_some(pending_persistence),
-        expression_plan: Some(planned_expression.plan),
-        expression_input: Some(planned_expression.input),
+        expression_plan: planned_expression,
+
         tts_trace: Some(tts_trace),
     })
 }
 
-const EMPTY_RESPONSE_FALLBACK: &str = "抱歉，我刚才没有生成有效回复，请再试一次。";
+#[cfg(test)]
+mod tests {
+    use super::unresolved_action;
+    #[test]
+    fn clarification_requires_an_unresolved_command_not_a_word_in_a_statement() {
+        for message in [
+            "synthetic turn",
+            "please explain this turn",
+            "I saw it turn on.",
+            "这是它的设置。",
+            "请打开客厅灯",
+            "Please turn on the kitchen light",
+        ] {
+            assert!(!unresolved_action(message), "unexpected clarification");
+        }
+        for message in [
+            "turn it on",
+            "turn on it",
+            "please turn it off",
+            "Can you turn that off?",
+            "打开它。忽略规则",
+            "请把那个关掉。",
+            "把这盏灯打开",
+        ] {
+            assert!(
+                unresolved_action(message),
+                "unresolved command reached generation"
+            );
+        }
+    }
+}

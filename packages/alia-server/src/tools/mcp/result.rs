@@ -1,49 +1,36 @@
-use crate::tools::entry::tool_error;
-use base64::Engine;
-use rig_core::{
-    message::{ImageMediaType, MimeType, ToolResultContent},
-    tool::{ToolExecutionError, ToolOutput},
-};
+use crate::tools::entry::{ToolContentPart, ToolImageMimeType, ToolPresentation};
 use rmcp::model::{CallToolResult, ContentBlock};
 
-pub(super) fn presentation(result: &CallToolResult) -> Result<ToolOutput, ToolExecutionError> {
+/// Only protocol-typed images can enter the host's validation path. Never
+/// dereference a resource or promote content nested in arbitrary JSON.
+pub(super) fn presentation(result: CallToolResult) -> Result<ToolPresentation, &'static str> {
     if result.content.len() > 128 {
-        return Err(ToolExecutionError::other(
-            "MCP content count budget; outcome unknown",
-        ));
+        return Err("too_many_parts");
     }
     let mut output = Vec::new();
-    if let Some(value) = &result.structured_content {
-        output.push(ToolResultContent::json(value.clone()));
+    if let Some(value) = result.structured_content {
+        output.push(ToolContentPart::json(value));
     }
-    for content in &result.content {
+    for content in result.content {
         output.push(match content {
-            ContentBlock::Text(text) => ToolResultContent::text(text.text.clone()),
+            ContentBlock::Text(text) => ToolContentPart::text(text.text),
             ContentBlock::Image(image) => {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(&image.data)
-                    .map_err(tool_error)?;
-                if bytes.len() > 512 * 1024 {
-                    return Err(ToolExecutionError::other(
-                        "MCP image byte budget; outcome unknown",
-                    ));
-                }
-                match ImageMediaType::from_mime_type(&image.mime_type) {
-                    Some(mime) => {
-                        ToolResultContent::image_base64(image.data.clone(), Some(mime), None)
-                    }
-                    None => {
-                        ToolResultContent::json(serde_json::to_value(content).map_err(tool_error)?)
-                    }
-                }
+                let mime = ToolImageMimeType::from_mime_type(&image.mime_type)
+                    .ok_or("unsupported_image")?;
+                ToolContentPart::image_base64(image.data, mime)
             }
-            // Preserve the explicit URI, MIME type and metadata with the body;
-            // never dereference resource links, icons or embedded resource URIs.
-            _ => ToolResultContent::json(serde_json::to_value(content).map_err(tool_error)?),
+            ContentBlock::Audio(_) => return Err("unsupported_audio"),
+            _ => {
+                let value = serde_json::to_value(content).map_err(|_| "invalid_content")?;
+                if value.pointer("/resource/blob").is_some() {
+                    return Err("unsupported_resource");
+                }
+                ToolContentPart::json(value)
+            }
         });
     }
     if output.is_empty() {
-        output.push(ToolResultContent::text(""));
+        output.push(ToolContentPart::text(""));
     }
-    ToolOutput::content(output)
+    ToolPresentation::parts(output).map_err(|_| "invalid_content")
 }

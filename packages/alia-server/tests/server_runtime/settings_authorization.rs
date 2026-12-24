@@ -1,13 +1,10 @@
 //! Current account authority must survive waits before non-policy settings apply.
 use super::*;
-use alia_server::providers::adapter::{EmbeddingAdapter, EmbeddingProfile};
 use sea_orm::{DatabaseBackend, Statement, TransactionTrait};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const TOOL_LIMIT: &str = "core.policies.tools.max_tools_per_turn";
-
-struct ApplyProbe(Arc<AtomicUsize>);
 
 struct PhaseGate {
     stop_at: AtomicUsize,
@@ -43,15 +40,14 @@ impl PhaseGate {
 }
 
 #[derive(Default)]
-struct GatedEmbedding {
-    preview: Arc<PhaseGate>,
+struct GatedSettings {
     apply: Arc<PhaseGate>,
 }
 
 #[async_trait]
-impl ModuleLifecycle for GatedEmbedding {
+impl ModuleLifecycle for GatedSettings {
     fn name(&self) -> &'static str {
-        "settings-authorization-embedding"
+        "settings-authorization-probe"
     }
 
     async fn apply_settings(
@@ -66,265 +62,6 @@ impl ModuleLifecycle for GatedEmbedding {
     }
 }
 
-#[async_trait]
-impl EmbeddingAdapter for GatedEmbedding {
-    async fn embed(&self, _texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
-        panic!("authorization fixture must not call an embedding service");
-    }
-
-    async fn preview_profile_settings(
-        &self,
-        _updates: &BTreeMap<String, Value>,
-    ) -> anyhow::Result<Option<EmbeddingProfile>> {
-        self.preview.enter().await;
-        Ok(None)
-    }
-
-    fn dimension(&self) -> usize {
-        0
-    }
-}
-
-#[async_trait]
-impl ModuleLifecycle for ApplyProbe {
-    fn name(&self) -> &'static str {
-        "settings-authorization-probe"
-    }
-
-    async fn apply_settings(
-        &self,
-        updates: &BTreeMap<String, Value>,
-    ) -> anyhow::Result<Vec<String>> {
-        if updates.contains_key(TOOL_LIMIT) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            return Ok(vec![TOOL_LIMIT.into()]);
-        }
-        Ok(Vec::new())
-    }
-}
-
-#[tokio::test]
-async fn non_policy_patch_rechecks_admin_after_waiting_for_policy() {
-    with_fixture(|f| async move {
-        let applies = Arc::new(AtomicUsize::new(0));
-        let runtime = f
-            .builder()
-            .with_extension(ApplyProbe(applies.clone()))
-            .build()
-            .await
-            .unwrap();
-        let state = runtime.state().clone();
-        let url = format!("http://{}/api/v1/settings", runtime.http_addr());
-        let stop = state.cancel_token.clone();
-        let mut serving = tokio::spawn(runtime.run());
-        let assertions = AssertUnwindSafe(async {
-            let (actor, token) = delivery::account(&state, "admin").await;
-            let desired_before = state.settings.get(TOOL_LIMIT).await;
-            let live_before = state
-                .interaction_policies
-                .read()
-                .await
-                .tools
-                .max_tools_per_turn;
-            state.settings.save().await.unwrap();
-            let path = f.dir.join("settings.toml");
-            let file_before = std::fs::read(&path).unwrap();
-            applies.store(0, Ordering::SeqCst);
-
-            // Client construction may synchronously initialize local TLS or
-            // proxy state. Keep it outside the bounded SQL witness interval.
-            let client = skills::client();
-
-            let barrier = state.db.begin().await.unwrap();
-            let mut request = None;
-            let gated = AssertUnwindSafe(async {
-                barrier
-                    .execute_unprepared("SELECT version FROM context_policy FOR UPDATE")
-                    .await
-                    .unwrap();
-                let barrier_pid: i32 = barrier
-                    .query_one(Statement::from_string(
-                        DatabaseBackend::Postgres,
-                        "SELECT pg_backend_pid() AS pid",
-                    ))
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .try_get("", "pid")
-                    .unwrap();
-                let body = json!({(TOOL_LIMIT): live_before + 1});
-                request = Some(tokio::spawn(async move {
-                    let response = client
-                        .patch(&url)
-                        .bearer_auth(&token)
-                        .json(&body)
-                        .send()
-                        .await
-                        .unwrap();
-                    let status = response.status();
-                    let body = response.json::<Value>().await.ok();
-                    (status, body)
-                }));
-
-                // Preserve production's 2 s policy deadline. Observe a real SQL
-                // waiter, and prove this HTTP handler owns the settings gate so
-                // an unrelated background policy read cannot satisfy the witness.
-                let mut polls = 0;
-                let mut last_counts = [0_i64; 6];
-                let mut gate_held_seen = false;
-                let mut request_finished_seen = false;
-                let witness = tokio::time::timeout(Duration::from_secs(1), async {
-                    loop {
-                        let activity = f
-                            .admin
-                            .query_one(Statement::from_sql_and_values(
-                                DatabaseBackend::Postgres,
-                                "WITH activity AS (
-                                   SELECT pid,state,wait_event_type,
-                                     $1=ANY(pg_blocking_pids(pid)) AS blocked,
-                                     query LIKE '%FROM context_policy WHERE singleton FOR UPDATE%' AS policy_read
-                                   FROM pg_stat_activity
-                                   WHERE datname=current_database() AND pid<>pg_backend_pid()
-                                 ) SELECT
-                                   count(*) FILTER (WHERE blocked) AS blocked,
-                                   count(*) FILTER (WHERE blocked AND policy_read AND wait_event_type='Lock') AS policy_blocked,
-                                   count(*) FILTER (WHERE policy_read) AS policy_reads,
-                                   count(*) FILTER (WHERE policy_read AND state='active') AS policy_active,
-                                   count(*) FILTER (WHERE policy_read AND wait_event_type='Lock') AS policy_locks,
-                                   count(*) FILTER (WHERE pid=$1 AND state='idle in transaction') AS barrier_idle
-                                 FROM activity",
-                                [barrier_pid.into()],
-                            ))
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        for (index, column) in [
-                            "blocked",
-                            "policy_blocked",
-                            "policy_reads",
-                            "policy_active",
-                            "policy_locks",
-                            "barrier_idle",
-                        ]
-                        .iter()
-                        .enumerate()
-                        {
-                            last_counts[index] = activity.try_get("", column).unwrap();
-                        }
-                        polls += 1;
-                        let gate_held = state.settings.lock_updates().now_or_never().is_none();
-                        gate_held_seen |= gate_held;
-                        request_finished_seen |= request.as_ref().unwrap().is_finished();
-                        if last_counts[1] > 0 && gate_held {
-                            break;
-                        }
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await;
-                eprintln!(
-                    "[settings-auth-witness] reached={} polls={polls} blocked={} policy_blocked={} policy_reads={} policy_active={} policy_locks={} barrier_idle={} gate_held_seen={gate_held_seen} request_finished_seen={request_finished_seen}",
-                    witness.is_ok(),
-                    last_counts[0],
-                    last_counts[1],
-                    last_counts[2],
-                    last_counts[3],
-                    last_counts[4],
-                    last_counts[5],
-                );
-                witness.expect("authenticated PATCH did not reach the policy row barrier");
-
-                // The barrier transaction owns a different pooled connection.
-                // Commit the role change before letting the original PATCH run.
-                let changed = state
-                    .db
-                    .execute(Statement::from_sql_and_values(
-                        DatabaseBackend::Postgres,
-                        "UPDATE users SET role='user' WHERE id=$1 AND role='admin'",
-                        [actor.into()],
-                    ))
-                    .await
-                    .unwrap();
-                assert_eq!(changed.rows_affected(), 1);
-            })
-            .catch_unwind()
-            .await;
-
-            let released = barrier.rollback().await;
-            let response = if let Some(mut request) = request {
-                let joined = tokio::time::timeout(Duration::from_secs(5), &mut request).await;
-                if joined.is_err() {
-                    request.abort();
-                    let _ = request.await;
-                }
-                Some(
-                    joined
-                        .expect("PATCH must finish after the SQL barrier is released")
-                        .unwrap(),
-                )
-            } else {
-                None
-            };
-            released.unwrap();
-            let (status, body) = response.expect("PATCH request was spawned");
-            let error_code = match body
-                .as_ref()
-                .and_then(|body| body.pointer("/error/code"))
-                .and_then(Value::as_str)
-            {
-                Some(code @ ("AUTH_INVALID_CREDENTIALS" | "AUTH_FORBIDDEN" | "NOT_FOUND"
-                | "VALIDATION_ERROR" | "VERSION_CONFLICT" | "SERVICE_UNAVAILABLE"
-                | "RATE_LIMITED" | "INTERNAL_DB_ERROR" | "INTERNAL_ERROR")) => code,
-                Some(_) => "unrecognized",
-                None => "none",
-            };
-
-            let desired_after = state.settings.get(TOOL_LIMIT).await;
-            let live_after = state
-                .interaction_policies
-                .read()
-                .await
-                .tools
-                .max_tools_per_turn;
-            let file_changed = std::fs::read(&path).unwrap() != file_before;
-            let apply_count = applies.load(Ordering::SeqCst);
-            // Record only this controlled numeric setting and change flags. Never
-            // print the settings file, credentials, JWT or raw response body.
-            eprintln!(
-                "[settings-auth-wait] status={} error_code={error_code} json_body={} desired_before={desired_before:?} desired_after={desired_after:?} live_before={live_before} live_after={live_after} file_changed={file_changed} module_applies={apply_count}",
-                status.as_u16(),
-                body.is_some(),
-            );
-            if let Err(error) = gated {
-                std::panic::resume_unwind(error);
-            }
-            assert!(body.is_some(), "PATCH response must be JSON");
-            assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
-            assert_eq!(desired_after, desired_before);
-            assert_eq!(live_after, live_before);
-            assert!(!file_changed);
-            assert_eq!(apply_count, 0);
-        })
-        .catch_unwind()
-        .await;
-
-        stop.cancel();
-        let joined = tokio::time::timeout(Duration::from_secs(5), &mut serving).await;
-        if joined.is_err() {
-            serving.abort();
-            let _ = serving.await;
-        }
-        joined
-            .expect("settings authorization HTTP runtime must join")
-            .unwrap()
-            .unwrap();
-        if let Err(error) = assertions {
-            std::panic::resume_unwind(error);
-        }
-    })
-    .await;
-}
-
 #[derive(Clone, Copy, Debug)]
 enum AccountChange {
     Demote,
@@ -336,14 +73,12 @@ enum AccountChange {
     DemoteAfterAdmission,
 }
 
-async fn preview_case(preview_call: usize, change: AccountChange) {
+async fn authorization_case(change: AccountChange) {
     with_fixture(|f| async move {
-        let preview = Arc::new(PhaseGate::default());
         let apply = Arc::new(PhaseGate::default());
         let runtime = f
             .builder()
-            .with_embedding(GatedEmbedding {
-                preview: preview.clone(),
+            .with_extension(GatedSettings {
                 apply: apply.clone(),
             })
             .build()
@@ -355,6 +90,7 @@ async fn preview_case(preview_call: usize, change: AccountChange) {
         let mut serving = tokio::spawn(runtime.run());
         let mut request = None;
         let mut blocker = None;
+        let mut policy_barrier = None;
         let mut renamed = false;
         let assertions = AssertUnwindSafe(async {
             let (actor, token) = delivery::account(&state, "admin").await;
@@ -366,13 +102,15 @@ async fn preview_case(preview_call: usize, change: AccountChange) {
             let path = f.dir.join("settings.toml");
             let file_before = std::fs::read(&path).unwrap();
             apply.arm(0);
-            let gate = if matches!(change, AccountChange::DemoteAfterAdmission) {
+            if matches!(change, AccountChange::DemoteAfterAdmission) {
                 apply.arm(1);
-                &apply
             } else {
-                preview.arm(preview_call);
-                &preview
-            };
+                // Hold the actual policy read between initial authentication and
+                // the last account lookup. No model participates in settings.
+                let transaction = state.db.begin().await.unwrap();
+                transaction.execute_unprepared("SELECT version FROM context_policy FOR UPDATE").await.unwrap();
+                policy_barrier = Some(transaction);
+            }
             let body = json!({(TOOL_LIMIT): live_before + 1});
             let outgoing = client.patch(&url).bearer_auth(&token).json(&body);
             request = Some(tokio::spawn(async move {
@@ -380,7 +118,24 @@ async fn preview_case(preview_call: usize, change: AccountChange) {
                 let status = response.status();
                 (status, response.json::<Value>().await.unwrap())
             }));
-            signalled(&gate.reached).await;
+            if let Some(barrier) = &policy_barrier {
+                let pid: i32 = barrier.query_one(Statement::from_string(
+                    DatabaseBackend::Postgres, "SELECT pg_backend_pid() AS pid",
+                )).await.unwrap().unwrap().try_get("", "pid").unwrap();
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    loop {
+                        let waiting: i64 = f.admin.query_one(Statement::from_sql_and_values(
+                            DatabaseBackend::Postgres,
+                            "SELECT count(*) AS n FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND wait_event_type='Lock' AND query LIKE '%FROM context_policy WHERE singleton FOR UPDATE%'",
+                            [pid.into()],
+                        )).await.unwrap().unwrap().try_get("", "n").unwrap();
+                        if waiting > 0 && state.settings.lock_updates().now_or_never().is_none() { break; }
+                        tokio::task::yield_now().await;
+                    }
+                }).await.expect("authenticated PATCH must wait on the policy row while holding the settings gate");
+            } else {
+                signalled(&apply.reached).await;
+            }
             assert!(!request.as_ref().unwrap().is_finished());
             assert!(state.settings.lock_updates().now_or_never().is_none());
 
@@ -410,7 +165,7 @@ async fn preview_case(preview_call: usize, change: AccountChange) {
                     assert_eq!(changed.rows_affected(), 1);
                 }
                 AccountChange::LookupError => {
-                    // Entry authentication and both previews have already run.
+                    // Entry authentication has already completed.
                     state.db.execute_unprepared("ALTER TABLE users RENAME TO settings_auth_users").await.unwrap();
                     renamed = true;
                 }
@@ -421,7 +176,11 @@ async fn preview_case(preview_call: usize, change: AccountChange) {
                 AccountChange::KeepAdmin => {}
             }
             let released_at = Instant::now();
-            gate.release.add_permits(1);
+            if let Some(barrier) = policy_barrier.take() {
+                barrier.rollback().await.unwrap();
+            } else {
+                apply.release.add_permits(1);
+            }
             if let Some(barrier) = &blocker {
                 let barrier_pid: i32 = barrier.query_one(Statement::from_string(
                     DatabaseBackend::Postgres, "SELECT pg_backend_pid() AS pid",
@@ -460,7 +219,7 @@ async fn preview_case(preview_call: usize, change: AccountChange) {
             let live_after = state.interaction_policies.read().await.tools.max_tools_per_turn;
             let file_changed = std::fs::read(&path).unwrap() != file_before;
             let apply_count = apply.calls.load(Ordering::SeqCst);
-            eprintln!("[settings-auth-preview] call={preview_call} change={change:?} status={} elapsed_ms={} desired_changed={} live_changed={} file_changed={file_changed} module_applies={apply_count}",
+            eprintln!("[settings-auth-wait] change={change:?} status={} elapsed_ms={} desired_changed={} live_changed={} file_changed={file_changed} module_applies={apply_count}",
                 status.as_u16(), elapsed.as_millis(), desired_after != desired_before, live_after != live_before);
             if approved {
                 assert_eq!(status, reqwest::StatusCode::OK);
@@ -500,7 +259,7 @@ async fn preview_case(preview_call: usize, change: AccountChange) {
             }
         }).catch_unwind().await;
 
-        preview.release.add_permits(1);
+        if let Some(barrier) = policy_barrier.take() { barrier.rollback().await.unwrap(); }
         apply.release.add_permits(1);
         if let Some(barrier) = blocker.take() {
             barrier.rollback().await.unwrap();
@@ -528,36 +287,36 @@ async fn preview_case(preview_call: usize, change: AccountChange) {
 }
 
 #[tokio::test]
-async fn demotion_during_first_preview_prevents_non_policy_settings() {
-    preview_case(1, AccountChange::Demote).await;
+async fn non_policy_patch_rechecks_admin_after_waiting_for_policy() {
+    authorization_case(AccountChange::Demote).await;
 }
 
 #[tokio::test]
-async fn disabling_during_second_preview_prevents_non_policy_settings() {
-    preview_case(2, AccountChange::Disable).await;
+async fn disabling_during_policy_wait_prevents_non_policy_settings() {
+    authorization_case(AccountChange::Disable).await;
 }
 
 #[tokio::test]
-async fn deletion_during_second_preview_prevents_non_policy_settings() {
-    preview_case(2, AccountChange::Delete).await;
+async fn deletion_during_policy_wait_prevents_non_policy_settings() {
+    authorization_case(AccountChange::Delete).await;
 }
 
 #[tokio::test]
 async fn fresh_account_lookup_error_is_unavailable_without_settings_changes() {
-    preview_case(2, AccountChange::LookupError).await;
+    authorization_case(AccountChange::LookupError).await;
 }
 
 #[tokio::test]
 async fn fresh_account_lookup_timeout_is_bounded_without_settings_changes() {
-    preview_case(2, AccountChange::LookupTimeout).await;
+    authorization_case(AccountChange::LookupTimeout).await;
 }
 
 #[tokio::test]
 async fn active_admin_patch_and_same_value_retry_do_not_advance_policy() {
-    preview_case(2, AccountChange::KeepAdmin).await;
+    authorization_case(AccountChange::KeepAdmin).await;
 }
 
 #[tokio::test]
 async fn demotion_after_apply_admission_does_not_claim_cross_module_rollback() {
-    preview_case(0, AccountChange::DemoteAfterAdmission).await;
+    authorization_case(AccountChange::DemoteAfterAdmission).await;
 }

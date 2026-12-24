@@ -8,7 +8,7 @@ use alia_server::{
         },
         platform::{lifecycle::ModuleLifecycle, migrations},
     },
-    providers::embedding::NoopEmbedding,
+    providers::embedding::DisabledEmbedding,
 };
 use futures::FutureExt;
 use sea_orm::{
@@ -95,7 +95,7 @@ impl Fixture {
         }
     }
     fn service(&self) -> ContextService {
-        ContextService::new(self.db.clone(), Arc::new(NoopEmbedding))
+        ContextService::new(self.db.clone(), Arc::new(DisabledEmbedding))
     }
     async fn source(&self, text: &str) -> ContextSource {
         let epochs = capture_source_epochs(&self.db, self.owner).await.unwrap();

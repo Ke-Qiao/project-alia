@@ -100,9 +100,17 @@ fn plugin_storage_manifest_rejects_unsafe_declarations() {
 async fn postgres_plugin_storage_round_trips_records_and_policy() {
     let database_url = std::env::var("ALIA_TEST_DATABASE_URL")
         .expect("set ALIA_TEST_DATABASE_URL to disposable PostgreSQL with pgvector");
-    let db = Database::connect(&database_url)
+    let admin = Database::connect(&database_url)
         .await
         .expect("ALIA_TEST_DATABASE_URL should connect");
+    let schema = format!("plugin_storage_{}", Uuid::new_v4().simple());
+    admin
+        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let mut options = sea_orm::ConnectOptions::new(database_url);
+    options.set_schema_search_path(schema.clone());
+    let db = Database::connect(options).await.unwrap();
     apply_plugin_storage_migration(&db).await;
 
     let plugin_name = format!("test-plugin-{}", Uuid::new_v4());
@@ -239,15 +247,15 @@ async fn postgres_plugin_storage_round_trips_records_and_policy() {
 
     let deleted = service.purge_plugin(&plugin_name, None).await.unwrap();
     assert_eq!(deleted, 3);
+    drop(service);
+    db.close().await.unwrap();
+    admin
+        .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
 }
 
 async fn apply_plugin_storage_migration(db: &DatabaseConnection) {
-    db.execute(Statement::from_string(
-        DatabaseBackend::Postgres,
-        "CREATE EXTENSION IF NOT EXISTS pgcrypto".to_string(),
-    ))
-    .await
-    .unwrap();
     let sql = include_str!("../migrations/m20260522_000001_create_plugin_storage_records.sql");
     for statement in split_sql_statements(sql) {
         db.execute(Statement::from_string(DatabaseBackend::Postgres, statement))

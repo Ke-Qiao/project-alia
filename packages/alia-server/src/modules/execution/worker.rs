@@ -138,6 +138,26 @@ async fn fill(
             reject(service, &effect, &error.to_string()).await?;
             continue;
         }
+        // Approval may outlive the device or its owner. A failed recheck
+        // must leave the ledger undispatched, even after a worker restart.
+        let target = tokio::time::timeout(
+            DATABASE_DEADLINE,
+            prepared
+                .executor
+                .check_target(&tool_context(&effect), &effect.arguments),
+        )
+        .await;
+        // Resolving a device may have waited on its account database. A
+        // cancellation during that wait still precedes the durable claim.
+        if tokio::time::timeout(DATABASE_DEADLINE, service.cancelled_before_claim(&effect))
+            .await??
+        {
+            continue;
+        }
+        if !matches!(target, Ok(Ok(()))) {
+            reject(service, &effect, "tool target unavailable").await?;
+            continue;
+        }
         if service.stop.is_cancelled() {
             break;
         }
@@ -182,14 +202,8 @@ async fn reject(
     Ok(())
 }
 
-async fn execute_claim(
-    service: Arc<ExecutionService>,
-    executor: Arc<ToolEntry>,
-    claim: ExecutionClaim,
-    deadline: tokio::time::Instant,
-) -> anyhow::Result<()> {
-    let effect = &claim.effect;
-    let context = ToolContext {
+fn tool_context(effect: &EffectRecord) -> ToolContext {
+    ToolContext {
         context_id: effect.context_id,
         user_id: effect.key.user_id,
         request_id: effect.key.request_id,
@@ -201,11 +215,22 @@ async fn execute_claim(
         source: effect.source.clone(),
         channel_id: effect.channel_id.clone(),
         cancel: None,
-    };
+    }
+}
+
+async fn execute_claim(
+    service: Arc<ExecutionService>,
+    executor: Arc<ToolEntry>,
+    claim: ExecutionClaim,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<()> {
+    let effect = &claim.effect;
+    let context = tool_context(effect);
     // The lease is durable on the database clock; local execution uses the
     // stricter monotonic deadline started before claim, avoiding clock skew.
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     let mut pending = None;
+    let mut images = Vec::new();
     let outcome = if remaining.is_zero() {
         Completion::Failed {
             evidence: json!({"reason": "claim deadline elapsed before external dispatch"}),
@@ -224,30 +249,16 @@ async fn execute_claim(
             pending = Some(execution);
         }
         match result {
-            Ok(Ok(Ok(Ok(mut result)))) => {
-                result.call_id = effect.model_call_id.clone();
+            Ok(Ok(Ok(Ok(result)))) => {
                 let definitive_failure = executor.failure_is_definitive(&result);
-                let receipt = serde_json::to_value(result)?;
-                if serde_json::to_vec(&receipt)?.len() > MAX_RECEIPT_BYTES {
-                    Completion::Unknown {
-                        reason: "adapter receipt exceeded durable result limit".into(),
-                    }
-                } else if receipt["success"] == true {
-                    Completion::Succeeded { receipt }
-                } else if definitive_failure {
-                    Completion::Failed { evidence: receipt }
-                } else {
-                    Completion::Unknown {
-                        reason: bounded_reason(format!(
-                            "adapter reported failure without evidence of non-execution: {receipt}"
-                        )),
-                    }
-                }
+                let (completion, validated) =
+                    super::receipt::prepare(result, &effect.model_call_id, definitive_failure)
+                        .await;
+                images = validated;
+                completion
             }
             Ok(Ok(Ok(Err(error)))) => Completion::Unknown {
-                reason: bounded_reason(format!(
-                    "adapter error; external outcome unverified: {error}"
-                )),
+                reason: adapter_failure_reason(&error),
             },
             Ok(Err(_)) | Ok(Ok(Err(_))) => Completion::Unknown {
                 reason: "adapter panicked after claim".into(),
@@ -257,20 +268,15 @@ async fn execute_claim(
             },
         }
     };
-    let outcome = if serde_json::to_vec(&outcome)?.len() > MAX_RECEIPT_BYTES {
-        Completion::Unknown {
-            reason: "adapter outcome exceeded durable result limit".into(),
-        }
-    } else {
-        outcome
-    };
     // Retry only writing the same receipt, never execution. The deadline's 10s
     // recovery grace leaves room for these bounded acknowledgement retries.
     let mut last_error = None;
     for attempt in 0..3 {
         match tokio::time::timeout(
             DATABASE_DEADLINE,
-            service.repository.complete(claim.claim_id, outcome.clone()),
+            service
+                .repository
+                .complete_with_media(claim.claim_id, outcome.clone(), &images),
         )
         .await
         {
@@ -295,6 +301,27 @@ async fn execute_claim(
     Err(last_error.expect("three failed receipt writes"))
 }
 
-fn bounded_reason(reason: String) -> String {
-    reason.chars().take(4096).collect()
+// Preserve only typed host refusals. Formatting an arbitrary adapter error or
+// its context chain could persist credentials, payloads or accessible URLs.
+fn adapter_failure_reason(error: &anyhow::Error) -> String {
+    match error.downcast_ref::<crate::tools::builtin::MemorySourceEpochChanged>() {
+        Some(refusal) => refusal.to_string(),
+        None => "adapter error; external outcome unverified".into(),
+    }
+}
+
+#[test]
+fn host_refusal_is_retained_without_admitting_foreign_error_text() {
+    let refusal = anyhow::Error::new(crate::tools::builtin::MemorySourceEpochChanged)
+        .context("private host context");
+    assert_eq!(
+        adapter_failure_reason(&refusal),
+        "memory source privacy epoch changed"
+    );
+    let foreign =
+        anyhow::anyhow!("memory source privacy epoch changed").context("private adapter payload");
+    assert_eq!(
+        adapter_failure_reason(&foreign),
+        "adapter error; external outcome unverified"
+    );
 }

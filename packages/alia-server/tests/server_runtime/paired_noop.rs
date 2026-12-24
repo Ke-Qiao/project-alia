@@ -102,6 +102,11 @@ async fn paired_noop_runtimes_restore_binding_and_release_resources_after_restar
             let server_task = tokio::spawn(runtime.run());
             let base = format!("http://{server_addr}/api/v1/device");
             if !restart {
+                let public_key =
+                    alia_server::auth::load_server_keypair(&f.config.auth.server_keypair_path)
+                        .unwrap()
+                        .public_key_bytes();
+                binding.authorize_next_binding(&public_key).await.unwrap();
                 let response = client
                     .post(format!("{base}/bind"))
                     .bearer_auth(token)

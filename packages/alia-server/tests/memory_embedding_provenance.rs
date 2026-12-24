@@ -1,7 +1,6 @@
 //! Real PostgreSQL tests of both projection gates against canonical source closures.
 use alia_server::modules::memory::{MemoryNode, MemoryPatch, MemoryWriteOrigin, RetrievalOpts};
 use std::{
-    collections::BTreeMap,
     future::Future,
     panic::AssertUnwindSafe,
     path::Path,
@@ -19,14 +18,13 @@ use alia_server::{
         memory::{MemoryService, context::*, source::capture_source_epochs},
         platform::{lifecycle::ModuleLifecycle, migrations},
     },
-    providers::{adapter::*, embedding::NoopEmbedding},
+    providers::{adapter::*, embedding::DisabledEmbedding},
 };
 use async_trait::async_trait;
 use futures::FutureExt;
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement,
 };
-use serde_json::Value;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -122,10 +120,7 @@ impl EmbeddingAdapter for Probe {
     async fn embed(&self, _: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         anyhow::bail!("canonical projection requires the actual profiled request")
     }
-    async fn preview_profile_settings(
-        &self,
-        _: &BTreeMap<String, Value>,
-    ) -> anyhow::Result<Option<EmbeddingProfile>> {
+    async fn embedding_profile(&self) -> anyhow::Result<Option<EmbeddingProfile>> {
         Ok(Some(self.profile.clone()))
     }
     async fn embed_profiled(&self, texts: &[String]) -> anyhow::Result<Option<ProfiledEmbeddings>> {
@@ -243,7 +238,7 @@ impl Fixture {
         }
     }
     fn service(&self) -> ContextService {
-        ContextService::new(self.db.clone(), Arc::new(NoopEmbedding))
+        ContextService::new(self.db.clone(), Arc::new(DisabledEmbedding))
     }
     async fn policy(&self, edit: impl FnOnce(&mut ContextPolicy)) {
         let store = ContextPolicyStore::new(self.db.clone());

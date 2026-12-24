@@ -104,29 +104,15 @@ pub struct SensorReadToolArgs {
     pub stale_policy: Option<StalePolicy>,
 }
 
-impl rig_core::tool::Tool for SensorReadTool {
+#[async_trait::async_trait]
+impl crate::tools::entry::AliaTool for SensorReadTool {
     const NAME: &'static str = "sensor_read";
     type Args = SensorReadToolArgs;
-    type Output = rig_core::tool::ToolOutput;
-    type Error = rig_core::tool::ToolExecutionError;
     fn description(&self) -> String {
         "Read a sensor value. Uses fresh/on-demand reads when available, with stale cache fallback by default.".to_string()
     }
-    fn parameters(&self) -> serde_json::Value {
-        crate::tools::entry::parameters::<Self::Args>()
-    }
-    async fn call(
-        &self,
-        context: &mut rig_core::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let invocation = context
-            .require::<ToolContext>()
-            .map_err(crate::tools::entry::tool_error)?;
-        self.execute(args, &invocation)
-            .await
-            .map_err(crate::tools::entry::tool_error)?
-            .publish(context)
+    async fn call(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<ToolResult> {
+        self.execute(args, ctx).await
     }
 }
 
@@ -211,29 +197,15 @@ pub struct SensorListToolArgs {
     pub source: Option<String>,
 }
 
-impl rig_core::tool::Tool for SensorListTool {
+#[async_trait::async_trait]
+impl crate::tools::entry::AliaTool for SensorListTool {
     const NAME: &'static str = "sensor_list";
     type Args = SensorListToolArgs;
-    type Output = rig_core::tool::ToolOutput;
-    type Error = rig_core::tool::ToolExecutionError;
     fn description(&self) -> String {
         "List all registered sensors with their current status, latest values, and online/offline state.".to_string()
     }
-    fn parameters(&self) -> serde_json::Value {
-        crate::tools::entry::parameters::<Self::Args>()
-    }
-    async fn call(
-        &self,
-        context: &mut rig_core::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let invocation = context
-            .require::<ToolContext>()
-            .map_err(crate::tools::entry::tool_error)?;
-        self.execute(args, &invocation)
-            .await
-            .map_err(crate::tools::entry::tool_error)?
-            .publish(context)
+    async fn call(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<ToolResult> {
+        self.execute(args, ctx).await
     }
 }
 

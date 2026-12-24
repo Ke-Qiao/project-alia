@@ -389,3 +389,129 @@ async fn bundled_schema_installs_with_pgvector_and_restarts_without_changes() {
     assert_eq!(database.journal_count().await, MIGRATIONS.len() as i64);
     database.cleanup().await;
 }
+
+#[tokio::test]
+async fn persona_upgrade_preserves_legacy_selection_and_renders_only_visible_snapshots() {
+    use alia_server::modules::interaction::persona::PersonaService;
+
+    let database = TestDatabase::new().await;
+    let upgrade = MIGRATIONS
+        .iter()
+        .find(|m| m.version == "m20261203_000001_persona_versions.sql")
+        .unwrap();
+    let prerequisites: Vec<_> = MIGRATIONS
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.version,
+                "m20260508_000001_create_personas.sql" | "m20260518_000003_create_users_auth.sql"
+            )
+        })
+        .copied()
+        .collect();
+    migrations::apply(&database.db, &prerequisites)
+        .await
+        .unwrap();
+    let account = Uuid::new_v4();
+    database.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+        "INSERT INTO users(id,name,email,password_hash,role) VALUES ($1,'fixture','persona@example.test','unused','admin')",[account.into()])).await.unwrap();
+    database.db.execute_unprepared("UPDATE personas SET system_prompt_template='Version guidelines: {{{behavior_guidelines}}}',behavior_guidelines='legacy-public' WHERE name='alia'").await.unwrap();
+    database.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+        "INSERT INTO user_active_persona(user_id,persona_id) SELECT $1,id FROM personas WHERE name='alia'",[account.into()])).await.unwrap();
+    migrations::apply(&database.db, &[*upgrade]).await.unwrap();
+    let service = PersonaService::with_database(database.db.clone());
+    assert_eq!(
+        service.render_system_prompt(account).await.unwrap(),
+        "Version guidelines: legacy-public"
+    );
+
+    // A version's authored example never enters the actual conversation prompt.
+    database
+        .db
+        .execute_unprepared(
+            "UPDATE personas SET behavior_guidelines='staff-revision' WHERE name='alia';
+       INSERT INTO persona_versions(persona_id,version,visibility,snapshot,example)
+       SELECT id,2,'staff',to_jsonb(p),'EXAMPLE ONLY' FROM personas p WHERE name='alia'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service.render_system_prompt(account).await.unwrap(),
+        "Version guidelines: legacy-public"
+    );
+    database.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+        "UPDATE user_active_persona SET version_id=(SELECT id FROM persona_versions WHERE version=2) WHERE user_id=$1",[account.into()])).await.unwrap();
+    assert_eq!(
+        service.render_system_prompt(account).await.unwrap(),
+        "Version guidelines: staff-revision"
+    );
+    database
+        .db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE users SET role='user' WHERE id=$1",
+            [account.into()],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        service.render_system_prompt(account).await.unwrap(),
+        "Version guidelines: legacy-public"
+    );
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn voice_wait_upgrade_preserves_prior_admissions_and_later_holds() {
+    let database = TestDatabase::new().await;
+    let prerequisites: Vec<_> = MIGRATIONS
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.version,
+                "m20260518_000003_create_users_auth.sql"
+                    | "m20261118_000002_voice_tasks.sql"
+                    | "m20261120_000001_voice_tool_admission.sql"
+            )
+        })
+        .copied()
+        .collect();
+    let change = MIGRATIONS
+        .iter()
+        .find(|m| m.version == "m20261214_000001_voice_wait.sql")
+        .unwrap();
+    migrations::apply(&database.db, &prerequisites)
+        .await
+        .unwrap();
+    database.db.execute_unprepared(
+        "INSERT INTO users(id,name,email,password_hash)
+            VALUES ('00000000-0000-0000-0000-000000000007','fixture','owner@example.test','unused');
+         INSERT INTO voice_todos(id,owner_id,channel,privacy,relationship,received,revision,ordinal,external_started)
+            VALUES ('00000000-0000-0000-0000-000000000008','00000000-0000-0000-0000-000000000007','device',7,11,now(),2,0,true)"
+    ).await.unwrap();
+    for held in [false, true] {
+        let report = migrations::apply(&database.db, &[*change]).await.unwrap();
+        assert_eq!(report.applied, usize::from(!held));
+        let row = database
+            .db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT to_jsonb(voice_todos) ? 'body' AS has_body,revision,external_started,awaiting_continue FROM voice_todos",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.try_get::<bool>("", "has_body").unwrap());
+        assert_eq!(row.try_get::<i32>("", "revision").unwrap(), 2);
+        assert!(row.try_get::<bool>("", "external_started").unwrap());
+        assert_eq!(row.try_get::<bool>("", "awaiting_continue").unwrap(), held);
+        if !held {
+            database
+                .db
+                .execute_unprepared("UPDATE voice_todos SET awaiting_continue=true")
+                .await
+                .unwrap();
+        }
+    }
+    database.cleanup().await;
+}

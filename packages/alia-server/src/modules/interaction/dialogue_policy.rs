@@ -79,7 +79,7 @@ pub(super) fn decide(
         return decision;
     }
 
-    if input.cache_hit || matches!(input.route, "cache" | "router_cache") {
+    if input.cache_hit || input.route == "cache" {
         decision.dialogue_act = "focus".to_string();
         decision.content_tone = "concise".to_string();
         decision.turn_kind = "cached_response".to_string();
@@ -152,7 +152,7 @@ mod tests {
     fn classifies_user_semantics() {
         let decision = decide(
             DialoguePolicyInput {
-                route: "major_llm",
+                route: "conversation",
                 used_tools: false,
                 response_was_fallback: false,
                 cache_hit: false,
@@ -193,7 +193,7 @@ mod tests {
 
         let decision = decide(
             DialoguePolicyInput {
-                route: "major_llm",
+                route: "conversation",
                 used_tools: false,
                 response_was_fallback: false,
                 cache_hit: false,

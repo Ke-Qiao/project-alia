@@ -12,12 +12,13 @@ and CLI or embedded endpoints.
 | --- | --- |
 | `bootstrap/` | Build and initialize the service graph, select concrete provider adapters, bind listeners, construct the aggregate `ModuleRegistry`, and retain runtime shutdown ownership. |
 | `modules/platform/` | Lifecycle, owned background tasks, identity checks, and migrations. |
-| `modules/interaction/` | Bounded input supervision, turn state and cancellation, context assembly, routing, generation/tool loops, streaming, expression coordination, and response persistence. |
+| `modules/interaction/` | Bounded input supervision, turn state and cancellation, context assembly, turn binding, generation/tool loops, streaming, expression coordination, and response persistence. |
 | `modules/memory/` | Concrete `MemoryService`, memory types and policy, source/privacy transitions, retrieval and embedding projections, Context leases, and completed-turn capture. |
 | `modules/companion/` | Companion observations, appraisal and relationship processing, initiative candidates, and Shadow/live admission policy. |
 | `modules/execution/` | Tool authorization, durable effect records, dispatch, and recovery. |
 | `modules/delivery/` | Canonical Response/Delivery records, scoped output control, delivery receipts, and owned output producers. |
 | `channels/` | Multi-instance transport adapters, the channel registry, channel events, and text/audio/device transport contracts. |
+| `agent_runner/` | `AgentRunner` and its Rig and no-op implementations. A runner owns model history and obtains model responses and tool receipts through `InteractionTurnHost`. |
 | `providers/`, `adapters/` | Model/provider implementations; `adapters/easy_turn` supplies turn evidence. Some fixed core services remain under `providers/`, listed below. |
 | `api/`, `grpc/`, `ws/` | HTTP, gRPC, and WebSocket admission, authentication, and request translation. |
 | `entity/` | SeaORM persistence mappings. PostgreSQL remains the server store. |
@@ -70,19 +71,18 @@ contracts. Trace records remain separate from conversation messages.
 
 ## Provider Selection
 
-`[modules]` selects STT/TTS adapters. LLM and embedding roles in `[llm.roles]`
-refer to named `[profiles.llm.*]` entries. Bootstrap selects concrete
-implementations; domain services consume the relevant contracts. Easy-Turn is
-constructed by Bootstrap and runs on the server; its evidence does not bypass
-Interaction policy.
+The agent runner comes from `[modules]`. The [deployment](configuration.md#model-deployment) selects every model and service. Bootstrap constructs immutable adapters. Interaction takes one deployment snapshot at admission and uses its conversation binding for the entire turn. Scheduled phases take their own snapshot after validating account status. Replacing a model never restores a revoked authorization.
 
-| Configuration | Typical implementation | Purpose |
-| --- | --- | --- |
-| `llm.roles.minor` | `profiles.llm.minor` | Routing, tool narrowing, and simpler generation. |
-| `llm.roles.major` | `profiles.llm.major` | More complex generation. |
-| `modules.stt` | `whisper_cpp` | Server speech recognition. |
-| `modules.tts` | `gpt_sovits` | Speech synthesis. |
-| `llm.roles.embedding` | `profiles.llm.embedding` | Semantic retrieval and cache projections. |
+The server uses the first applicable runner selection in this order.
+
+1. A Rust implementation supplied to `ServerBuilder::with_runner`.
+2. The saved `core.modules.harness` setting.
+3. `[modules].harness` from the merged server configuration.
+4. `rig` in builds with the `harness-rig` feature, otherwise `noop`.
+
+A saved selection takes effect on restart. Startup logs identify the implementation
+and its source. The health endpoint reports the running module under `harness`.
+Selecting `rig` explicitly requires a build with `harness-rig`.
 
 Tools, skills, settings, sensors, conditions, and actions extend fixed
 registries. Plugins register owned capabilities; they do not replace the
@@ -105,7 +105,7 @@ Configured startup capability and identity errors remain explicit failures.
 This migration completes Memory and Interaction ownership plus the old assembly
 directory cleanup. It does not complete every boundary in the proposal:
 
-- Fixed conversation, cache, persona, router, skills, insights, and sensor
+- Fixed conversation, cache, persona, skills, insights, and sensor
   implementations still live under `providers/`. Their eventual relocation
   must preserve existing policies and lifecycle semantics.
 - `providers/adapter.rs` still groups non-Memory contracts from several domains.

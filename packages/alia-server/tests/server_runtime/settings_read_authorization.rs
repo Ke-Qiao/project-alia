@@ -3,7 +3,7 @@ use super::*;
 use sea_orm::{DatabaseBackend, Statement, TransactionTrait};
 use serde_json::Value;
 
-const SECRET_KEY: &str = "core.providers.llm.openai.api_key";
+const SECRET_KEY: &str = "plugin.read_fixture.credential";
 
 #[derive(Clone, Copy, Debug)]
 enum ReadChange {
@@ -30,7 +30,17 @@ async fn read_case(change: ReadChange) {
             let (actor, token) = delivery::account(&state, "admin").await;
             let client = skills::client();
             let sentinel = format!("nonfunctional-settings-read-fixture-{}", Uuid::new_v4());
-            state.settings.set(SECRET_KEY, Value::String(sentinel.clone())).await;
+            state.settings.register(SECRET_KEY, Value::String(sentinel.clone()),
+                alia_server::settings::registry::SettingSchema {
+                    label: "Synthetic credential".into(),
+                    description: None,
+                    value_type: "secret".into(),
+                    default: None,
+                    options: None,
+                    requires_restart: false,
+                    secret: true,
+                },
+            ).await;
             assert!(state.settings.get_entry(SECRET_KEY).await.unwrap().schema.unwrap().secret);
             state.settings.save().await.unwrap();
             let path = f.dir.join("settings.toml");
@@ -139,7 +149,7 @@ async fn read_case(change: ReadChange) {
                 // Compare both complete maps across the same JSON wire roundtrip.
                 let expected: Value = serde_json::from_slice(&serde_json::to_vec(&state.settings.all().await).unwrap()).unwrap();
                 assert!(response == expected, "authorized GET must retain the full entry JSON contract");
-                for prefix in ["core.providers.llm.openai", "core.providers.llm.openai.", SECRET_KEY, "", "fixture.unknown"] {
+                for prefix in ["plugin.read_fixture", "plugin.read_fixture.", SECRET_KEY, "", "fixture.unknown"] {
                     let filtered = client.get(&url).bearer_auth(&token).query(&[("prefix", prefix)]).send().await.unwrap();
                     assert_eq!(filtered.status(), reqwest::StatusCode::OK);
                     assert!(filtered.headers().get("etag").is_some_and(|value| value == expected_tag.as_str()));

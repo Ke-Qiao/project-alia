@@ -1,4 +1,0 @@
-[policies.routing]
-timeout_sec = 5
-minor_llm_enabled = true
-major_llm_enabled = true

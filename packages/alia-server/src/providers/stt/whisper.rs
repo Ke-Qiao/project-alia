@@ -5,15 +5,12 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::Value;
-use tokio::sync::RwLock;
 
 use crate::config::WhisperCppProviderSection;
 use crate::modules::platform::lifecycle::{ModuleHealth, ModuleLifecycle};
@@ -21,7 +18,6 @@ use crate::providers::adapter::{
     AudioEncoding, SttAdapter, SttCapabilities, TranscribeChunk, TranscriptionResult,
     TranscriptionSegment, TranscriptionWord,
 };
-use crate::settings::values::{string_setting, u64_setting};
 
 /// Whisper.cpp transcription response
 #[derive(Debug, Deserialize)]
@@ -67,37 +63,24 @@ struct WhisperResponseWord {
     confidence: Option<f32>,
 }
 
-/// Whisper.cpp streaming response segment
-#[derive(Debug, Deserialize)]
-struct WhisperSegment {
-    text: String,
-    #[serde(rename = "isPartial")]
-    is_partial: Option<bool>,
-}
-
-/// Whisper.cpp STT adapter
+/// The remote server owns its preloaded model. This instance never requests
+/// a weight change, and a reachability probe cannot confirm its identity.
+#[derive(Clone)]
 pub struct WhisperCppStt {
     client: Client,
-    config: Arc<RwLock<WhisperConfig>>,
-}
-
-#[derive(Debug, Clone)]
-struct WhisperConfig {
-    endpoint: String,
-    language: String,
-    request_timeout_sec: u64,
+    config: WhisperCppProviderSection,
 }
 
 impl WhisperCppStt {
-    pub fn new(provider: &WhisperCppProviderSection) -> Self {
-        Self {
-            client: Client::new(),
-            config: Arc::new(RwLock::new(WhisperConfig {
-                endpoint: provider.endpoint.clone(),
-                language: "auto".to_string(),
-                request_timeout_sec: provider.request_timeout_sec,
-            })),
-        }
+    pub fn new(provider: &WhisperCppProviderSection) -> anyhow::Result<Self> {
+        Ok(Self {
+            client: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()?,
+            config: provider.clone(),
+        })
     }
 
     fn encoding_to_mime(encoding: AudioEncoding) -> &'static str {
@@ -120,7 +103,7 @@ impl WhisperCppStt {
         audio: &[u8],
         encoding: AudioEncoding,
     ) -> anyhow::Result<WhisperResponse> {
-        let config = self.config.read().await.clone();
+        let config = &self.config;
 
         let upload_audio = Self::normalize_audio_for_upload(audio, encoding);
         let form = reqwest::multipart::Form::new()
@@ -130,7 +113,7 @@ impl WhisperCppStt {
                     .file_name("audio.wav")
                     .mime_str(Self::encoding_to_mime(encoding))?,
             )
-            .text("language", config.language.clone())
+            .text("language", "auto")
             .text("response_format", "verbose_json")
             .text("token_timestamps", "true");
 
@@ -144,8 +127,7 @@ impl WhisperCppStt {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("Whisper API error {}: {}", status, body);
+            anyhow::bail!("Whisper API error {status}");
         }
 
         Ok(response.json().await?)
@@ -159,14 +141,14 @@ impl ModuleLifecycle for WhisperCppStt {
     }
 
     async fn init(&mut self) -> anyhow::Result<()> {
-        let config = self.config.read().await;
+        let config = &self.config;
 
         tracing::info!(endpoint = %config.endpoint, "Whisper STT initialized");
         Ok(())
     }
 
     async fn health_check(&self) -> ModuleHealth {
-        let config = self.config.read().await.clone();
+        let config = &self.config;
 
         // Try to connect to whisper.cpp server
         match self
@@ -176,39 +158,14 @@ impl ModuleLifecycle for WhisperCppStt {
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => ModuleHealth::Healthy,
+            Ok(resp) if resp.status().is_success() => ModuleHealth::Degraded(
+                "Whisper reachable; preloaded model identity is unverified".into(),
+            ),
             Ok(resp) => {
                 ModuleHealth::Unhealthy(format!("Whisper returned status {}", resp.status()))
             }
             Err(e) => ModuleHealth::Unhealthy(format!("Cannot connect to Whisper: {}", e)),
         }
-    }
-
-    async fn apply_settings(
-        &self,
-        updates: &BTreeMap<String, Value>,
-    ) -> anyhow::Result<Vec<String>> {
-        let mut applied = Vec::new();
-        let mut config = self.config.write().await;
-
-        if let Some(value) = string_setting(updates, "core.providers.whisper_cpp.endpoint") {
-            config.endpoint = value;
-            applied.push("core.providers.whisper_cpp.endpoint".to_string());
-        }
-        if let Some(value) = string_setting(updates, "core.providers.whisper_cpp.language") {
-            config.language = value;
-            applied.push("core.providers.whisper_cpp.language".to_string());
-        }
-        if let Some(value) = u64_setting(updates, "core.providers.whisper_cpp.request_timeout_sec")
-        {
-            config.request_timeout_sec = value;
-            applied.push("core.providers.whisper_cpp.request_timeout_sec".to_string());
-        }
-
-        if !applied.is_empty() {
-            tracing::info!(module = self.name(), applied = ?applied, "runtime settings applied");
-        }
-        Ok(applied)
     }
 }
 
@@ -278,97 +235,21 @@ impl SttAdapter for WhisperCppStt {
         audio_stream: Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>,
         encoding: AudioEncoding,
     ) -> anyhow::Result<Pin<Box<dyn Stream<Item = anyhow::Result<TranscribeChunk>> + Send>>> {
-        let config = self.config.read().await.clone();
-        let client = self.client.clone();
-        let request_timeout = Duration::from_secs(config.request_timeout_sec.max(1));
-
-        let stream = async_stream::stream! {
+        let adapter = self.clone();
+        let stream = async_stream::try_stream! {
             let mut audio_stream = audio_stream;
             let mut accumulated = Vec::new();
-
             while let Some(chunk) = audio_stream.next().await {
                 accumulated.extend(chunk);
-
-                // Process audio in chunks (e.g., every ~2 seconds of audio)
-                // For 16kHz 16-bit mono: 2 seconds = 64000 bytes
-                if accumulated.len() >= 64000 {
-                    let form = reqwest::multipart::Form::new()
-                        .part(
-                            "file",
-                            reqwest::multipart::Part::bytes(Self::normalize_audio_for_upload(&accumulated, encoding))
-                                .file_name("audio.wav")
-                                .mime_str(Self::encoding_to_mime(encoding))
-                                .unwrap(),
-                        )
-                        .text("language", config.language.clone())
-                        .text("response_format", "verbose_json")
-                        .text("token_timestamps", "true");
-
-                    match client
-                        .post(format!("{}/inference", config.endpoint))
-                        .multipart(form)
-                        .timeout(request_timeout)
-                        .send()
-                        .await
-                    {
-                        Ok(response) if response.status().is_success() => {
-                            if let Ok(whisper_response) = response.json::<WhisperResponse>().await {
-                                yield Ok(TranscribeChunk {
-                                    text: whisper_response.text.trim().to_string(),
-                                    is_final: false,
-                                });
-                            }
-                        }
-                        Ok(response) => {
-                            let status = response.status();
-                            yield Err(anyhow::anyhow!("Whisper error: {}", status));
-                        }
-                        Err(e) => {
-                            yield Err(anyhow::anyhow!("Request error: {}", e));
-                        }
-                    }
-
+                if accumulated.len() >= 64_000 {
+                    let response = adapter.whisper_inference(&accumulated, encoding).await?;
+                    yield TranscribeChunk { text: response.text.trim().into(), is_final: false };
                     accumulated.clear();
                 }
             }
-
-            // Process remaining audio
             if !accumulated.is_empty() {
-                let form = reqwest::multipart::Form::new()
-                    .part(
-                        "file",
-                        reqwest::multipart::Part::bytes(Self::normalize_audio_for_upload(&accumulated, encoding))
-                            .file_name("audio.wav")
-                            .mime_str(Self::encoding_to_mime(encoding))
-                            .unwrap(),
-                    )
-                    .text("language", config.language.clone())
-                    .text("response_format", "verbose_json")
-                    .text("token_timestamps", "true");
-
-                match client
-                    .post(format!("{}/inference", config.endpoint))
-                    .multipart(form)
-                    .timeout(request_timeout)
-                    .send()
-                    .await
-                {
-                    Ok(response) if response.status().is_success() => {
-                        if let Ok(whisper_response) = response.json::<WhisperResponse>().await {
-                            yield Ok(TranscribeChunk {
-                                text: whisper_response.text.trim().to_string(),
-                                is_final: true,
-                            });
-                        }
-                    }
-                    Ok(response) => {
-                        let status = response.status();
-                        yield Err(anyhow::anyhow!("Whisper error: {}", status));
-                    }
-                    Err(e) => {
-                        yield Err(anyhow::anyhow!("Request error: {}", e));
-                    }
-                }
+                let response = adapter.whisper_inference(&accumulated, encoding).await?;
+                yield TranscribeChunk { text: response.text.trim().into(), is_final: true };
             }
         };
 

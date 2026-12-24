@@ -29,8 +29,7 @@ pub struct ContextPolicy {
     pub capture_mode: MemoryCaptureMode,
     pub sensitive_filter_enabled: bool,
     pub paused_until: Option<DateTime<Utc>>,
-    /// The actual request profile approved for Memory's derived index. This
-    /// is populated from the provider preview, never a free-form model alias.
+    /// Identity of the immutable request profile for Memory's derived index.
     pub active_embedding_profile: Option<String>,
     pub retrieval_layers: Vec<String>,
     pub max_memory_chars: usize,
@@ -211,15 +210,55 @@ impl ContextPolicyStore {
         Self { db }
     }
     pub async fn initialize_or_load(&self, seed: ContextPolicy) -> ContextResult<PolicySnapshot> {
-        seed.validate()?;
-        let value = serde_json::to_value(&seed)?;
-        self.db.execute(stmt("INSERT INTO context_policy(singleton,version,policy,policy_digest) VALUES(TRUE,1,$1,$2) ON CONFLICT DO NOTHING", vec![value.clone().into(),digest(&value)?.into()])).await?;
+        Self::seed(&self.db, &seed).await?;
         self.current().await
     }
-    pub async fn current(&self) -> ContextResult<PolicySnapshot> {
-        // A timed resume is a real policy transition, not local clock permission.
+
+    async fn seed(db: &impl ConnectionTrait, seed: &ContextPolicy) -> ContextResult<()> {
+        seed.validate()?;
+        let value = serde_json::to_value(seed)?;
+        db.execute(stmt("INSERT INTO context_policy(singleton,version,policy,policy_digest) VALUES(TRUE,1,$1,$2) ON CONFLICT DO NOTHING", vec![value.clone().into(),digest(&value)?.into()])).await?;
+        Ok(())
+    }
+
+    /// Publish the actual request descriptor and both pins atomically, also
+    /// on a fresh database. Existing policy fields remain authoritative.
+    pub(crate) async fn initialize_for_deployment(
+        &self,
+        mut seed: ContextPolicy,
+        profile: Option<&crate::providers::adapter::EmbeddingProfile>,
+    ) -> ContextResult<PolicySnapshot> {
+        let id = profile.map(|profile| profile.id()).transpose()?;
+        seed.active_embedding_profile = id.clone();
+        seed.cache_embedding_profile_id = id.clone();
         let tx = self.db.begin().await?;
-        let mut current = read(&tx, "FOR UPDATE").await?;
+        Self::seed(&tx, &seed).await?;
+        let mut current = Self::current_locked(&tx).await?;
+        if let Some(profile) = profile {
+            crate::providers::embedding::profile_store::ensure_profile(&tx, profile).await?;
+        }
+        if current.policy.active_embedding_profile != id
+            || current.policy.cache_embedding_profile_id != id
+        {
+            current.policy.active_embedding_profile = id.clone();
+            current.policy.cache_embedding_profile_id = id;
+            current.policy.validate()?;
+            current.version = write(&tx, current.version, &current.policy).await?;
+        }
+        tx.commit().await?;
+        Ok(current)
+    }
+
+    pub async fn current(&self) -> ContextResult<PolicySnapshot> {
+        let tx = self.db.begin().await?;
+        let current = Self::current_locked(&tx).await?;
+        tx.commit().await?;
+        Ok(current)
+    }
+
+    async fn current_locked(tx: &DatabaseTransaction) -> ContextResult<PolicySnapshot> {
+        // A timed resume is a real policy transition, not local clock permission.
+        let mut current = read(tx, "FOR UPDATE").await?;
         let due = tx
             .query_one(stmt("SELECT clock_timestamp() AS now", vec![]))
             .await?
@@ -231,9 +270,8 @@ impl ContextPolicyStore {
             .is_some_and(|until| until <= due)
         {
             current.policy.paused_until = None;
-            current.version = write(&tx, current.version, &current.policy).await?;
+            current.version = write(tx, current.version, &current.policy).await?;
         }
-        tx.commit().await?;
         Ok(current)
     }
     pub async fn replace(
@@ -241,7 +279,7 @@ impl ContextPolicyStore {
         expected_version: i64,
         next: ContextPolicy,
     ) -> ContextResult<PolicySnapshot> {
-        self.replace_inner(expected_version, next, None, None).await
+        self.replace_inner(expected_version, next, None).await
     }
     pub async fn replace_for_actor(
         &self,
@@ -249,17 +287,7 @@ impl ContextPolicyStore {
         next: ContextPolicy,
         actor: uuid::Uuid,
     ) -> ContextResult<PolicySnapshot> {
-        self.replace_inner(expected_version, next, Some(actor), None)
-            .await
-    }
-    pub(crate) async fn replace_for_actor_with_embedding(
-        &self,
-        expected_version: i64,
-        next: ContextPolicy,
-        actor: uuid::Uuid,
-        profile: Option<&crate::providers::adapter::EmbeddingProfile>,
-    ) -> ContextResult<PolicySnapshot> {
-        self.replace_inner(expected_version, next, Some(actor), profile)
+        self.replace_inner(expected_version, next, Some(actor))
             .await
     }
     async fn replace_inner(
@@ -267,7 +295,6 @@ impl ContextPolicyStore {
         expected_version: i64,
         next: ContextPolicy,
         actor: Option<uuid::Uuid>,
-        profile: Option<&crate::providers::adapter::EmbeddingProfile>,
     ) -> ContextResult<PolicySnapshot> {
         next.validate()?;
         let tx = self.db.begin().await?;
@@ -277,17 +304,6 @@ impl ContextPolicyStore {
         }
         if current.version != expected_version {
             return Err(ContextError::PolicyChanged.into());
-        }
-        if let Some(profile) = profile {
-            let id = profile.id()?;
-            anyhow::ensure!(
-                next.active_embedding_profile.as_deref() == Some(id.as_str())
-                    && next.cache_embedding_profile_id.as_deref() == Some(id.as_str()),
-                "embedding transition descriptor differs from policy pins"
-            );
-            // A new pin must be usable without restarting Memory or waiting for
-            // Cache to register the descriptor as an unrelated side effect.
-            crate::providers::embedding::profile_store::ensure_profile(&tx, profile).await?;
         }
         let version = if current.policy == next {
             current.version

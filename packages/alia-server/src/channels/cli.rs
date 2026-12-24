@@ -25,7 +25,10 @@ use crate::modules::interaction::conversation::ConversationStore;
 use crate::modules::platform::lifecycle::ModuleHealth;
 use crate::modules::platform::lifecycle::ModuleLifecycle;
 
+mod pending;
 mod text;
+
+pub(crate) use pending::claim_input;
 
 pub(crate) const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_LINE_CHARS: usize = 4096;
@@ -375,6 +378,7 @@ fn run_console(
     let mut history_index: usize = 0;
     let mut busy = false;
     let mut active_text = None;
+    let mut pending_input: Option<Arc<pending::Input>> = None;
     render_prompt(&mut out, &line)?;
     while !cancel.is_cancelled() {
         if output.is_closed() && output.is_empty() {
@@ -416,6 +420,18 @@ fn run_console(
                 render_prompt(&mut out, &line)?;
             }
         }
+        if pending_input
+            .as_ref()
+            .is_some_and(|input| input.finished(std::time::Instant::now()))
+        {
+            pending_input = None;
+            // No text writer opens for silence, rejected input or expiry.
+            // A writer already presenting output owns its own terminal state.
+            if busy && active_text.is_none() {
+                busy = false;
+                render_prompt(&mut out, &line)?;
+            }
+        }
         if !event::poll(INPUT_POLL_INTERVAL)? || cancel.is_cancelled() {
             continue;
         }
@@ -432,7 +448,7 @@ fn run_console(
                     parent.cancel();
                     break;
                 }
-                KeyCode::Char('c') if !busy => {
+                KeyCode::Char('c') if !busy && pending_input.is_none() => {
                     line.clear();
                     render_prompt(&mut out, &line)?;
                 }
@@ -440,7 +456,7 @@ fn run_console(
             }
             continue;
         }
-        if busy {
+        if busy || pending_input.is_some() {
             continue;
         }
         match key.code {
@@ -526,9 +542,15 @@ fn run_console(
                             )?;
                         } else {
                             busy = true;
+                            let owner = owner_user_id.expect("checked above");
+                            pending_input = Some(pending::Input::register(
+                                channel_id,
+                                owner,
+                                source_received_at,
+                            ));
                             bus.publish(ServerEvent::ChannelInput(ChannelEvent::TextMessage {
                                 channel_id: channel_id.to_owned(),
-                                user_id: owner_user_id.expect("checked above").to_owned(),
+                                user_id: owner.to_owned(),
                                 text,
                                 source_received_at,
                                 source_privacy_epoch: source_epochs.privacy_epoch,

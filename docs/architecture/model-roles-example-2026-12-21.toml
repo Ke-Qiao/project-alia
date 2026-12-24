@@ -1,0 +1,22 @@
+# 统一部署示例。在空库的主配置里替换整个 deployment 表。
+# 同一个已声明的聊天模型分别用于会话和记忆提取，其他任务保持关闭。
+[deployment]
+version = 1
+conversation = "chat"
+memory_capture = "chat"
+
+[deployment.providers.local]
+type = "openai"
+base_url = "http://127.0.0.1:1234/v1"
+api_family = "chat_completions"
+credential_env = ""
+
+[deployment.profiles.chat]
+provider = "local"
+model = "qwen2.5-7b-instruct"
+kind = "chat"
+combinations = ["text", "text_stream", "text_tools"]
+
+[deployment.profiles.chat.request]
+max_output_tokens = 4096
+temperature = 0.7

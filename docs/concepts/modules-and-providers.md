@@ -26,19 +26,9 @@ current process runners do not provide that isolation guarantee.
 
 ## Provider Selection
 
-STT/TTS provider adapters are selected in `[modules]`. LLM and embedding roles
-in `[llm.roles]` refer to named `[profiles.llm.*]` entries. Provider configuration
-is split into fragment files under `server.d/`. Memory is built in and has no
-provider selection slot.
+The [base deployment](../../packages/alia-server/docs/configuration.md#model-deployment) names each service and task explicitly. A chat profile contains a model ID, request budget and verified combinations. Its provider selects the endpoint, protocol and credential reference. The agent runner is selected separately in `[modules]`.
 
-This keeps these decisions separate:
-
-- "Which external/provider adapter should run?" belongs in the relevant
-  `[modules]` selection or named LLM/embedding role and profile.
-- "How is that implementation configured?" belongs in provider/policy/profile
-  fragments.
-- "How do tools, skills, scheduler conditions, rules, sensors, and settings
-  compose?" belongs in the fixed core registries.
+A text-only profile declares `combinations = ["text"]`. A tool-capable profile must declare the relevant tool combination. Interaction also checks the current user, tool catalog, policy, selected runner and limits before it offers or executes tools. A request with an unresolved target gets a clarification without tools.
 
 ## Provider Traits
 
@@ -100,6 +90,7 @@ Playback and Motion services; it does not create a second turn or output owner.
 Cargo features compile optional backend support:
 
 - server channel support: `channel-embedded`
+- Rig agent runner support uses `harness-rig`
 - LLM providers: `llm-openai`, `llm-anthropic`, `llm-gemini`
 - speech providers: `stt-whisper`, `tts-sovits`
 - embeddings: `embed-openai`

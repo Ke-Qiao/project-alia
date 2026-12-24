@@ -433,13 +433,14 @@ impl Scene {
         AudioDelivery {
             response_id: response.response_id,
             output_key: "speech:0".into(),
-            content: json!({"text":"hello"}),
+            content: json!({"source":"tts", "text":"hello"}),
             channel: self.device.clone(),
             target: DeliveryTarget {
                 user_id: self.f.user.to_string(),
                 voice: Some(self.device.registration.get().unwrap().binding.scope),
             },
             audio: Box::pin(futures::stream::iter([Ok(AudioPayload {
+                source: AudioSource::Tts,
                 data,
                 sample_rate: 24000,
                 channels: 1,
@@ -547,7 +548,7 @@ fn authorization() -> ResumeAuthorization {
     ResumeAuthorization {
         kind: ResumeKind::ExplicitContinue,
         detection_id: Uuid::new_v4(),
-        through_sequence: 10,
+        through_sequence: 11,
     }
 }
 
@@ -752,6 +753,99 @@ async fn enqueue_owns_media_before_waiter_and_last_producer_drop() {
         assert_eq!(s.device.media_calls.load(Ordering::SeqCst), 1);
         assert_eq!(s.device.reservations.load(Ordering::SeqCst), 1);
         assert_eq!(s.device.stop_finished.load(Ordering::SeqCst), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn p3_06_retired_queued_audio_never_dispatches_or_releases_on_stale_continue() {
+    with_scene(|s| async move {
+        let (producer, response) = s.output().await;
+        let output = producer.output();
+        let budget = ResponseAudioBudget::for_response(response.response_id).unwrap();
+        let mut replaced = s.audio(&response).await;
+        let replacement = Arc::new(Device::new(&s.f));
+        replaced.channel = replacement.clone();
+        assert!(matches!(
+            s.service.deliver_audio(replaced).await,
+            Err(DeliveryError::Unauthorized(_))
+        ));
+        assert_eq!(replacement.reservations.load(Ordering::SeqCst), 0);
+        let wait_id = Uuid::new_v4();
+        assert!(output.explicit_wait(wait_id, 10).unwrap());
+        s.wait_receipted(1).await;
+        let mut queued = Box::pin(s.service.deliver_audio(s.audio(&response).await));
+        assert!(futures::poll!(queued.as_mut()).is_pending());
+        assert_eq!(budget.reserved_bytes(), 8);
+        assert!(
+            !output
+                .request_resume(ResumeAuthorization {
+                    through_sequence: 10,
+                    ..authorization()
+                })
+                .unwrap()
+        );
+        assert!(
+            !output
+                .request_resume(ResumeAuthorization {
+                    detection_id: wait_id,
+                    ..authorization()
+                })
+                .unwrap()
+        );
+        output.retire();
+        assert!(!output.request_resume(authorization()).unwrap());
+        assert!(queued.await.is_err());
+        s.wait_retired().await;
+        assert_eq!(s.device.commands.lock().unwrap().len(), 1);
+        assert_eq!(s.device.media_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(s.device.reservations.load(Ordering::SeqCst), 0);
+        assert!(
+            s.service
+                .list_deliveries(s.f.user, response.response_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(budget.reserved_bytes(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn p3_06_retirement_after_dispatch_preserves_one_original_receipt_and_never_sends_again() {
+    with_scene(|s| async move {
+        let (producer, response) = s.output().await;
+        let budget = ResponseAudioBudget::for_response(response.response_id).unwrap();
+        let mut pending = Box::pin(s.service.deliver_audio(s.audio(&response).await));
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        acquire(&s.device.media_entered).await;
+        producer.output().retire();
+        let cancelled = pending.await.unwrap();
+        assert_eq!(cancelled.status, DeliveryStatus::Cancelled);
+        assert_eq!(cancelled.accepted_frames, 4);
+        assert_eq!(cancelled.presented_frames, None);
+        assert!(cancelled.dispatch_id.is_some());
+        let duplicate = s
+            .service
+            .deliver_audio(s.audio(&response).await)
+            .await
+            .unwrap();
+        assert_eq!(duplicate.delivery_id, cancelled.delivery_id);
+        assert_eq!(duplicate.receipt_sequence, cancelled.receipt_sequence);
+        let mut late = s.audio(&response).await;
+        late.output_key = "speech:late".into();
+        assert!(s.service.deliver_audio(late).await.is_err());
+        s.wait_retired().await;
+        assert_eq!(s.device.media_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(s.device.reservations.load(Ordering::SeqCst), 1);
+        let events = s
+            .service
+            .response_events(s.f.user, response.response_id, 0, 256)
+            .await
+            .unwrap();
+        assert_eq!(events.iter().filter(|e| e.kind == "dispatch").count(), 1);
+        assert_eq!(budget.reserved_bytes(), 0);
     })
     .await;
 }

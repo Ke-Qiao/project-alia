@@ -25,11 +25,11 @@ export function createTokenRefresher(
   requestRefresh: (refreshToken: string) => Promise<TokenResponse>,
   runExclusive: RunExclusive = task => task()
 ) {
-  let inflight: Promise<string | null> | null = null;
+  const inflight = new Map<string, Promise<string | null>>();
 
   function alreadyRotated(stale: Session): string | null | undefined {
     const current = store.get();
-    if (!current) return null;
+    if (current?.user.id !== stale.user.id) return null;
     if (current.refreshToken !== stale.refreshToken) return current.accessToken;
     return undefined;
   }
@@ -56,10 +56,13 @@ export function createTokenRefresher(
     // The 401 belongs to a token that has been replaced since the request was sent.
     if (current.accessToken !== staleAccessToken) return Promise.resolve(current.accessToken);
 
-    inflight ??= runExclusive(() => refresh(current)).finally(() => {
-      inflight = null;
+    const pending = inflight.get(staleAccessToken);
+    if (pending) return pending;
+    const task = runExclusive(() => refresh(current)).finally(() => {
+      inflight.delete(staleAccessToken);
     });
-    return inflight;
+    inflight.set(staleAccessToken, task);
+    return task;
   };
 }
 
@@ -71,6 +74,7 @@ export function createTokenRefresher(
  */
 export function createAuthFetch(
   refreshAccessToken: (staleAccessToken: string) => Promise<string | null>,
+  store: Pick<SessionStore, 'get'>,
   baseFetch: typeof fetch = (input, init) => fetch(input, init)
 ): typeof fetch {
   return async (input, init) => {
@@ -78,12 +82,22 @@ export function createAuthFetch(
     const authorization = request.headers.get('Authorization');
     if (!authorization?.startsWith('Bearer ')) return baseFetch(request);
 
+    const owner = store.get();
     const retry = request.clone();
     const response = await baseFetch(request);
     if (response.status !== 401) return response;
 
-    const accessToken = await refreshAccessToken(authorization.slice('Bearer '.length));
-    if (!accessToken) return response;
+    // An expired request may outlive its account or role in another tab.
+    // Never send the original body again under a different identity.
+    const staleToken = authorization.slice('Bearer '.length);
+    if (owner?.accessToken !== staleToken) return response;
+    const matchesOwner = () => {
+      const current = store.get()?.user;
+      return current?.id === owner.user.id && current.role === owner.user.role && current.status === owner.user.status;
+    };
+    if (!matchesOwner()) return response;
+    const accessToken = await refreshAccessToken(staleToken);
+    if (!accessToken || !matchesOwner() || store.get()?.accessToken !== accessToken) return response;
 
     retry.headers.set('Authorization', `Bearer ${accessToken}`);
     return baseFetch(retry);

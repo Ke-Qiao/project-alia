@@ -25,6 +25,10 @@ use sea_orm::{DatabaseBackend, Statement};
 use std::pin::Pin;
 use tokio::sync::{mpsc, oneshot};
 
+#[path = "r1_live/field_stream.rs"]
+mod field_stream;
+#[path = "r1_live/pairing.rs"]
+mod pairing;
 #[path = "r1_live/system_control.rs"]
 mod system_control;
 
@@ -278,8 +282,8 @@ struct Live {
     stop: CancellationToken,
     media: Vec<tokio::task::JoinHandle<DeliveryResult<DeliveryRecord>>>,
     server_id: String,
-    attempted_bind: bool,
-    directory: Option<Directory>,
+    attempted_bind: Option<(String, String)>,
+    directory: Option<tempfile::TempDir>,
 }
 impl Live {
     async fn close(mut self) {
@@ -328,11 +332,11 @@ impl Live {
             }
         }
         if let Some(channel) = self.channel.take() {
-            if self.attempted_bind {
+            if let Some((id, public)) = self.attempted_bind {
                 let unbind = async {
-                    let mut binding = channel.binding_client().await?;
-                    let status = binding.get_binding_status(()).await?.into_inner();
-                    if status.is_bound && status.bound_server_id == self.server_id {
+                    let status = pairing::target_status(&channel, &id, &public).await?;
+                    if status.is_bound {
+                        ensure!(status.bound_server_id == self.server_id, "binding changed");
                         let result = channel
                             .execute_action(ChannelAction {
                                 name: "unbind_device".into(),
@@ -341,7 +345,7 @@ impl Live {
                             .await?;
                         ensure!(result["success"] == true, "unbind rejected");
                     }
-                    Ok::<_, anyhow::Error>(())
+                    pairing::verify_unbound(&channel, &id, &public).await
                 };
                 if !matches!(
                     AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(10), unbind))
@@ -358,6 +362,9 @@ impl Live {
             ) {
                 failed.push("channel stop");
             }
+        }
+        if self.directory.take().is_some_and(|d| d.close().is_err()) {
+            failed.push("private server directory cleanup");
         }
         mark(
             "server_cleanup_complete",
@@ -492,7 +499,7 @@ fn field_media_stream(
                 value.to_le_bytes()
             }).collect();
             let data = budget.copy_from_slice(&pcm).await.unwrap().into_buffer();
-            yield Ok(AudioPayload { data, sample_rate:16000, channels:1, format:AudioFormat::Pcm16 });
+            yield Ok(AudioPayload { source: AudioSource::Tts, data, sample_rate:16000, channels:1, format:AudioFormat::Pcm16 });
         }
     })
 }
@@ -575,7 +582,7 @@ async fn start_media(
     let audio = AudioDelivery {
         response_id: response.response_id,
         output_key: "field-tone-and-silence".into(),
-        content: json!({"fixture":"0.2 second 440Hz tone plus silence","peak":24576}),
+        content: json!({"source":"tts", "fixture":"0.2 second 440Hz tone plus silence","peak":24576}),
         channel: live.channel.as_ref().unwrap().clone(),
         target: DeliveryTarget {
             user_id: f.user.to_string(),
@@ -590,7 +597,7 @@ async fn start_media(
     tone
 }
 
-async fn wait_submitted(live: &Live, f: &Fixture, response: Uuid, minimum: u64) -> u64 {
+async fn wait_submitted(live: &mut Live, f: &Fixture, response: Uuid, minimum: u64) -> u64 {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let rows = live.service.as_ref().unwrap().list_deliveries(f.user, response).await.unwrap();
@@ -602,20 +609,37 @@ async fn wait_submitted(live: &Live, f: &Fixture, response: Uuid, minimum: u64) 
                 mark("alsa_submission", json!({"submitted_frames":row.submitted_frames,"boundary":backend.boundary,"output_sample_rate_hz":backend.output_sample_rate_hz,"output_channels":backend.output_channels,"presented_frames":row.presented_frames}));
                 return row.submitted_frames.unwrap();
             }
-            assert!(live.media.last().is_some_and(|task| !task.is_finished()), "media stopped before host submission evidence");
+            if live.media.last().is_none_or(|task| task.is_finished()) {
+                let terminal = live.media.pop().expect("missing field media task").await;
+                // The transport error and outcome may contain endpoint data. Keep only counts.
+                let (status, row) = match terminal {
+                    Ok(Ok(row)) => (format!("{:?}", row.status), Some(row)),
+                    Ok(Err(_)) => ("service_error".to_owned(), None),
+                    Err(_) => ("task_error".to_owned(), None),
+                };
+                let row = row.as_ref().or_else(|| rows.first());
+                mark("early_media_end",json!({
+                    "status":status,
+                    "offered":row.map(|r|r.offered_frames),
+                    "accepted":row.map(|r|r.accepted_frames),
+                    "submitted":row.and_then(|r|r.submitted_frames),
+                    "cancel_requested":row.map(|r|r.cancel_requested)
+                }));
+                panic!("media stopped before host submission evidence");
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.expect("remote ALSA submission evidence missing")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "opens an explicitly configured remote R1/ALSA node; requires natural long speech with breaths, two short utterances, rewake and low-volume playback"]
+#[ignore = "opens an explicitly configured remote R1/ALSA node; requires natural long speech with breaths, two short utterances, rewake and 200 ms test tones at gain 1.0"]
 async fn remote_r1_natural_long_speech_real_server_duplex_and_rewake() {
     remote_r1_real_server_acceptance(Acceptance::NaturalLong).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "opens an explicitly configured remote R1/ALSA node; requires human short utterances, rewake and low-volume playback; does not validate natural long speech"]
+#[ignore = "opens an explicitly configured remote R1/ALSA node; requires human short utterances, rewake and 200 ms test tones at gain 1.0; does not validate natural long speech"]
 async fn remote_r1_short_speech_real_server_duplex_and_rewake() {
     remote_r1_real_server_acceptance(Acceptance::NaturalShort).await;
 }
@@ -655,10 +679,12 @@ async fn remote_r1_real_server_acceptance(acceptance: Acceptance) {
     };
     let remote = std::env::var("ALIA_R1_EMBEDDED_ENDPOINT")
         .expect("explicit remote Embedded endpoint required");
+    pairing::loopback_endpoint(&remote).unwrap();
     let device_id = std::env::var("ALIA_R1_DEVICE_ID").expect("pinned device identity required");
     let public = std::env::var("ALIA_R1_DEVICE_PUBLIC_KEY")
         .expect("pinned base64 device public key required");
     let base = std::env::var("ALIA_R1_SERVER_ENDPOINT").expect("HTTP base endpoint required");
+    pairing::loopback_endpoint(&base).unwrap();
     let voice_endpoint =
         alia_embedded::module::speech::transport::derive_voice_endpoint(&base).unwrap();
     let listen = voice_endpoint
@@ -711,22 +737,20 @@ async fn remote_r1_real_server_acceptance(acceptance: Acceptance) {
     let f = database.ready().await;
     let mut live = Live::default();
     let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(seconds), async {
-        live.directory = Some(Directory(std::env::temp_dir().join(format!("alia-r1-field-{}", Uuid::new_v4()))));
-        let directory = &live.directory.as_ref().unwrap().0;
-        std::fs::create_dir(directory).unwrap();
-        let key = directory.join("server.key");
-        alia_server::auth::ensure_server_keypair(&key).unwrap();
+        live.directory = Some(pairing::private_directory("alia-r1-field-").unwrap());
+        let key = live.directory.as_ref().unwrap().path().join("server.key");
+        let server = alia_server::auth::ensure_server_keypair(&key).unwrap();
         live.server_id = format!("r1-field-{}", Uuid::new_v4());
         let mut config: alia_server::config::ServerConfig = toml::from_str(include_str!("../../../../config/server.example.toml")).unwrap();
         config.server.id = live.server_id.clone();
         config.server.host = "127.0.0.1".into();
-        let mut channel = EmbeddedChannel::new(EmbeddedChannelConfig { id:CHANNEL.into(), owner_user_id:Some(f.user), expected_device_id:Some(device_id), expected_device_public_key:Some(public), approved_animations:vec![], endpoint:remote, discovery_service_name:"unused-r1-field".into(), discovery_timeout_sec:1, reconnect_interval_sec:1, reconnect_max_backoff_sec:1, grpc_timeout_sec:5 }, EventBus::new(16))
+        let mut channel = EmbeddedChannel::new(EmbeddedChannelConfig { id:CHANNEL.into(), owner_user_id:Some(f.user), expected_device_id:Some(device_id.clone()), expected_device_public_key:Some(public.clone()), approved_animations:vec![], endpoint:remote, discovery_service_name:"unused-r1-field".into(), discovery_timeout_sec:1, reconnect_interval_sec:1, reconnect_max_backoff_sec:1, grpc_timeout_sec:5 }, EventBus::new(16))
             .with_runtime(EmbeddedRuntimeDependencies { db:f.db.clone(), sensors:Arc::new(SensorRegistry::new(Default::default())), server:config.server, server_keypair_path:key.clone() });
         channel.init().await.unwrap();
         let channel = Arc::new(channel);
         live.channel = Some(channel.clone());
-        let mut binding = channel.binding_client().await.unwrap();
-        assert!(!binding.get_binding_status(()).await.unwrap().into_inner().is_bound, "field node must use a fresh unbound private state");
+        let pairing = pairing::Pairing::begin(&channel, &device_id, &public, &server.public_key_bytes()).await.unwrap();
+        drop(server);
         let channels = Arc::new(ChannelRegistry::new());
         channels.register(channel.clone()).await.unwrap();
         let service = DeliveryService::new(f.repo(), &live.stop);
@@ -740,9 +764,8 @@ async fn remote_r1_real_server_acceptance(acceptance: Acceptance) {
         let state = Arc::new(Mutex::new(RelayState::default()));
         let (server, _) = serve(VoiceSessionServer::new(Relay { endpoint, state:state.clone(), stop:live.stop.clone() }), listen, live.stop.clone()).await;
         live.servers.push(server);
-        live.attempted_bind = true;
-        let bound = channel.execute_action(ChannelAction { name:"bind_device".into(), params:json!({"server_id":live.server_id,"server_name":"R1 field acceptance","server_endpoint":base,"require_confirmation":false}) }).await.unwrap();
-        assert_eq!(bound["success"], true);
+        pairing.notify_operator();
+        pairing.bind(&mut live, &base).await.unwrap();
         if let Some(gates) = gates {
             if automatic {
                 system_control::transport_acceptance(&live, &key, &gates, &state, &mut calls, &mut recognized).await;
@@ -772,7 +795,7 @@ async fn remote_r1_real_server_acceptance(acceptance: Acceptance) {
         let scope = input.output.as_ref().unwrap().producer.scope();
         let response = speech::bind_response(&f, &service, &input).await;
         let tone = start_media(&mut live, &f, &response, scope).await;
-        wait_submitted(&live, &f, response.response_id, 3200).await;
+        wait_submitted(&mut live, &f, response.response_id, 3200).await;
         mark("say_one_short_phrase_for_pause_and_resume", json!({"first_tone_submitted":true,"same_session":true}));
         let detected = detection(&mut calls, &state).await;
         mark("pause_phrase_endpoint", json!({"window_ms":detected.window_ms}));
@@ -781,9 +804,9 @@ async fn remote_r1_real_server_acceptance(acceptance: Acceptance) {
         assert!(commands.iter().any(|item| item["action"].get("Pause").is_some() && item["outcome"] == "Applied"));
         assert!(commands.iter().any(|item| item["action"].get("Resume").is_some() && item["outcome"] == "Applied"));
         mark("pause_resume_receipted", json!({"commands":commands.iter().map(|item| json!({"outcome":item["outcome"],"phase":item["phase"]})).collect::<Vec<_>>()}));
-        let before = wait_submitted(&live, &f, response.response_id, 3200).await;
+        let before = wait_submitted(&mut live, &f, response.response_id, 3200).await;
         tone.store(true, Ordering::Release);
-        wait_submitted(&live, &f, response.response_id, before + 3200).await;
+        wait_submitted(&mut live, &f, response.response_id, before + 3200).await;
         mark("say_one_short_phrase_for_cancel", json!({"submission_advanced_after_resume":true}));
         let detected = detection(&mut calls, &state).await;
         mark("cancel_phrase_endpoint", json!({"window_ms":detected.window_ms}));

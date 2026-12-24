@@ -1,7 +1,6 @@
 //! Canonical Memory -> actual request profile -> SQL projection, using real PG.
 use alia_server::modules::memory::{MemoryNode, MemoryPatch, RetrievalOpts};
 use std::{
-    collections::BTreeMap,
     future::Future,
     panic::AssertUnwindSafe,
     sync::{
@@ -107,10 +106,7 @@ impl EmbeddingAdapter for Probe {
     async fn embed(&self, _: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         anyhow::bail!("Memory must not infer request identity from unprofiled embed")
     }
-    async fn preview_profile_settings(
-        &self,
-        _: &BTreeMap<String, Value>,
-    ) -> anyhow::Result<Option<EmbeddingProfile>> {
+    async fn embedding_profile(&self) -> anyhow::Result<Option<EmbeddingProfile>> {
         Ok(self.profile.read().await.clone())
     }
     async fn embed_profiled(&self, texts: &[String]) -> anyhow::Result<Option<ProfiledEmbeddings>> {

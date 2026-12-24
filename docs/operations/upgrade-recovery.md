@@ -157,33 +157,9 @@ Mac 本次故障恢复有明确失败边界：数据库直接查询／登录已�
 
 以下为 10 月 25 日历史过程，数据来源建议已被上方最新决定取代。后续只读盘点找到了两套保留的 OrbStack PG17 数据：当前 Rust 项目 `project-alia_pgdata`／宿主5433，历史 Python 卷／5432；compose 和旧 Server 配置存在端口漂移。两者仍停止，未读取实际 SQL。进入生产恢复前先按[本机盘点](server-embedded.md#本机数据与常驻准备盘点2026-10-25)确认权威数据，优先用停服副本隔离查询；不要直接 compose up、新建空库或把历史 fixture 账号写成生产 owner。
 
-### 配置与身份准备
+### 当前部署的向量空间变更
 
-- 使用新目录中的[待部署配置](../../run/production-config-20261025/config/server.production.pending.toml)，逐项填实服务账户、私有目录、数据库、原账号、设备和网络身份。当前文件保留 loopback、关闭 discovery／channel、DB port 1 和空 JWT 的准备状态，**不可直接部署**。[隔离配置](../../run/production-config-20261025/config/server.isolated.toml)用于派生无设备演练，不是生产启动结果。
-- base → 排序 `.d` 深合并 → 环境覆盖／补空 → 持久 settings → SQL policy 的区别见[配置说明](../../run/production-config-20261025/config/configuration-notes.md)。不得把旧 `server.d`／`settings.toml` 整体复制到新目录；本轮实际 preview 证明，旧 settings 会把选定的本地 1024 维 adapter 改回 OpenAI `text-embedding-3-small`／1536，而期望 role 文字还可能显示 `local_embedding`。生产副本应逐键保留必要业务设置、剔除冲突模型键，不能全量删除旧策略。
-- GPT-SoVITS 初始装配早于末尾 settings 热应用，base 必须直接指向 Alia 独占 `127.0.0.1:19880`，不能靠晚到的覆盖避免误连旧共享实例。Companion 是每用户 SQL 政策，开放前核对实际 revision／shadow，不能由 TOML 默认值推定。
-- 精确固定 embedding descriptor：provider=`openai`、endpoint=`http://localhost:1234/v1`、model=`text-embedding-qwen3-embedding-0.6b`、dimensions=`1024`、revision=`request-config.v1`、cosine/vector；Rust 得到的 ID 为 `alia.embedding.d07c6780f61ebf58ba106d7e1cee0a5cfd4405ba6e2c4c62f04690811978aa19`。`localhost` 与 `127.0.0.1` 是不同请求身份；SQL pin 不包含实际权重字节，仍须另核对已固定 GGUF／LM Studio 资产。
-- 受控环境注入的 provider token 会在正常 Settings PATCH 后由应用保存到私有 `settings.toml`。该文件也属于密钥文件：新文件 0600，父目录 0700，备份仅存受控私有位置；不要归档完整 Settings GET。本轮只保存临时私有文件摘要，原件已删除。
-
-### 切换与观察
-
-1. 在原入口隔离、写入者归属清楚并完成停服点备份后，核对实际数据库及[只读 profile 概况](../../run/production-config-20261025/sql/inspect-profile.sql)。当前旧配置指向 `localhost:5432/alia`，本轮探测为连接拒绝；**真实生产 SQL 当前 pin、数据量和账号尚未取得**，不以合成库替代。
-2. 用原管理员 GET `/api/v1/settings` 取得 ETag，然后 PATCH 同端点，带最新 `If-Match`，提交[三字段 payload](../../run/production-config-20261025/config/embedding-switch.patch.json)：
-
-   ```json
-   {
-     "core.providers.llm.openai.base_url": "http://localhost:1234/v1",
-     "core.profiles.llm.embedding.model": "text-embedding-qwen3-embedding-0.6b",
-     "core.profiles.llm.embedding.dimensions": 1024
-   }
-   ```
-
-   即使当前文件已经是这些值，也须显式执行已审阅的 profile transition。不要直接 SQL UPDATE pin、删除 descriptor 或改 policy version。descriptor 登记与 Memory／Cache 两个 pin 的 CAS 同事务；已有库仅启动新配置不会自动切 pin。
-3. 同时检查 HTTP 状态、`success`、`context_policy_version`、`module_reports`、`applied`、`ignored_runtime`、`errors`，再核对 SQL、adapter preview 和持久设置。SQL 提交先于模块 apply／文件保存；HTTP 200 `success=false` 或请求超时不能证明没有改变。409 应重新读取、审阅后再操作；部分成功时入口继续关闭，针对原意图修复并读回，不通过重启或恢复旧 settings 猜测状态。
-4. 保持 Memory 可读，使用原 worker 重建；不靠禁用 Memory／设置 pause 隔离入口。canonical 行就是持久工作来源，没有独立 job 表要迁移。每批 16、inline／后台共享并发 2，inline 2 秒、后台 30 秒、DB 2 秒、扫完等 30 秒，均保持原值。旧投影保留并按当前 profile／revision／输入摘要隔离，规范内容更新会使旧投影失效。
-5. 运行[缺投影查询](../../run/production-config-20261025/sql/missing-projections.sql)并逐类解释差额。SQL 候选还须经过 Rust 的敏感文本、来源根／撤销、长度等准入，不能要求所有 canonical 行都有向量；健康状态 available 也不代表全库完成。核对可重建记录的维度、revision、输入摘要及实际 `profiled_vector` 检索，私有／撤销记录保持排除。
-
-**Memory 重建不等于 Cache 全量重建。** 旧 active Cache 没有后台 backfill；其新向量由原 pending Insights review→approve 流程逐步生成。切换后旧内容／向量保留，但旧 ContextLease／profile 不可复用；不能重标 pin 或清空内容制造完成。本轮初次语音配置关闭 Insights，故不承诺自动补齐旧缓存。
+请按[模型部署](../../packages/alia-server/docs/configuration.md#model-deployment)执行。先排空旧任务并停止服务，再更新基础配置中向量模型的端点、ID、维度和部署版本。重启时会在同一事务中登记向量描述并更新记忆和缓存的引用。核对投影的维度、来源修订号和输入摘要后再开放入口。下表只记录旧版本的演练。
 
 ### 本轮实际演练与恢复边界
 

@@ -1614,10 +1614,7 @@ impl EmbeddingAdapter for HeldEmbedding {
                 .collect(),
         }))
     }
-    async fn preview_profile_settings(
-        &self,
-        _: &std::collections::BTreeMap<String, serde_json::Value>,
-    ) -> anyhow::Result<Option<EmbeddingProfile>> {
+    async fn embedding_profile(&self) -> anyhow::Result<Option<EmbeddingProfile>> {
         Ok(Some(held_profile()))
     }
     fn dimension(&self) -> usize {

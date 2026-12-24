@@ -62,6 +62,22 @@ impl InteractionPolicies {
             applied.push("core.policies.conversation.streaming_enabled".to_string());
         }
 
+        if let Some(value) = bool_setting(updates, "core.policies.conversation.focus_enabled") {
+            self.conversation.focus_enabled = value;
+            applied.push("core.policies.conversation.focus_enabled".into());
+        }
+        if let Some(value) = usize_setting(updates, "core.policies.conversation.focus_max_messages")
+        {
+            self.conversation.focus_max_messages = value;
+            applied.push("core.policies.conversation.focus_max_messages".into());
+        }
+        if let Some(value) = u64_setting(
+            updates,
+            "core.policies.conversation.focus_idle_reset_seconds",
+        ) {
+            self.conversation.focus_idle_reset_seconds = value;
+            applied.push("core.policies.conversation.focus_idle_reset_seconds".into());
+        }
         if let Some(value) = bool_setting(updates, "core.policies.cache.enabled") {
             self.cache.enabled = value;
             applied.push("core.policies.cache.enabled".to_string());
@@ -168,19 +184,6 @@ impl InteractionPolicies {
         if let Some(value) = usize_setting(updates, "core.policies.tools.candidate_pool_size") {
             self.tools.candidate_pool_size = value;
             applied.push("core.policies.tools.candidate_pool_size".to_string());
-        }
-        if let Some(value) =
-            bool_setting(updates, "core.policies.tools.llm_candidate_filter_enabled")
-        {
-            self.tools.llm_candidate_filter_enabled = value;
-            applied.push("core.policies.tools.llm_candidate_filter_enabled".to_string());
-        }
-        if let Some(value) = usize_setting(
-            updates,
-            "core.policies.tools.llm_candidate_filter_threshold",
-        ) {
-            self.tools.llm_candidate_filter_threshold = value;
-            applied.push("core.policies.tools.llm_candidate_filter_threshold".to_string());
         }
         if let Some(value) = bool_setting(updates, "core.policies.tools.allow_plugin_tools") {
             self.tools.allow_plugin_tools = value;

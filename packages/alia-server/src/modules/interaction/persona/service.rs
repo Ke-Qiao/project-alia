@@ -7,16 +7,19 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use handlebars::Handlebars;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, IsolationLevel, QueryFilter,
+    TransactionTrait,
+};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use super::{Persona, RenderedPersonaPrompt, sanitize_assistant_name};
-use crate::entity::{persona, user_active_persona, user_persona_override};
+use crate::entity::{persona, user_persona_override};
 use crate::modules::platform::lifecycle::{ModuleHealth, ModuleLifecycle};
 
 /// Default system prompt template with Handlebars variables
-const DEFAULT_SYSTEM_PROMPT: &str = r#"You are {{persona_name}}, a warm and capable personal assistant for everyday life, smart-home control, and voice-first interaction.
+pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = r#"You are {{persona_name}}, a warm and capable personal assistant for everyday life, smart-home control, and voice-first interaction.
 
 ## Core Traits
 - Be calm, concise, and genuinely helpful.
@@ -59,41 +62,6 @@ impl PersonaService {
             db: Some(db),
             ..Self::new()
         }
-    }
-
-    /// Find the user's active persona from the database, falling back to the
-    /// first system persona if no explicit selection exists.
-    async fn find_active_persona(
-        &self,
-        db: &DatabaseConnection,
-        user_id: Uuid,
-    ) -> anyhow::Result<persona::Model> {
-        // Check user_active_persona first
-        if let Some(active) = user_active_persona::Entity::find_by_id(user_id)
-            .one(db)
-            .await?
-        {
-            if let Some(p) = persona::Entity::find_by_id(active.persona_id)
-                .filter(persona::Column::Enabled.eq(true))
-                .one(db)
-                .await?
-            {
-                return Ok(p);
-            }
-        }
-
-        // Fallback: first enabled system persona by sort order
-        if let Some(p) = persona::Entity::find()
-            .filter(persona::Column::Enabled.eq(true))
-            .filter(persona::Column::IsSystem.eq(true))
-            .order_by_asc(persona::Column::SortOrder)
-            .one(db)
-            .await?
-        {
-            return Ok(p);
-        }
-
-        anyhow::bail!("no persona available")
     }
 
     /// Merge per-user overrides onto a base persona model to produce a `Persona`.
@@ -224,10 +192,14 @@ impl PersonaService {
             return Ok(Self::default_persona());
         };
 
-        let persona_model = match self.find_active_persona(db, user_id).await {
-            Ok(p) => p,
-            Err(_) => return Ok(Self::default_persona()),
+        Self::read_persona(db, user_id).await
+    }
+
+    async fn read_persona(db: &impl ConnectionTrait, user_id: Uuid) -> anyhow::Result<Persona> {
+        let Some(version) = super::versions::active_version(db, user_id).await? else {
+            return Ok(Self::default_persona());
         };
+        let persona_model = version.persona()?;
 
         // Load user override for this persona
         let user_override = user_persona_override::Entity::find()
@@ -237,6 +209,36 @@ impl PersonaService {
             .await?;
 
         Ok(Self::merge_persona(&persona_model, user_override.as_ref()))
+    }
+
+    /// Resolve the published version and its overrides in one snapshot. A
+    /// switch between context admission and rendering invalidates this turn.
+    pub(crate) async fn render_admitted(
+        &self,
+        user_id: Uuid,
+        scope: &str,
+    ) -> anyhow::Result<RenderedPersonaPrompt> {
+        let Some(db) = &self.db else {
+            return self.render_prompt(user_id).await;
+        };
+        let tx = db
+            .begin_with_config(Some(IsolationLevel::RepeatableRead), None)
+            .await?;
+        let row = tx
+            .query_one(super::versions::sql(
+                "SELECT conversation_persona_scope($1) AS scope",
+                [user_id.into()],
+            ))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("persona authority unavailable"))?;
+        anyhow::ensure!(
+            row.try_get::<String>("", "scope")? == scope,
+            "persona changed after context admission"
+        );
+        let persona = Self::read_persona(&tx, user_id).await?;
+        tx.commit().await?;
+        let handlebars = self.handlebars.read().await;
+        render_persona_prompt(&handlebars, persona)
     }
 
     pub async fn render_prompt(&self, user_id: Uuid) -> anyhow::Result<RenderedPersonaPrompt> {

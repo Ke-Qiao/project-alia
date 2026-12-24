@@ -438,6 +438,39 @@ async fn embedded_sensor_mirror_registers_remote_definitions_and_marks_missing_o
 
 #[cfg(feature = "channel-embedded")]
 #[tokio::test]
+async fn head_posture_is_private_to_the_account_scoped_device_read() {
+    let sensors = SensorRegistry::new(SensorRegistryConfig::default());
+    let definition = EmbeddedProtoSensorDefinition {
+        sensor_id: "head_posture".into(),
+        ..Default::default()
+    };
+    let count = mirror_embedded_sensor_definitions(&sensors, "pi5", vec![definition])
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    ingest_embedded_sensor_reading(
+        &sensors,
+        "pi5",
+        &EmbeddedProtoSensorReading {
+            sensor_id: "head_posture".into(),
+            available: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        sensors
+            .get_sensor("pi5:head_posture")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(sensors.latest("pi5:head_posture").await.unwrap().is_none());
+}
+
+#[cfg(feature = "channel-embedded")]
+#[tokio::test]
 async fn embedded_sensor_reading_ingests_using_public_sensor_id() {
     let sensors = SensorRegistry::new(SensorRegistryConfig::default());
     ingest_embedded_sensor_reading(

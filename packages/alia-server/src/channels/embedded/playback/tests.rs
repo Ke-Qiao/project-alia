@@ -17,6 +17,7 @@ fn binding(scope: VoiceScope) -> alia_core::output_control::OutputBinding {
 fn decoder_copy_limits_include_an_incomplete_native_frame() {
     use crate::modules::delivery::audio::MAX_PCM_PAYLOAD_BYTES;
     let payload = |data| AudioPayload {
+        source: AudioSource::Tts,
         data: AudioBuffer::input(data),
         sample_rate: 24_000,
         channels: 1,
@@ -38,6 +39,14 @@ fn decoder_copy_limits_include_an_incomplete_native_frame() {
             .is_err()
     );
     assert_eq!(fresh.pending.capacity(), 0);
+    assert_eq!(
+        fresh
+            .push(payload(vec![0; MAX_PCM_PAYLOAD_BYTES]))
+            .unwrap()
+            .len(),
+        MAX_PCM_PAYLOAD_BYTES
+    );
+    fresh.finish().unwrap();
 }
 
 #[derive(Default)]
@@ -79,6 +88,155 @@ fn wav(rate: u32, pcm: &[i16], declared: bool) -> Vec<u8> {
     bytes
 }
 
+#[test]
+fn native_wav_requires_a_complete_pcm16_mono_reply_with_exact_lengths() {
+    use crate::modules::delivery::audio::{
+        MAX_ENCODED_PAYLOAD_BYTES, pcm16_wav, validate_native_wav,
+    };
+    let samples = [0, i16::MIN, i16::MAX, 1];
+    let bytes = wav(16_000, &samples, true);
+    assert_eq!(validate_native_wav(&bytes).unwrap(), 4);
+    let payload = |bytes: Vec<u8>| AudioPayload {
+        source: AudioSource::Native,
+        data: AudioBuffer::input(bytes),
+        sample_rate: 16_000,
+        channels: 1,
+        format: AudioFormat::Wav,
+    };
+    let mut decoder = PcmDecoder::default();
+    assert_eq!(decoder.push(payload(bytes.clone())).unwrap(), bytes[44..]);
+    decoder.finish().unwrap();
+    assert!(
+        decoder.push(payload(bytes.clone())).is_err(),
+        "second terminal"
+    );
+    for length in 0..bytes.len() {
+        assert!(validate_native_wav(&bytes[..length]).is_err());
+    }
+    for field in [0, 4, 8, 12, 16, 20, 22, 24, 28, 32, 34, 36, 40] {
+        let mut broken = bytes.clone();
+        broken[field] ^= 1;
+        assert!(
+            PcmDecoder::default().push(payload(broken)).is_err(),
+            "field {field}"
+        );
+    }
+    let mut stereo = bytes.clone();
+    stereo[22..24].copy_from_slice(&2_u16.to_le_bytes());
+    stereo[28..32].copy_from_slice(&64_000_u32.to_le_bytes());
+    stereo[32..34].copy_from_slice(&4_u16.to_le_bytes());
+    assert_eq!(pcm16_wav(&stereo).unwrap(), (44..52, 16_000, 2));
+    for invalid in [
+        stereo,
+        wav(24_000, &samples, true),
+        wav(16_000, &samples, false),
+        wav(16_000, &[], true),
+    ] {
+        assert!(PcmDecoder::default().push(payload(invalid)).is_err());
+    }
+    for format in [AudioFormat::Pcm16, AudioFormat::Opus] {
+        let mut bad = payload(bytes.clone());
+        bad.format = format;
+        assert!(PcmDecoder::default().push(bad).is_err());
+    }
+    let mut maximum = wav(16_000, &vec![0; (MAX_ENCODED_PAYLOAD_BYTES - 44) / 2], true);
+    assert_eq!(maximum.len(), MAX_ENCODED_PAYLOAD_BYTES);
+    assert_eq!(
+        PcmDecoder::default()
+            .push(payload(maximum.clone()))
+            .unwrap()
+            .len(),
+        MAX_ENCODED_PAYLOAD_BYTES - 44
+    );
+    maximum.push(0);
+    assert!(
+        PcmDecoder::default()
+            .push(payload(maximum))
+            .unwrap_err()
+            .to_string()
+            .contains("1 MiB")
+    );
+}
+
+#[tokio::test]
+async fn native_decode_cancellation_releases_original_credit_before_start_and_forbids_late_frames()
+{
+    use crate::modules::delivery::audio::ResponseAudioBudget;
+    for cancel_during_decode in [false, true] {
+        let identity = delivery_identity();
+        let original = binding(identity.scope);
+        let budget = ResponseAudioBudget::for_response(original.response_id).unwrap();
+        let bytes = wav(16_000, &[2, 3, -5, 7], true);
+        let audio = budget.copy_from_slice(&bytes).await.unwrap();
+        let stream = Box::pin(futures::stream::iter([Ok(AudioPayload {
+            source: AudioSource::Native,
+            data: audio.into_buffer(),
+            sample_rate: 16_000,
+            channels: 1,
+            format: AudioFormat::Wav,
+        })]));
+        let (tx, mut rx) = mpsc::channel(4);
+        let (ack, ready) = oneshot::channel();
+        let (start, mut started) = oneshot::channel();
+        let cancel = CancellationToken::new();
+        let offered = Arc::new(AtomicU64::new(0));
+        let end = Arc::new(AtomicBool::new(false));
+        let mut task = Box::pin(produce(
+            stream,
+            tx,
+            identity,
+            original,
+            offered.clone(),
+            Arc::new(TestObserver),
+            ready,
+            start,
+            cancel.clone(),
+            end.clone(),
+        ));
+        // Poll through ingestion to the decoder's cooperative boundary.
+        assert!(futures::poll!(task.as_mut()).is_pending());
+        assert!(started.try_recv().is_err());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(budget.reserved_bytes(), bytes.len());
+        if cancel_during_decode {
+            cancel.cancel();
+            assert!(
+                task.await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("during decoding")
+            );
+            assert_eq!(offered.load(Ordering::Acquire), 0);
+            assert!(!end.load(Ordering::Acquire));
+        } else {
+            ack.send(()).unwrap();
+            assert_eq!(task.await.unwrap(), 4);
+            let Some(playback_frame::Payload::Start(start)) = rx.recv().await.unwrap().payload
+            else {
+                panic!()
+            };
+            assert_eq!(start.source, proto::PlaybackSource::Native as i32);
+            assert_eq!(
+                start.output_binding,
+                Some(alia_proto::output_control::encode_binding(original))
+            );
+            let Some(playback_frame::Payload::Audio(chunk)) = rx.recv().await.unwrap().payload
+            else {
+                panic!()
+            };
+            assert_eq!(chunk.pcm_s16le, &bytes[44..]);
+            assert!(matches!(
+                rx.recv().await.unwrap().payload,
+                Some(playback_frame::Payload::End(_))
+            ));
+            assert_eq!(offered.load(Ordering::Acquire), 4);
+            assert!(end.load(Ordering::Acquire));
+        }
+        assert!(rx.recv().await.is_none());
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+}
+
 #[tokio::test]
 async fn fragmented_wav_preserves_original_scope_sequence_and_actual_rate() {
     let scope = VoiceScope {
@@ -91,6 +249,7 @@ async fn fragmented_wav_preserves_original_scope_sequence_and_actual_rate() {
         .chunks(7)
         .map(|data| {
             Ok(AudioPayload {
+                source: AudioSource::Tts,
                 data: AudioBuffer::input(data.to_vec()),
                 sample_rate: 24000,
                 channels: 1,
@@ -123,6 +282,7 @@ async fn fragmented_wav_preserves_original_scope_sequence_and_actual_rate() {
         match frame.payload.unwrap() {
             playback_frame::Payload::Start(start) => {
                 assert_eq!((start.sample_rate_hz, start.channels), (16000, 1));
+                assert_eq!(start.source, proto::PlaybackSource::Tts as i32);
                 assert_eq!(start.contract_version, PLAYBACK_CONTRACT_VERSION);
                 ack.take().unwrap().send(()).unwrap();
             }
@@ -153,6 +313,7 @@ fn decoder_rejects_truncation_and_format_changes_without_speaking_headers() {
         pcm.extend(
             decoder
                 .push(AudioPayload {
+                    source: AudioSource::Tts,
                     data: AudioBuffer::input(vec![byte]),
                     sample_rate: 24000,
                     channels: 1,
@@ -167,6 +328,7 @@ fn decoder_rejects_truncation_and_format_changes_without_speaking_headers() {
     assert!(
         decoder
             .push(AudioPayload {
+                source: AudioSource::Tts,
                 data: AudioBuffer::input(vec![0, 0]),
                 sample_rate: 32000,
                 channels: 1,
@@ -179,6 +341,7 @@ fn decoder_rejects_truncation_and_format_changes_without_speaking_headers() {
     bytes.pop();
     truncated
         .push(AudioPayload {
+            source: AudioSource::Tts,
             data: AudioBuffer::input(bytes),
             sample_rate: 16000,
             channels: 1,
@@ -310,7 +473,7 @@ async fn idle_receipt_timeout_cancels_and_joins_the_audio_producer() {
     let watched = dropped.clone();
     let audio = async_stream::stream! {
         let _dropped = SourceDropped(watched);
-        yield Ok(AudioPayload { data: AudioBuffer::input(vec![1, 0]), sample_rate: 16000, channels: 1, format: AudioFormat::Pcm16 });
+        yield Ok(AudioPayload { source: AudioSource::Tts, data: AudioBuffer::input(vec![1, 0]), sample_rate: 16000, channels: 1, format: AudioFormat::Pcm16 });
         std::future::pending::<()>().await;
     };
     let scope = VoiceScope {
@@ -510,6 +673,7 @@ impl proto::playback_server::Playback for EvidenceDevice {
                 ..Default::default()
             };
             yield Ok(receipt.clone());
+            yield Ok(receipt.clone()); // An exact ACK replay must not advance the ledger twice.
             let mut ended = false;
             loop {
                 let frame = tokio::select! { biased;
@@ -702,6 +866,7 @@ fn delivery_identity() -> PlaybackIdentity {
 }
 fn stereo_audio() -> AudioPayloadStream {
     Box::pin(futures::stream::iter([Ok(AudioPayload {
+        source: AudioSource::Tts,
         data: AudioBuffer::input(
             [1000_i16, 3000, -1000, 1000, 4000, 2000, -2000, -4000]
                 .into_iter()
@@ -1037,6 +1202,7 @@ async fn streaming_cancellation_keeps_push_until_fenced(cause: StreamingCancella
     let frames = f.wire.lock().unwrap().len();
     let _ = source
         .send(Ok(AudioPayload {
+            source: AudioSource::Tts,
             data: AudioBuffer::input(vec![9, 0, 11, 0]),
             sample_rate: 16000,
             channels: 2,

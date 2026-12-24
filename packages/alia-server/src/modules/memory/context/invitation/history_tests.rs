@@ -251,21 +251,63 @@ async fn invitation_history_requires_committed_response_and_same_owner_session_c
         // Deliberately persisted incomplete history must not become a committed fact.
         f.db.execute(stmt("INSERT INTO chat_messages(id,session_id,user_id,role,content) VALUES($1,$2,$3,'assistant',$4)", vec![pending_assistant.into(),f.session.into(),f.owner.to_string().into(),invitation.text.clone().into()])).await.unwrap();
         f.db.execute(stmt("UPDATE delivery_responses SET assistant_message_id=$2 WHERE response_id=$1", vec![response.response_id.into(),pending_assistant.into()])).await.unwrap();
+        // Reading through a new user turn also withdraws this invitation.
+        // The pending row stays invisible and a late commit cannot publish it.
         assert!(!has_history(&generation(&f, "Before commit").await, pending_assistant));
-        let assistant = commit(&f, &response, &invitation.text).await;
-        assert!(has_history(&generation(&f, "After commit").await, assistant));
+        let tx = f.db.begin().await.unwrap();
+        let rejected = DeliveryRepository::mark_generated_in_transaction(
+            &tx, f.owner, response.response_id, pending_assistant, json!({"text": invitation.text}),
+        ).await.unwrap_err();
+        assert!(matches!(rejected, crate::modules::delivery::types::DeliveryError::Unauthorized(_)));
+        tx.rollback().await.unwrap();
+        assert!(!has_history(&generation(&f, "After rejection").await, pending_assistant));
+    }).await;
+
+    // The positive control must commit while the original grant is still live.
+    with_fixture(|f| async move {
+        let (_, _, _, assistant) = committed_invitation(&f, 60).await;
+        assert!(has_history(
+            &generation(&f, "After commit").await,
+            assistant
+        ));
 
         let other_session = Uuid::new_v4();
-        f.db.execute(stmt("INSERT INTO chat_sessions(id,channel_id,creator_id) VALUES($1,'companion-device',$2)", vec![other_session.into(),f.owner.to_string().into()])).await.unwrap();
-        let other = generation_for(&f, f.owner, other_session, "companion-device", "Other session").await.unwrap();
+        f.db.execute(stmt(
+            "INSERT INTO chat_sessions(id,channel_id,creator_id) VALUES($1,'companion-device',$2)",
+            vec![other_session.into(), f.owner.to_string().into()],
+        ))
+        .await
+        .unwrap();
+        let other = generation_for(
+            &f,
+            f.owner,
+            other_session,
+            "companion-device",
+            "Other session",
+        )
+        .await
+        .unwrap();
         assert!(!has_history(&other, assistant));
         let other_owner = Uuid::new_v4();
         let owned_session = Uuid::new_v4();
         f.add_owner(other_owner, owned_session).await;
-        let other = generation_for(&f, other_owner, owned_session, "companion-device", "Other owner").await.unwrap();
+        let other = generation_for(
+            &f,
+            other_owner,
+            owned_session,
+            "companion-device",
+            "Other owner",
+        )
+        .await
+        .unwrap();
         assert!(!has_history(&other, assistant));
-        assert!(generation_for(&f, f.owner, f.session, "different-channel", "Wrong channel").await.is_err());
-    }).await;
+        assert!(
+            generation_for(&f, f.owner, f.session, "different-channel", "Wrong channel")
+                .await
+                .is_err()
+        );
+    })
+    .await;
 }
 
 async fn wait_for_database_deadline(f: &Fixture, deadline: DateTime<Utc>) {

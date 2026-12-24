@@ -36,7 +36,9 @@ pub async fn require_auth_if_bound<T>(
 ) -> Result<(), Status> {
     let status = binding.status().await;
     if status.state == BindingState::Unbound {
-        return Ok(());
+        return Err(Status::permission_denied(
+            "device must be paired locally first",
+        ));
     }
 
     let token = extract_bearer_token(request.metadata())?;

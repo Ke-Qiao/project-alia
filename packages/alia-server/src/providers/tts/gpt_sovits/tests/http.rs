@@ -1,6 +1,7 @@
 //! Actual HTTP framing and body lifetime; no database or live TTS model.
 use super::*;
 use crate::modules::delivery::audio::MAX_RESPONSE_ENCODED_BYTES;
+use crate::providers::tts::http_body::ERROR_BODY_BYTES;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -65,16 +66,13 @@ async fn health_supplies_languages_without_synthesis_inputs_and_rejects_server_e
     config.default_profile.prompt_text = Some("must not be sent".into());
     let tts = GptSovitsTts {
         client: Client::builder().no_proxy().build().unwrap(),
-        config: Arc::new(RwLock::new(config)),
-        weight_gate: Arc::new(RwLock::new(())),
+        config,
     };
 
     assert!(matches!(
         tts.health_check().await,
         ModuleHealth::Degraded(_)
     ));
-    tts.config.write().await.weight_state = WeightState::Acknowledged;
-    assert!(matches!(tts.health_check().await, ModuleHealth::Healthy));
     fail.store(true, Ordering::SeqCst);
     assert!(matches!(
         tts.health_check().await,
@@ -85,7 +83,7 @@ async fn health_supplies_languages_without_synthesis_inputs_and_rejects_server_e
         ("text_lang".into(), "zh".into()),
         ("prompt_lang".into(), "en".into()),
     ]);
-    assert_eq!(*queries.lock().await, vec![expected; 3]);
+    assert_eq!(*queries.lock().await, vec![expected; 2]);
     stop.cancel();
     tokio::time::timeout(Duration::from_secs(3), server)
         .await
@@ -94,163 +92,40 @@ async fn health_supplies_languages_without_synthesis_inputs_and_rejects_server_e
 }
 
 #[tokio::test]
-async fn remote_weights_require_both_acknowledgements_and_retry_after_partial_failure() {
-    use axum::{
-        extract::{Path, Query},
-        http::StatusCode,
-        routing::get,
-    };
-    use tokio::sync::Mutex;
-
-    for reject_sovits in [false, true] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let provider = GptSovitsProviderSection {
-            endpoint: format!("http://{}/tts", listener.local_addr().unwrap()),
-            request_timeout_sec: 2,
-            ..Default::default()
-        };
-        let voices = BTreeMap::from([(
-            "test-voice".into(),
-            VoiceProfileSection {
-                provider_specific: BTreeMap::from([
-                    (
-                        "gpt_weights_path".into(),
-                        serde_json::json!("mock-gpt.ckpt"),
-                    ),
-                    (
-                        "sovits_weights_path".into(),
-                        serde_json::json!("mock-sovits.pth"),
-                    ),
-                ]),
-                ..Default::default()
-            },
-        )]);
-        let mut tts = GptSovitsTts::new(&provider, "test-voice", &voices, &BTreeMap::new());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), listener.accept())
-                .await
-                .is_err()
-        );
-
-        let reject = Arc::new(std::sync::atomic::AtomicBool::new(reject_sovits));
-        let remote_reject = reject.clone();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let recorded = calls.clone();
-        let router = Router::new().route(
-            "/{path}",
-            get(
-                move |Path(path): Path<String>, Query(query): Query<BTreeMap<String, String>>| {
-                    let recorded = recorded.clone();
-                    let remote_reject = remote_reject.clone();
-                    async move {
-                        if path == "tts" {
-                            return StatusCode::BAD_REQUEST;
-                        }
-                        let reject =
-                            remote_reject.load(Ordering::SeqCst) && path == "set_sovits_weights";
-                        recorded
-                            .lock()
-                            .await
-                            .push((path, query["weights_path"].clone()));
-                        if reject {
-                            StatusCode::INTERNAL_SERVER_ERROR
-                        } else {
-                            StatusCode::OK
-                        }
-                    }
-                },
-            ),
-        );
-        let stop = CancellationToken::new();
-        let shutdown = stop.clone();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown.cancelled_owned())
-                .await
-                .unwrap();
-        });
-        assert!(tts.synthesize_request(&request(), budget()).await.is_err());
-        let initialized = tokio::time::timeout(Duration::from_secs(5), tts.init())
-            .await
-            .unwrap();
-        assert_eq!(initialized.is_err(), reject_sovits);
-        assert_eq!(
-            *calls.lock().await,
-            vec![
-                ("set_gpt_weights".to_string(), "mock-gpt.ckpt".to_string()),
-                (
-                    "set_sovits_weights".to_string(),
-                    "mock-sovits.pth".to_string()
-                ),
-            ]
-        );
-        if reject_sovits {
-            assert_eq!(
-                tts.config.read().await.weight_state,
-                WeightState::Unconfirmed {
-                    gpt_acknowledged: true,
-                    sovits_acknowledged: false,
-                }
-            );
-            assert!(matches!(
-                tts.health_check().await,
-                ModuleHealth::Unhealthy(_)
-            ));
-            assert!(tts.synthesize_request(&request(), budget()).await.is_err());
-            assert!(
-                tts.synthesize_stream_request(&request(), budget())
-                    .await
-                    .is_err()
-            );
-            reject.store(false, Ordering::SeqCst);
-            tts.apply_settings(&BTreeMap::from([(
-                "core.profiles.voice.default.provider_specific.sovits_weights_path".into(),
-                serde_json::json!("mock-sovits.pth"),
-            )]))
-            .await
-            .unwrap();
-            assert_eq!(
-                calls.lock().await.len(),
-                4,
-                "retry must set both desired weights"
-            );
-        }
-        assert_eq!(
-            tts.config.read().await.weight_state,
-            WeightState::Acknowledged
-        );
-        assert!(matches!(tts.health_check().await, ModuleHealth::Healthy));
-        stop.cancel();
-        tokio::time::timeout(Duration::from_secs(3), server)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-}
-
-#[tokio::test]
-async fn settings_wait_for_the_original_audio_stream_to_release_weights() {
+async fn initialization_and_settings_never_switch_weights_or_change_an_audio_stream() {
     let peer = Peer::new(|| Response::new(chunks(Bytes::from_static(b"audio"), 1))).await;
-    let input = peer
-        .tts
+    let mut tts = GptSovitsTts {
+        client: peer.tts.client.clone(),
+        config: peer.tts.config.clone(),
+    };
+    tts.init().await.unwrap();
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
+    let mut input = tts
         .synthesize_stream_request(&request(), budget())
         .await
         .unwrap();
-    let updates = BTreeMap::from([(
-        "core.providers.gpt_sovits.endpoint".into(),
-        serde_json::json!("http://127.0.0.1:9/tts"),
-    )]);
-    let mut update = Box::pin(peer.tts.apply_settings(&updates));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut update)
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 1);
+    let updates = BTreeMap::from([
+        (
+            "deployment.gpt_sovits.endpoint".into(),
+            serde_json::json!("http://127.0.0.1:9/tts"),
+        ),
+        (
+            "profiles.voice.default.provider_specific.gpt_weights_path".into(),
+            serde_json::json!("other"),
+        ),
+    ]);
+    assert!(tts.apply_settings(&updates).await.unwrap().is_empty());
+    assert_eq!(input.next().await.unwrap().unwrap().len(), 5);
+    assert!(input.next().await.is_none());
+    assert_eq!(
+        tts.synthesize_request(&request(), budget())
             .await
-            .is_err()
+            .unwrap()
+            .len(),
+        5
     );
-    drop(input);
-    tokio::time::timeout(Duration::from_secs(2), update)
-        .await
-        .unwrap()
-        .unwrap();
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 2);
     peer.close().await;
 }
 
@@ -301,17 +176,20 @@ impl Peer {
                 .await
                 .unwrap();
         });
-        let tts = Arc::new(GptSovitsTts::new(
-            &GptSovitsProviderSection {
-                endpoint,
-                request_timeout_sec: 15,
-                stream_idle_timeout_sec: 1,
-                ..Default::default()
-            },
-            "default",
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-        ));
+        let tts = Arc::new(
+            GptSovitsTts::new(
+                &GptSovitsProviderSection {
+                    endpoint,
+                    request_timeout_sec: 15,
+                    stream_idle_timeout_sec: 1,
+                    ..Default::default()
+                },
+                "default",
+                &BTreeMap::from([("default".into(), VoiceProfileSection::default())]),
+                &BTreeMap::new(),
+            )
+            .unwrap(),
+        );
         Self {
             tts,
             seen,
@@ -579,15 +457,16 @@ async fn small_wav_buffered_and_fragmented_pitch_stream_keep_bytes_and_owner() {
     assert_eq!(budget.reserved_bytes(), source.len());
     drop(pcm);
     assert_eq!(budget.reserved_bytes(), 0);
-    peer.tts
-        .config
-        .write()
-        .await
-        .sample_rate_pitch_fallback_enabled = true;
+    let pitched = GptSovitsTts {
+        client: peer.tts.client.clone(),
+        config: SovitsConfig {
+            sample_rate_pitch_fallback_enabled: true,
+            ..peer.tts.config.clone()
+        },
+    };
     let mut pitch_request = request();
     pitch_request.prosody.pitch_shift = 0.5;
-    let mut input = peer
-        .tts
+    let mut input = pitched
         .synthesize_stream_request(&pitch_request, budget.clone())
         .await
         .unwrap();
@@ -613,16 +492,17 @@ async fn small_wav_buffered_and_fragmented_pitch_stream_keep_bytes_and_owner() {
 #[tokio::test]
 async fn incomplete_pitch_header_and_idle_timeout_are_errors_not_normal_eof() {
     let peer = Peer::new(|| Response::new(chunks(Bytes::from_static(b"RIFF1234WAVE"), 1))).await;
-    peer.tts
-        .config
-        .write()
-        .await
-        .sample_rate_pitch_fallback_enabled = true;
+    let pitched = GptSovitsTts {
+        client: peer.tts.client.clone(),
+        config: SovitsConfig {
+            sample_rate_pitch_fallback_enabled: true,
+            ..peer.tts.config.clone()
+        },
+    };
     let budget = budget();
     let mut request = request();
     request.prosody.pitch_shift = 0.5;
-    let mut input = peer
-        .tts
+    let mut input = pitched
         .synthesize_stream_request(&request, budget.clone())
         .await
         .unwrap();
@@ -676,90 +556,4 @@ fn pitch_does_not_rewrite_an_unproven_fixed_offset_or_accept_partial_header() {
     assert_eq!(pitch.push(&source[..12]).unwrap(), (12, None));
     assert!(pitch.finish().is_err());
     assert!(pitch.push(&source[12..]).is_err());
-}
-
-#[tokio::test]
-async fn health_and_synthesis_preserve_unknown_state_after_cancelled_weight_switch() {
-    use axum::{http::StatusCode, routing::get};
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/tts", listener.local_addr().unwrap());
-    let reached_sovits = Arc::new(Notify::new());
-    let entered = reached_sovits.clone();
-    let release_sovits = Arc::new(Notify::new());
-    let release = release_sovits.clone();
-    let router = Router::new()
-        .route("/tts", get(|| async { StatusCode::BAD_REQUEST }))
-        .route("/set_gpt_weights", get(|| async { StatusCode::OK }))
-        .route(
-            "/set_sovits_weights",
-            get(move || {
-                let entered = entered.clone();
-                let release = release.clone();
-                async move {
-                    entered.notify_one();
-                    release.notified().await;
-                    StatusCode::OK
-                }
-            }),
-        );
-    let stop = CancellationToken::new();
-    let shutdown = stop.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await
-            .unwrap();
-    });
-    let provider = GptSovitsProviderSection {
-        endpoint,
-        ..Default::default()
-    };
-    let tts = GptSovitsTts::new(&provider, "test", &BTreeMap::new(), &BTreeMap::new());
-    let updates = BTreeMap::from([
-        (
-            "core.profiles.voice.default.provider_specific.gpt_weights_path".into(),
-            serde_json::json!("new.ckpt"),
-        ),
-        (
-            "core.profiles.voice.default.provider_specific.sovits_weights_path".into(),
-            serde_json::json!("new.pth"),
-        ),
-    ]);
-    {
-        let switch = tts.apply_settings(&updates);
-        tokio::pin!(switch);
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::select! {
-                _ = reached_sovits.notified() => {},
-                result = &mut switch => panic!("switch should wait for second acknowledgement: {result:?}"),
-            }
-        }).await.unwrap();
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_millis(100), tts.health_check()).await.unwrap(),
-            ModuleHealth::Degraded(message) if message.contains("in progress")
-        ));
-    }
-    assert_eq!(
-        tts.config.read().await.weight_state,
-        WeightState::Unconfirmed {
-            gpt_acknowledged: true,
-            sovits_acknowledged: false
-        }
-    );
-    assert!(matches!(
-        tts.health_check().await,
-        ModuleHealth::Unhealthy(_)
-    ));
-    assert!(tts.synthesize_request(&request(), budget()).await.is_err());
-    assert!(
-        tts.synthesize_stream_request(&request(), budget())
-            .await
-            .is_err()
-    );
-    release_sovits.notify_one();
-    stop.cancel();
-    tokio::time::timeout(Duration::from_secs(3), server)
-        .await
-        .unwrap()
-        .unwrap();
 }

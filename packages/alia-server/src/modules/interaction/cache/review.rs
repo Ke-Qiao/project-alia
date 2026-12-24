@@ -59,6 +59,10 @@ pub(crate) async fn review_pending_cache_entries(
         ..CacheReviewStats::default()
     };
     let Some(llm) = llm else {
+        tracing::debug!(
+            pending = stats.pending,
+            "cache review skipped: binding disabled"
+        );
         return Ok(stats);
     };
     for entry in entries {
@@ -96,7 +100,7 @@ pub(crate) async fn review_pending_cache_entries(
             ] {
                 metadata[flag] = serde_json::json!(true);
             }
-            metadata["reviewed_by"] = serde_json::json!("insights");
+            metadata["reviewed_by"] = serde_json::json!("cache_review");
             metadata["reviewed_at"] = serde_json::json!(Utc::now().to_rfc3339());
             if let Some(reason) = decision.reason.as_deref() {
                 metadata["review_reason"] =
@@ -124,7 +128,7 @@ pub(crate) async fn review_pending_cache_entries(
                 stats.pending = stats.pending.saturating_sub(1);
                 // This task owns the network request. Only the approved
                 // revision can receive its vector; there is no detached job.
-                if let Some(embedding) = &runtime.embedding {
+                if let Some(embedding) = runtime.embedding.as_ref().filter(|e| e.enabled()) {
                     let result = async {
                         if !cache
                             .authorize_work(&approved, CacheWork::Embedding)

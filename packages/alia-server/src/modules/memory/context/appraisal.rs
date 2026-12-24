@@ -303,7 +303,21 @@ impl ContextService {
         let validated =
             Self::validate_in_transaction(&tx, binding, ContextUse::AppraisalWrite).await?;
         let epoch = original_relationship_epoch(&tx, &validated.lease).await?;
-        let row = tx.query_one(stmt("SELECT final_content,updated_at FROM delivery_responses WHERE response_id=$1 AND context_id=$2 AND user_id=$3 AND request_id=$4 AND status='committed' FOR SHARE",vec![response_id.into(),binding.context_id.into(),binding.owner_id.into(),binding.request_id.into()])).await?.ok_or_else(||ContextError::Revoked("response is not canonically committed".into()))?;
+        let row = tx
+            .query_one(stmt(
+                "SELECT r.final_content, m.created_at AS committed_at
+            FROM delivery_responses r JOIN chat_messages m ON m.id=r.assistant_message_id
+            WHERE r.response_id=$1 AND r.context_id=$2 AND r.user_id=$3 AND r.request_id=$4
+              AND r.status='committed' AND m.role='assistant' FOR SHARE OF r,m",
+                vec![
+                    response_id.into(),
+                    binding.context_id.into(),
+                    binding.owner_id.into(),
+                    binding.request_id.into(),
+                ],
+            ))
+            .await?
+            .ok_or_else(|| ContextError::Revoked("response is not canonically committed".into()))?;
         let content: Value = row.try_get("", "final_content")?;
         let text = content
             .get("text")
@@ -319,7 +333,7 @@ impl ContextService {
         )?;
         let input = AppraisalInput {
             rebuild: None,
-            effective_at: row.try_get("", "updated_at")?,
+            effective_at: row.try_get("", "committed_at")?,
             lease: validated.lease,
             relationship_epoch: epoch,
             policy: validated.policy.appraisal,
@@ -664,6 +678,7 @@ pub(crate) async fn validate_record_reference(
     id: Uuid,
     revision: i64,
     result_digest: &str,
+    authorities: &mut LockedAuthorities,
 ) -> ContextResult<()> {
     let row=tx.query_one(stmt("SELECT * FROM appraisal_records WHERE appraisal_id=$1 AND owner_id=$2 AND status='active' FOR SHARE",vec![id.into(),lease.source.owner_id.into()])).await?.ok_or_else(||ContextError::Revoked("appraisal was removed or superseded".into()))?;
     ensure_current!(
@@ -689,8 +704,7 @@ pub(crate) async fn validate_record_reference(
     );
     record_events(&row)?;
     let parent_id: Uuid = row.try_get("", "context_id")?;
-    validate_appraisal_parent_header(tx, lease, parent_id).await?;
-    let parent = load(tx, lease.source.owner_id, parent_id).await?;
+    let parent = validate_parent_header_inner(tx, lease, parent_id, true, authorities).await?;
     ensure_current!(
         parent.dependencies == roots
             && parent.source.source_event_id == Some(row.try_get("", "source_event_id")?)
@@ -712,6 +726,7 @@ pub(crate) async fn validate_projection_reference(
     lease: &ContextLease,
     id: Uuid,
     content_digest: &str,
+    authorities: &mut LockedAuthorities,
 ) -> ContextResult<()> {
     let row = tx
         .query_one(stmt(
@@ -751,7 +766,14 @@ pub(crate) async fn validate_projection_reference(
             "affect projection omitted an interpretation"
         );
     }
-    validate_parent_header(tx, lease, row.try_get("", "context_id")?).await?;
+    validate_parent_header_inner(
+        tx,
+        lease,
+        row.try_get("", "context_id")?,
+        false,
+        authorities,
+    )
+    .await?;
     Ok(())
 }
 

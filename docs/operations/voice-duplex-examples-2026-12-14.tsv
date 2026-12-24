@@ -1,0 +1,17 @@
+样本	标签	来源分组	升级前_与文件标签一致	升级前_符合动作大类	升级前_判句/转写/控制	升级前_最终动作	升级后_与文件标签一致	升级后_符合动作大类	升级后_判句/转写/控制	升级后_最终动作	原始WAV_SHA256
+backchannel_real_1	backchannel	real	1	1	Backchannel/嗯对对对/Unchanged	保持原状	1	1	Backchannel/嗯对对对/Unchanged	保持原状	748e4c5999c6ad30be00ed8dd3b888f3b23464a9110eba2c1e13f35c15b71b21
+backchannel_real_2	backchannel	real	1	1	Backchannel/是/Unchanged	保持原状	1	1	Backchannel/啊是/Unchanged	保持原状	5779ae8c369dcafcc4ad5f3d711720b0784c3bf3afb12ab73c6b90f11b578fd6
+backchannel_synthetic_1	backchannel	synthetic	0	0	没有检测到人声	没有进入会话判句	0	0	没有检测到人声	没有进入会话判句	d58e8290f0b3913cf39639c02b3bad2f032bb5fff0455e29332c002fb1511a1f
+backchannel_synthetic_2	backchannel	synthetic	0	1	Incomplete/挺好的/Unchanged	保持原状	1	1	Backchannel/挺好的/Unchanged	保持原状	c9b6db4d6c4c0caa88fec22f08d512699dbc855c93172d052594daefd841214b
+complete_real_1	complete	real	1	1	Complete/你有没有发生过一些童年趣事呀/Unchanged	另收任务	1	1	Complete/你有没有发生过一些童年趣事呀/Unchanged	另收任务	2d44a9103574c4477057cf78158716233ba4af2ef3fdef06bd2297221f061d7e
+complete_real_2	complete	real	1	1	Complete/我觉得画画太难了/Unchanged	另收任务	1	1	Complete/我觉得画画太难了/Unchanged	另收任务	c8fd31de63d57003d2f8810a8f2738662a36bdfe3085f126acd48cc0ac66c517
+complete_synthetic_1	complete	synthetic	1	1	Complete/请描述古埃及金字塔的设计与用途/Unchanged	另收任务	1	1	Complete/请描述古埃及金字塔的设计与用途/Unchanged	另收任务	f1289bb8dc7882217a283e799d92f6aea839daea880cfc63b0b8643f61ccc6e8
+complete_synthetic_2	complete	synthetic	1	1	Complete/初中学生的语文学习有什么特点/Unchanged	另收任务	1	1	Complete/初中学生的语文学习有什么特点/Unchanged	另收任务	df55b57b70013729e8106a7fd23521072c8cd699ce87bb21dff5df004c60c417
+incomplete_real_1	incomplete	real	1	1	Incomplete/因为小时候/Unchanged	保持原状	1	1	Incomplete/因为小时候/Unchanged	保持原状	cec40c53e1f4fd16a97b066bc2e7c0f87439a86b4cf2b2d0476e74a00b80a68d
+incomplete_real_2	incomplete	real	1	1	Incomplete/我那会儿就会在嗯/Unchanged	保持原状	1	1	Incomplete/我那会儿就会在嗯/Unchanged	保持原状	f12be19933fbe9a7fe1d68bfc2c099d7a28b1166c36908db6be73137b9af1866
+incomplete_synthetic_1	incomplete	synthetic	1	1	Incomplete/我本来想/Unchanged	保持原状	1	1	Incomplete/我本来想/Unchanged	保持原状	6eb8bd76a53a14d715e875d6de7fe4d676a23b95b7c87d8f4cff2c05f6f229ef
+incomplete_synthetic_2	incomplete	synthetic	1	1	Incomplete/其实主要想问就是/Unchanged	保持原状	1	1	Incomplete/其实主要想问就是/Unchanged	保持原状	49e338743482bdd2b9b56722151f97d803ded5bf1834d515876d8f0792be22d5
+wait_real_1	wait	real	1	1	Wait/太吵了马上停下/PauseRequested	明确等待	1	1	Wait/太吵了马上停下/PauseRequested	明确等待	92ebc04dc82e5064bbe4abafdd87277efca443de5269902c2e66376e4758d40b
+wait_real_2	wait	real	1	1	Wait/立即静音/PauseRequested	明确等待	1	1	Wait/立即静音/PauseRequested	明确等待	339b51b46efa2eb4343c0708cd50e6f1615069534c349c7fb64f7d14c25b787f
+wait_synthetic_1	wait	synthetic	1	1	Wait/我有急事要处理先停下/PauseRequested	明确等待	1	1	Wait/我有急事要处理先停下/PauseRequested	明确等待	ecd044fb7a4f9cb0765dbe7b913af5020acc13be59da2d1453267aa77f6b91c5
+wait_synthetic_2	wait	synthetic	1	1	Wait/真受不了你别说了/PauseRequested	明确等待	1	1	Wait/真受不了你别说了/PauseRequested	明确等待	5bc31fb5bac1c712f6fe0aa50581822581413fae31d52028d1470f9d1a199510

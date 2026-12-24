@@ -10,7 +10,7 @@ use crate::{
         },
         platform::migrations,
     },
-    providers::embedding::NoopEmbedding,
+    providers::embedding::DisabledEmbedding,
 };
 use futures::FutureExt;
 use sea_orm::{ConnectOptions, Database};
@@ -90,7 +90,7 @@ impl Fixture {
         CompanionRepository::new(self.db.clone())
     }
     pub(crate) fn context(&self) -> ContextService {
-        ContextService::new(self.db.clone(), Arc::new(NoopEmbedding))
+        ContextService::new(self.db.clone(), Arc::new(DisabledEmbedding))
     }
     pub(crate) async fn add_owner(&self, owner: Uuid, session: Uuid) {
         self.db.execute(sql("INSERT INTO users(id,email,name,password_hash,role,status) VALUES($1,$2,'Companion fixture','not-a-login','user','active')", vec![owner.into(), format!("{owner}@companion.test").into()])).await.unwrap();

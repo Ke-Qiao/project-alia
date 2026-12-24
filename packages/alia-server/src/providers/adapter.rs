@@ -13,46 +13,6 @@ use crate::modules::platform::lifecycle::ModuleLifecycle;
 
 // ========== Common types ==========
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LlmCapabilities {
-    pub provider: String,
-    #[serde(default)]
-    pub supports_streaming: bool,
-    #[serde(default)]
-    pub supports_tool_calling: bool,
-    #[serde(default)]
-    pub supports_streaming_tool_calls: bool,
-    #[serde(default)]
-    pub supports_system_messages: bool,
-    #[serde(default)]
-    pub supports_json_mode: bool,
-    #[serde(default)]
-    pub supports_vision: bool,
-    #[serde(default)]
-    pub supports_parallel_tool_calls: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub provider_specific: BTreeMap<String, serde_json::Value>,
-}
-
-impl LlmCapabilities {
-    pub fn minimal(provider: impl Into<String>) -> Self {
-        Self {
-            provider: provider.into(),
-            supports_streaming: false,
-            supports_tool_calling: false,
-            supports_streaming_tool_calls: false,
-            supports_system_messages: false,
-            supports_json_mode: false,
-            supports_vision: false,
-            supports_parallel_tool_calls: false,
-            max_output_tokens: None,
-            provider_specific: BTreeMap::new(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ChatMessage {
     pub role: String,
@@ -225,6 +185,10 @@ impl SttCapabilities {
 
 #[async_trait]
 pub trait SttAdapter: ModuleLifecycle {
+    fn enabled(&self) -> bool {
+        true
+    }
+
     /// Transcribe complete audio buffer with provider-neutral metadata.
     async fn transcribe_result(
         &self,
@@ -567,7 +531,6 @@ impl Default for TtsProsodyLimits {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TtsLatencyClass {
-    Realtime,
     Interactive,
     Batch,
     Unknown,
@@ -606,6 +569,10 @@ pub type TtsAudioStream =
 
 #[async_trait]
 pub trait TtsAdapter: ModuleLifecycle {
+    fn enabled(&self) -> bool {
+        true
+    }
+
     /// Providers must reserve before copying encoded media. No unbounded
     /// Vec-returning fallback is part of this contract.
     async fn synthesize_request(
@@ -675,29 +642,40 @@ impl EmbeddingProfile {
     pub fn from_server_config(
         config: &crate::config::ServerConfig,
     ) -> anyhow::Result<Option<Self>> {
-        if config.llm.roles.embedding == "noop" {
+        let config = &config.deployment;
+        let Some(id) = &config.embedding else {
             return Ok(None);
-        }
-        let profile = config.profiles.llm_profile(&config.llm.roles.embedding)?;
-        if profile.kind != crate::config::LlmProfileKind::Embedding {
-            return Ok(None);
-        }
+        };
+        let profile = config.llm_profile(id)?;
         let crate::config::LlmProviderProfileRef::OpenAi(provider) =
             config.llm_provider_profile(&profile.provider)?
         else {
-            return Ok(None);
+            anyhow::bail!("deployment.embedding: unsupported protocol");
         };
-        Ok(Some(Self {
+        Ok(Some(Self::openai(profile, provider)?))
+    }
+
+    pub(crate) fn openai(
+        profile: &crate::config::LlmProfileSection,
+        provider: &crate::config::OpenAiProviderSection,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            profile.kind == crate::config::LlmProfileKind::Embedding,
+            "deployment.embedding: expected embedding profile"
+        );
+        let descriptor = Self {
             provider: profile.provider.clone(),
             endpoint: provider.base_url.trim_end_matches('/').to_string(),
             model: profile.model.clone(),
-            revision: "request-config.v1".into(),
-            dimensions: profile
-                .dimensions
-                .unwrap_or_else(|| embedding_model_dimension(&profile.model)),
+            revision: "openai.embeddings.v1".into(),
+            dimensions: profile.dimensions.ok_or_else(|| {
+                anyhow::anyhow!("deployment.embedding: explicit dimensions required")
+            })?,
             distance: "cosine".into(),
             vector_type: "vector".into(),
-        }))
+        };
+        descriptor.validate()?;
+        Ok(descriptor)
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -724,13 +702,6 @@ impl EmbeddingProfile {
             "alia.embedding.{}",
             embedding_text_digest(&serde_json::to_string(self)?)
         ))
-    }
-}
-
-pub fn embedding_model_dimension(model: &str) -> usize {
-    match model {
-        "text-embedding-3-large" => 3072,
-        _ => 1536,
     }
 }
 
@@ -771,6 +742,10 @@ pub struct ProfiledEmbeddings {
 
 #[async_trait]
 pub trait EmbeddingAdapter: ModuleLifecycle {
+    fn enabled(&self) -> bool {
+        true
+    }
+
     /// Batch text embedding
     async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>>;
     /// None means this adapter cannot prove the profile of its returned vectors.
@@ -781,12 +756,8 @@ pub trait EmbeddingAdapter: ModuleLifecycle {
     ) -> anyhow::Result<Option<ProfiledEmbeddings>> {
         Ok(None)
     }
-    /// Pure preview from one configuration snapshot. A policy CAS must commit
-    /// before apply_settings publishes a different embedding identity.
-    async fn preview_profile_settings(
-        &self,
-        _updates: &std::collections::BTreeMap<String, serde_json::Value>,
-    ) -> anyhow::Result<Option<EmbeddingProfile>> {
+    /// This identity applies to every request for the life of the adapter.
+    async fn embedding_profile(&self) -> anyhow::Result<Option<EmbeddingProfile>> {
         Ok(None)
     }
     /// Vector dimension
@@ -957,7 +928,10 @@ pub trait SchedulerBackend: ModuleLifecycle {
 
 // ========== Tool Registry ==========
 
-pub use crate::tools::entry::{ToolDefinition, ToolEntry};
+pub use crate::tools::entry::{
+    AliaTool, DynamicTool, ToolContentPart, ToolDefinition, ToolEntry, ToolFunctionDefinition,
+    ToolImageMimeType, ToolPresentation,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -972,8 +946,8 @@ pub struct ToolResult {
     pub success: bool,
     pub output: serde_json::Value,
     /// Model content built by the host adapter, separate from foreign JSON.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub presentation: Option<rig_core::tool::ToolOutput>,
+    #[serde(skip)]
+    pub presentation: Option<ToolPresentation>,
     pub display: Option<String>,
 }
 
@@ -1006,7 +980,7 @@ pub struct ToolContext {
     pub source_privacy_epoch: Option<i64>,
     /// Persisted user message for AI-triggered writes; absent for manual/scheduled work.
     pub source_event_id: Option<Uuid>,
-    /// Position within the request (for example LLM depth:index).
+    /// Stable identity of the logical operation within this request.
     pub invocation_key: String,
     pub conversation_id: Option<Uuid>,
     pub source: String, // "ai" | "manual" | "scheduler"

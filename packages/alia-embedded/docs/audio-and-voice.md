@@ -1,12 +1,53 @@
 # Audio and Voice
 
-The device voice path opens a continuous `VoiceSession` after a wake word or an
+The detector-driven voice path opens a continuous `VoiceSession` after a wake word or an
 explicit authenticated system Start, selected by `speech.trigger`.
 Embedded owns capture, VAD evidence, scoped native output, and short local cues.
 The server owns turn decisions and recognized-input processing. Easy-Turn runs
 on the server; enable its configured provider to admit production voice input.
 Set `speech.channel_id` to the exact Server channel instance ID (the examples
 use `pi-living-room`); the same value is required in Open and auth metadata.
+
+## Manual Live controls
+
+Use an already bound device with `speech.trigger = "live_manual"` and a
+[server Live binding](../../alia-server/docs/configuration.md#voice-input).
+Run `alia-embedded --live-console <config-path>` in an interactive terminal on
+the device. This uses the same VoiceSession and Playback services. Remote Start,
+wake cues, pre-roll and automatic reconnection cannot grant capture.
+
+1. Both grants start off. Use `mic on` or `camera on` separately. Changing either
+   grant retires the current activity. `mic off` and `camera off` revoke them.
+2. Use `begin` to open an activity. The microphone records only with consent.
+   Use `frame 0` for a fresh camera sample from index zero (`vision-opencv`).
+   Each command requests one frame. No debug or preview frames are available.
+   Use `text <message>` or `image <JPEG path>` for a single explicit submission
+   even with both grants off. A camera update alone cannot start a response.
+3. Use `end` once. During the response `等一下` holds, `继续` requests a resume
+   and `停` retires playback. Use `begin` for new input or `correct` for a
+   replacement before any effect has started. Use `status` for grant, recording,
+   local listening, camera-read and queue state. `quit` closes the session.
+4. Optional spoken controls require `modules.wakeword = "sherpa_onnx"`,
+   `wakeword.keywords = ["等一下", "继续", "停"]` and a matching local
+   `keywords_file`. With microphone consent, the post-End listener only accepts
+   these local labels for the same turn. Its audio stays on the device. Verify
+   the keyword model and acoustic conditions before relying on it.
+
+The library exposes the same operations via `SpeechPipeline::open_live`,
+`LiveSession` and a per-activity `LiveTurn`. The sender rejects an old handle
+after grant changes, replacement, stop or disconnect. Reopen explicitly after
+a disconnect. A new session has no consent or retained media.
+
+## Device playback limits
+
+`PlaybackStart.source` identifies synthesized or native audio. The receiver
+checks the original registration, source, PCM format and local mute before
+accepting frames. A rejected start stays rejected on retry. Under
+`[audio.playback_limits]`, `muted` defaults to false and `max_gain` to 8.0.
+Manual `night_mode` defaults to false and applies a further `night_max_gain`
+ceiling of 0.25 when enabled. The render path enforces the local limits.
+These values describe digital gain. They do not establish acoustic volume
+or whether anyone heard the output.
 
 ## Voice Loop
 
@@ -35,6 +76,22 @@ capture and network receive. Each wake admits at most one cue. It keeps the
 original scope while loading the file; cancellation or a changed owner rejects
 late work. Capture uses bounded `try_send`; overload ends the session rather
 than dropping audio and preserving a false contiguous clock.
+
+## Optional overlap reduction
+
+The [example configuration](../../../config/embedded.example.toml) leaves
+`speech.duck_during_overlap = false`. Enable it only for listening trials with
+a server that negotiates `dialogue_tasks`. After VAD confirms speech, the capture
+worker counts energetic audio in 10 ms blocks. At 560 ms of such audio during an
+ordinary registered reply, the voice lane fades to half amplitude over 40 ms.
+After 100 ms of quiet or loss of the speech flag it fades back over 40 ms.
+The native mixer keeps the two channels aligned and records the final mixed PCM.
+ALSA short writes advance the fade only for the accepted prefix.
+
+The cue, proactive output, capture clock, system volume and pause controls are
+independent of this setting. It grants no authority to cancel or resume a task.
+Echo or other speakers may cause a false reduction. Check with the actual
+microphone, speaker and playback reference before enabling it in everyday use.
 
 ## Capture and Playback
 

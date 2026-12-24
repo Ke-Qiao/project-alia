@@ -1,4 +1,4 @@
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -14,25 +14,6 @@ use crate::state::AppState;
 use alia_core::voice::{DetectionId, MAX_WINDOW_BYTES, PcmWindow, TurnObservation};
 
 // ========== Request / Response types ==========
-
-#[derive(Deserialize)]
-pub struct VoiceChatRequest {
-    /// Raw text to process (text-only voice chat, skips STT).
-    pub text: Option<String>,
-    /// Base64-encoded audio data (if provided, STT is invoked first).
-    pub audio_base64: Option<String>,
-    /// Audio encoding format (required if audio_base64 is set).
-    pub encoding: Option<AudioEncoding>,
-}
-
-#[derive(Serialize)]
-pub struct VoiceChatResponse {
-    /// AI response text.
-    pub text: String,
-    /// Base64-encoded TTS audio (only if the channel supports voice_output).
-    pub audio_base64: Option<String>,
-    pub conversation_id: Option<String>,
-}
 
 #[derive(Deserialize)]
 pub struct TranscribeRequest {
@@ -190,107 +171,6 @@ pub async fn detect_turn(
     Ok(Json(observation.into()))
 }
 
-/// Full voice pipeline: [audio → STT] → Router → LLM → [TTS → audio]
-///
-/// The pipeline gates STT/TTS on the target channel's capabilities.
-/// If called without a channel_id, it always runs STT/TTS when audio is present.
-async fn voice_chat(
-    State(state): State<AppState>,
-    _auth: AuthUser,
-    channel_id: Option<Path<String>>,
-    Json(req): Json<VoiceChatRequest>,
-) -> Result<Json<VoiceChatResponse>> {
-    // Resolve channel capabilities (if a channel is targeted)
-    let capabilities = if let Some(Path(ref id)) = channel_id {
-        let ch = state
-            .channels
-            .get(id)
-            .await
-            .ok_or_else(|| AppError::NotFound(format!("channel '{}' not found", id)))?;
-        Some(ch.capabilities())
-    } else {
-        None
-    };
-
-    // --- STT stage: audio → text ---
-    let input_text = if let Some(audio_b64) = &req.audio_base64 {
-        // Check channel supports voice input (if scoped to a channel)
-        if let Some(ref caps) = capabilities {
-            if !caps.voice_input {
-                return Err(AppError::Validation(
-                    "target channel does not support voice input".into(),
-                ));
-            }
-        }
-
-        let encoding = req.encoding.unwrap_or(AudioEncoding::Pcm16kMono);
-        let audio_bytes = base64_decode(audio_b64)?;
-        let transcription = state
-            .modules
-            .stt
-            .transcribe_result(&audio_bytes, encoding)
-            .await
-            .map_err(|e| AppError::AiService(format!("STT failed: {e}")))?;
-        let text = transcription.text.trim().to_string();
-
-        if text.is_empty() {
-            return Err(AppError::Validation("no speech detected in audio".into()));
-        }
-        text
-    } else if let Some(text) = req.text {
-        if text.trim().is_empty() {
-            return Err(AppError::Validation("text or audio_base64 required".into()));
-        }
-        text
-    } else {
-        return Err(AppError::Validation("text or audio_base64 required".into()));
-    };
-
-    // --- LLM stage: text → response ---
-    let messages = vec![crate::providers::adapter::ChatMessage {
-        role: "user".into(),
-        content: input_text.clone(),
-        user_id: None,
-        ..crate::providers::adapter::ChatMessage::default()
-    }];
-    let response_text = state
-        .modules
-        .llm
-        .text(&messages)
-        .await
-        .map_err(|e| AppError::AiService(format!("LLM failed: {e}")))?;
-
-    // --- TTS stage: response → audio (only if channel supports voice output) ---
-    let audio_base64 = if should_synthesize(&capabilities) {
-        let audio_bytes = state
-            .modules
-            .tts
-            .synthesize(
-                &response_text,
-                crate::modules::delivery::audio::ResponseAudioBudget::for_standalone_request(
-                    uuid::Uuid::new_v4(),
-                )
-                .map_err(|e| AppError::AiService(e.to_string()))?,
-            )
-            .await
-            .map_err(|e| AppError::AiService(format!("TTS failed: {e}")))?;
-        if audio_bytes.is_empty() {
-            None
-        } else {
-            use base64::Engine;
-            Some(base64::engine::general_purpose::STANDARD.encode(&audio_bytes))
-        }
-    } else {
-        None
-    };
-
-    Ok(Json(VoiceChatResponse {
-        text: response_text,
-        audio_base64,
-        conversation_id: None,
-    }))
-}
-
 /// STT endpoint: raw audio body → text transcription.
 ///
 /// Standalone transcribe — useful for channels that capture audio locally
@@ -305,6 +185,9 @@ async fn transcribe(
         return Err(AppError::Validation("empty audio body".into()));
     }
 
+    if !state.modules.stt.enabled() {
+        return Err(AppError::AiService("speech recognition is disabled".into()));
+    }
     let transcription = state
         .modules
         .stt
@@ -325,6 +208,9 @@ async fn synthesize(
         return Err(AppError::Validation("text is required".into()));
     }
 
+    if !state.modules.tts.enabled() {
+        return Err(AppError::AiService("speech synthesis is disabled".into()));
+    }
     let audio = state
         .modules
         .tts
@@ -355,42 +241,10 @@ async fn capabilities(
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/voice/chat", post(voice_chat_global))
-        .route("/voice/chat/{channel_id}", post(voice_chat_with_channel))
         .route("/voice/capabilities", get(capabilities))
         .route("/voice/transcribe", post(transcribe))
         .route("/voice/turn-detection", post(detect_turn))
         .route("/voice/synthesize", post(synthesize))
-}
-
-/// Voice chat without targeting a specific channel (always runs full pipeline).
-async fn voice_chat_global(
-    state: State<AppState>,
-    auth: AuthUser,
-    req: Json<VoiceChatRequest>,
-) -> Result<Json<VoiceChatResponse>> {
-    voice_chat(state, auth, None, req).await
-}
-
-/// Voice chat targeting a specific channel (gates STT/TTS on capabilities).
-async fn voice_chat_with_channel(
-    state: State<AppState>,
-    auth: AuthUser,
-    channel_id: Path<String>,
-    req: Json<VoiceChatRequest>,
-) -> Result<Json<VoiceChatResponse>> {
-    voice_chat(state, auth, Some(channel_id), req).await
-}
-
-// ========== Helpers ==========
-
-/// Decide whether to run TTS based on channel capabilities.
-/// If no channel is specified (direct API call), always synthesize.
-fn should_synthesize(capabilities: &Option<crate::channels::adapter::ChannelCapabilities>) -> bool {
-    match capabilities {
-        Some(caps) => caps.voice_output,
-        None => true, // direct API call: always provide audio
-    }
 }
 
 fn base64_decode(input: &str) -> Result<Vec<u8>> {

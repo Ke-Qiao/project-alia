@@ -2,7 +2,7 @@
 //! Only the bounded native queue is simulated. No Presented or acoustic claim.
 #![cfg(feature = "channel-embedded")]
 use alia_server::modules::delivery::transport::{
-    AudioFormat, AudioPayload, DeliveryTarget, DeliveryTransport,
+    AudioFormat, AudioPayload, AudioSource, DeliveryTarget, DeliveryTransport,
 };
 mod delivery_support;
 use alia_core::{delivery::*, output_control::*, playback_control::*};
@@ -271,6 +271,9 @@ struct Wire {
     resume_applied: Semaphore,
     release_resume: Semaphore,
     controls: Mutex<Vec<BoundControlCommand>>,
+    hold_observation: AtomicBool,
+    observation_ready: Semaphore,
+    release_observation: Semaphore,
     observations: AtomicUsize,
     last_observed_control: AtomicU64,
     last_observe_status: AtomicI64,
@@ -364,6 +367,11 @@ impl Playback for Proxy {
         }
         self.0.last_observe_status.store(-1, Ordering::SeqCst);
         let result = self.0.inner.observe_control(request).await;
+        if self.0.hold_observation.swap(false, Ordering::SeqCst) {
+            assert!(result.is_ok());
+            self.0.observation_ready.add_permits(1);
+            self.0.release_observation.acquire().await.unwrap().forget();
+        }
         self.0.last_observe_status.store(
             result
                 .as_ref()
@@ -425,6 +433,7 @@ struct Scene {
     channel: Arc<EmbeddedChannel>,
     session: Arc<PlaybackSession>,
     device: Arc<Device>,
+    volume: alia_embedded::module::volume::AudioVolumeState,
     wire: Arc<Wire>,
     scope: VoiceScope,
     capture: CaptureControlBarrier,
@@ -437,6 +446,25 @@ struct Runtime {
 }
 impl Runtime {
     async fn initialize(slot: &mut Option<Self>, f: Fixture, capacity: usize) {
+        Self::initialize_for(
+            slot,
+            f,
+            capacity,
+            "test-device",
+            "companion-paired-device",
+            ed25519_dalek::SigningKey::from_bytes(&[19; 32]).verifying_key(),
+        )
+        .await;
+    }
+
+    async fn initialize_for(
+        slot: &mut Option<Self>,
+        f: Fixture,
+        capacity: usize,
+        channel_id: &str,
+        device_id: &str,
+        device_key: ed25519_dalek::VerifyingKey,
+    ) {
         let directory =
             Directory(std::env::temp_dir().join(format!("alia-duplex-pair-{}", Uuid::new_v4())));
         std::fs::create_dir(&directory.0).unwrap();
@@ -448,6 +476,10 @@ impl Runtime {
         let binding = Arc::new(BindingManager::new(store, 3, 60));
         let issued = alia_transport::current_unix_timestamp().unwrap();
         let public = keypair.public_key_bytes();
+        binding
+            .authorize_next_binding(public.as_slice().try_into().unwrap())
+            .await
+            .unwrap();
         let payload = alia_transport::bind_payload(
             "server",
             "server",
@@ -502,8 +534,9 @@ impl Runtime {
         binding
             .install_output_revocation(Arc::new(move || revoked.revoke_all().unwrap()))
             .unwrap();
+        let volume = alia_embedded::module::volume::AudioVolumeState::new(Default::default());
         let wire = Arc::new(Wire {
-            inner: PlaybackService::new(session.clone(), binding.clone()),
+            inner: PlaybackService::new(session.clone(), binding.clone(), volume.clone()),
             lose_control_ack: AtomicBool::new(false),
             hold_registration: AtomicBool::new(false),
             registered: Semaphore::new(0),
@@ -512,6 +545,9 @@ impl Runtime {
             resume_applied: Semaphore::new(0),
             release_resume: Semaphore::new(0),
             controls: Mutex::new(Vec::new()),
+            hold_observation: AtomicBool::new(false),
+            observation_ready: Semaphore::new(0),
+            release_observation: Semaphore::new(0),
             observations: AtomicUsize::new(0),
             last_observed_control: AtomicU64::new(0),
             last_observe_status: AtomicI64::new(-1),
@@ -523,7 +559,8 @@ impl Runtime {
         let stop = CancellationToken::new();
         let shutdown = stop.clone();
         let proxy = Proxy(wire.clone());
-        let binding_service = companion::binding_service(binding.clone(), &directory.0);
+        let binding_service =
+            companion::binding_service(binding.clone(), &directory.0, device_id, device_key);
         let server = tokio::spawn(async move {
             let incoming = async_stream::stream! { loop { yield listener.accept().await.map(|(stream, _)| stream); } };
             tonic::transport::Server::builder()
@@ -550,14 +587,12 @@ impl Runtime {
         let events = EventBus::new(16);
         let channel = EmbeddedChannel::new(
             EmbeddedChannelConfig {
-                id: "test-device".into(),
+                id: channel_id.into(),
                 owner_user_id: Some(f.user),
-                expected_device_id: Some("companion-paired-device".into()),
+                expected_device_id: Some(device_id.into()),
                 expected_device_public_key: Some(base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
-                    ed25519_dalek::SigningKey::from_bytes(&[19; 32])
-                        .verifying_key()
-                        .as_bytes(),
+                    device_key.as_bytes(),
                 )),
                 approved_animations: vec![],
                 endpoint,
@@ -584,6 +619,7 @@ impl Runtime {
                 channel: Arc::new(channel),
                 session,
                 device,
+                volume,
                 wire,
                 scope,
                 capture,
@@ -603,6 +639,7 @@ impl Runtime {
     async fn close(self) {
         self.scene.wire.release_registration.add_permits(8);
         self.scene.wire.release_resume.add_permits(8);
+        self.scene.wire.release_observation.add_permits(8);
         // Attempt every owner before reporting failure; a failed join is not cleanup.
         let revoke = std::panic::catch_unwind(AssertUnwindSafe(|| self.scene.session.revoke_all()));
         let delivery = AssertUnwindSafe(self.scene.service.shutdown())
@@ -672,6 +709,12 @@ impl Scene {
         }
     }
     async fn output(&self) -> (Arc<OutputProducer>, ResponseRecord) {
+        self.output_until(CancellationToken::new()).await
+    }
+    async fn output_until(
+        &self,
+        cancel: CancellationToken,
+    ) -> (Arc<OutputProducer>, ResponseRecord) {
         let mut input = self.f.response().await;
         input.content["voice_scope"] = json!(self.scope);
         let producer = self
@@ -681,7 +724,7 @@ impl Scene {
                 input.key.request_id,
                 self.scope,
                 self.channel.clone(),
-                CancellationToken::new(),
+                cancel,
                 Some(Duration::from_secs(30)),
             )
             .unwrap();
@@ -700,14 +743,47 @@ impl Scene {
         AudioDelivery {
             response_id: response.response_id,
             output_key: "speech:0".into(),
-            content: json!({"text":"paired speech"}),
+            content: json!({"source":"tts", "text":"paired speech"}),
             channel: self.channel.clone(),
             target: self.target(),
             audio: Box::pin(futures::stream::iter([Ok(AudioPayload {
+                source: AudioSource::Tts,
                 data,
                 sample_rate: 16000,
                 channels: 1,
                 format: AudioFormat::Pcm16,
+            })])),
+            cancel: CancellationToken::new(),
+        }
+    }
+    async fn native(&self, response: &ResponseRecord) -> AudioDelivery {
+        self.native_pcm(response, &[1, 2, 3, 4]).await
+    }
+    async fn native_pcm(&self, response: &ResponseRecord, samples: &[i16]) -> AudioDelivery {
+        let size = u32::try_from(samples.len() * 2).unwrap();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((size + 36).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data");
+        wav.extend(size.to_le_bytes());
+        wav.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+        let data = ResponseAudioBudget::for_response(response.response_id)
+            .unwrap()
+            .copy_from_slice(&wav)
+            .await
+            .unwrap()
+            .into_buffer();
+        AudioDelivery {
+            response_id: response.response_id,
+            output_key: "speech:native".into(),
+            content: json!({"source":"native","sample_frames":samples.len()}),
+            channel: self.channel.clone(),
+            target: self.target(),
+            audio: Box::pin(futures::stream::iter([Ok(AudioPayload {
+                source: AudioSource::Native,
+                data,
+                sample_rate: 16_000,
+                channels: 1,
+                format: AudioFormat::Wav,
             })])),
             cancel: CancellationToken::new(),
         }
@@ -925,6 +1001,106 @@ fn submitted(record: &DeliveryRecord, count: u64) {
     assert_eq!(record.status, DeliveryStatus::Submitted, "{record:#?}");
     assert_eq!(record.submitted_frames, Some(count));
     assert_eq!(record.presented_frames, None);
+}
+
+#[tokio::test]
+async fn native_payload_requires_matching_provenance_and_response_budget_before_start() {
+    with_scene(4096, |s| async move {
+        let (producer, response) = s.output().await;
+        let budget = ResponseAudioBudget::for_response(response.response_id).unwrap();
+        let mut wrong_source = s.native(&response).await;
+        wrong_source.content["source"] = json!("tts");
+        let mut foreign = response.clone();
+        foreign.response_id = Uuid::new_v4();
+        let other = ResponseAudioBudget::for_response(foreign.response_id).unwrap();
+        let mut wrong_owner = s.native(&foreign).await;
+        wrong_owner.response_id = response.response_id;
+        wrong_owner.output_key = "speech:foreign".into();
+        for input in [wrong_source, wrong_owner] {
+            let record = s.service.deliver_audio(input).await.unwrap();
+            assert_eq!(record.status, DeliveryStatus::Unknown);
+            assert_eq!((record.offered_frames, record.accepted_frames), (0, 0));
+            assert_eq!(record.presented_frames, None);
+            assert!(s.submission().is_none());
+            assert_eq!(s.wire.pushes.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!((budget.reserved_bytes(), other.reserved_bytes()), (0, 0));
+        drop(producer);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn native_terminal_sends_exactly_one_original_sample_sequence_without_presentation_evidence()
+{
+    with_scene(4096, |s| async move {
+        let (producer, response) = s.output().await;
+        let budget = ResponseAudioBudget::for_response(response.response_id).unwrap();
+        let input = s.native(&response).await;
+        let service = s.service.clone();
+        let mut task = tokio::spawn(async move { service.deliver_audio(input).await });
+        media_signal(&s.device.ended_event, &mut task).await;
+        assert_eq!(s.drain(), [1, 2, 3, 4]);
+        let original = task.await.unwrap().unwrap();
+        submitted(&original, 4);
+        assert!(original.end_accepted);
+        assert_eq!((original.offered_frames, original.accepted_frames), (4, 4));
+        assert_eq!(original.content["source"], "native");
+        assert!(original.content.get("text").is_none());
+        let duplicate = s
+            .service
+            .deliver_audio(s.native(&response).await)
+            .await
+            .unwrap();
+        assert_eq!(duplicate.delivery_id, original.delivery_id);
+        assert_eq!(s.wire.pushes.load(Ordering::SeqCst), 1);
+        assert!(s.drain().is_empty());
+        assert_eq!(budget.reserved_bytes(), 0);
+        drop(producer);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn native_mute_rejection_is_durable_and_unmute_never_replays_the_payload() {
+    with_scene(4096, |s| async move {
+        let (producer, response) = s.output().await;
+        let budget = ResponseAudioBudget::for_response(response.response_id).unwrap();
+        s.volume
+            .set(alia_embedded::module::volume::AudioVolumeConfig {
+                playback_volume: 0.0,
+                ..Default::default()
+            });
+        let rejected = s
+            .service
+            .deliver_audio(s.native(&response).await)
+            .await
+            .unwrap();
+        assert_eq!(rejected.status, DeliveryStatus::Failed);
+        assert_eq!((rejected.offered_frames, rejected.accepted_frames), (0, 0));
+        assert_eq!(
+            (rejected.submitted_frames, rejected.presented_frames),
+            (None, None)
+        );
+        assert!(matches!(
+            rejected.progress.unwrap().observation_end,
+            Some(ObservationEnd::Rejected { .. })
+        ));
+        assert_eq!(budget.reserved_bytes(), 0);
+        s.volume.set(Default::default());
+        let duplicate = s
+            .service
+            .deliver_audio(s.native(&response).await)
+            .await
+            .unwrap();
+        assert_eq!(duplicate.delivery_id, rejected.delivery_id);
+        assert_eq!(duplicate.status, DeliveryStatus::Failed);
+        assert!(s.submission().is_none());
+        assert_eq!(s.wire.pushes.load(Ordering::SeqCst), 1);
+        assert_eq!(budget.reserved_bytes(), 0);
+        drop(producer);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1224,3 +1400,11 @@ mod speech;
 
 #[path = "duplex_playback/r1_live.rs"]
 mod r1_live;
+
+#[cfg(all(
+    feature = "llm-gemini",
+    feature = "llm-openai",
+    feature = "harness-rig"
+))]
+#[path = "duplex_playback/realtime.rs"]
+mod realtime;

@@ -172,8 +172,7 @@ and actual physical feedback remain hardware work.
 
 ## Diagnostics and relationship operations
 
-`expression_traces_from_events` groups `tts_provider_adjustments` and
-`sentence_expression_llm` diagnostic events. It does not reconstruct the removed
+`expression_traces_from_events` groups `tts_provider_adjustments` events by turn. It does not reconstruct the removed
 plan/input trace, flat intent payloads, unbound affect snapshots or source-free
 appraisal events. The production pipeline does not persist raw personal
 expression snapshots into conversation events. The trace helper is not an

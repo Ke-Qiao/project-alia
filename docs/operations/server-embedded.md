@@ -146,7 +146,7 @@ launchctl kickstart gui/501/com.alia.server
 
 仅在 Server 已停止、私有 base／settings 摘要已重新审阅且 ready通过后执行最后一行。正常停止先 `launchctl kill SIGTERM gui/501/com.alia.server`，核对该 PID退出、3000／3001关闭和日志收尾；如需停整个 Alia 模型组，再依次对 `com.alia.juno`、`com.alia.easy-turn` 发 SIGTERM并核对退出。只有确认停止后才 `launchctl bootout gui/501/LABEL` 卸载精确 job；重新登记使用 `launchctl bootstrap gui/501 ~/Library/LaunchAgents/对应文件.plist`，其中模型 job 会按 RunAtLoad立即启动。不要用按进程名杀进程或强制 kickstart掩盖未清理状态。生产 PostgreSQL在 Server停止后才可用其私有 compose执行 `stop postgres`；不因此停止共享 OrbStack 或其他容器。日志轮转沿用[停服维护步骤](../../run/fresh-start-20261028/services/README.md#停止日志与恢复)，运行中日志磁盘硬上界仍待验。
 
-当前没有供 `channels=[]` 使用的完整纯文本 HTTP 对话入口：`/api/v1/voice/chat` 仅传 text也会合成音频，且直接调用 default LLM，不经过 Interaction／路由／Execution／canonical memory；`/voice/chat/{channel_id}` 只有已注册非语音 channel才会跳过TTS。不能把它当作无音频完整会话检查，也不为本轮临时增加入口。
+本人 Web 会话通过 `POST /api/v1/conversations/{id}/messages` 提交 `request_id`（UUID）和有序的 `parts`，可只发附件。同一条消息重试时保留原 ID、内容和顺序。成功回复返回 200，静默完成返回 204。遇到 409 先刷新历史。详见 [Web 消息约定](../../clients/README.md#web-messages)。设备语音入口使用 VoiceSession。
 
 下一步先通知用户准备 Pi，仅核对主机、设备／Server身份、实际管理员 owner UUID、可达 endpoint、候选产物和私有持久状态，在离线副本执行 `--check-config` 与目标 `systemd-analyze verify`；这一步不启动 Embedded，因为正常启动可能开启采播。完成双方配置审核后，再安排真人窗口启用设备，集中验启动→讲话→模型→播放→打断／恢复→取消与下一轮，包含换气长句、Start／Stop和生产初始化后的真人语音。实际升级／恢复、登录后恢复、进程退出恢复、24小时混合负载、AEC与具体插件仍分别保留验收门槛。
 
@@ -337,7 +337,7 @@ curl --fail --silent --show-error \
 
 ## 账号与现有管理入口
 
-通过 `POST /api/v1/auth/register` 建立账号，`POST /api/v1/auth/login` 获得 token，后续请求使用 `Authorization: Bearer …`。首个账号的管理员分配规则以 [认证实现](../../packages/alia-server/src/api/auth.rs)为准；不要在命令历史中直接放入真实密码或 token。下列示例假定 `ALIA_URL` 和 `ALIA_TOKEN` 已指向本人的隔离开发实例。
+新库先通过[本机安装命令](local-development.md)认领管理员；认领后 `POST /api/v1/auth/register` 只创建普通账号。`POST /api/v1/auth/login` 获得 token，后续请求使用 `Authorization: Bearer …`。不要在命令历史中直接放入真实密码或 token。下列示例假定 `ALIA_URL` 和 `ALIA_TOKEN` 已指向本人的隔离开发实例。
 
 ```sh
 curl --fail --silent --show-error \

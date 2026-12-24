@@ -62,10 +62,10 @@ for the validation boundary and test evidence.
 - `explicit_tool_only`: no automatic capture; the assistant stores or forgets
   memory only through explicit user-requested tools such as `memory_store` and
   `memory_forget`.
-- `llm_selected`: recommended default for a personal assistant. A dedicated
-  `memory_capture_llm`, when configured, extracts only durable facts,
-  preferences, projects, boundaries, and relationship context before writing
-  memory. If no dedicated model is configured, the minor LLM is used.
+- With `llm_selected`, set `memory_capture = "chat"` in the main file’s
+  `[deployment]` table to reuse the conversation model. You can assign a
+  separate profile instead. Leaving the assignment empty skips extraction.
+  The current privacy policy must allow capture in either case.
 
 Recommended setup:
 
@@ -81,9 +81,8 @@ paused_until = ""
 retrieval_layers = ["core", "preference", "relationship", "project", "boundary"]
 max_injected_memory_chars = 1200
 
-[llm.roles]
-# Optional. Omit to fall back to the minor role.
-# memory_capture = "my-configured-model"
+# In the base deployment, set memory_capture = "chat" to enable inference.
+# Omission skips automatic inference.
 ```
 
 Sensitive chat-derived memories are blocked before storage. Credentials,

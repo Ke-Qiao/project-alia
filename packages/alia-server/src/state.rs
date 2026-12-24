@@ -23,6 +23,7 @@ pub struct AppState {
     pub execution: Arc<crate::modules::execution::ExecutionService>,
     pub embodiment: Arc<crate::modules::embodiment::operations::EmbodimentService>,
     pub delivery: Arc<crate::modules::delivery::DeliveryService>,
+    pub web_input: tokio::sync::mpsc::Sender<crate::modules::interaction::web::WebInput>,
     pub voice_input: crate::modules::interaction::voice_input::VoiceInputHandle,
     pub voice_initiatives: crate::modules::interaction::initiative::VoiceInitiativeHandle,
     pub interaction_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,

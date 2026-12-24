@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::modules::memory::context::ContextPolicy;
 
-/// Map only policy-bearing settings. Other provider settings retain their own
+/// Map only policy-bearing settings. Other runtime settings retain their own
 /// lifecycle; a PATCH must not replace unrelated policy with stale RAM values.
 const FIELDS: &[(&str, &str)] = &[
     ("core.policies.memory.enabled", "memory_enabled"),
@@ -86,7 +86,7 @@ pub fn patched(
 ) -> anyhow::Result<ContextPolicy> {
     anyhow::ensure!(
         !updates.contains_key("core.policies.memory.active_embedding_profile"),
-        "active Memory embedding profile is read-only; update the embedding model, dimensions or endpoint instead"
+        "active Memory embedding profile is managed by the deployment"
     );
     let mut value = serde_json::to_value(current)?;
     for (setting, field) in FIELDS {

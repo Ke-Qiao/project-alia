@@ -55,14 +55,7 @@ setup publication protocol.
 config/
   server.toml
   server.d/
-    providers/
-      openai.toml
-      anthropic.toml
-      gemini.toml
-      whisper_cpp.toml
-      gpt_sovits.toml
     policies/
-      routing.toml
       conversation.toml
       cache.toml
       memory.toml
@@ -88,13 +81,44 @@ Keep these in `server.toml`:
 - server bind address, port, and basic logging
 - database connection and auth key material paths
 - channel topology in `[[channels]]`
-- non-LLM module selection in `[modules]`
-- LLM role binding in `[llm.roles]`, including optional memory-capture and
-  sentence-expression roles
+- agent runner selection in `[modules]`
+- one complete `[deployment]` with explicit provider and profile maps
 
-Do not bury LLM role binding inside provider fragments. Provider fragments
-configure external service connections; `profiles/llm.toml` chooses concrete
-models and inference parameters.
+## Model deployment
+
+Start from [the base example](../../../config/server.example.toml) in a fresh directory with a fresh PostgreSQL database. Set the database, authentication and available local endpoint before starting. For a Web-only instance, omit the embedded channel and disable discovery. A credential-free endpoint must be on loopback. Other endpoints require HTTPS and a named `ALIA_MODEL_*` environment variable. The file and API carry only that reference. Each client checks its own credential before sending.
+
+An active administrator reads `GET /api/v1/deployment`. The response gives `committed_version`, `active_version`, the running conversation generation, the validated deployment and the most recent publication failure. To change model assignments, use **Settings → 模型部署** or send `PUT /api/v1/deployment` with the current `expected_version` and the complete `deployment` object with its version increased by one. The Web editor changes existing profiles and task assignments. Use the API to declare new providers. A stale edit returns 409. Refresh before editing again.
+
+Each admitted conversation keeps one strong reference through skill selection, generation, streaming and every tool continuation. A new version changes subsequent admissions. A failed write is reconciled against the base file before admission reopens. If readback cannot establish the committed version, stop and recover from that file before restarting. Keep device workers and vector projections drained when replacing those services. An online edit that would replace those ports is rejected. On restart the policy store binds both vector uses to the declared descriptor in one transaction.
+
+A retry with the same deployment also checks the committed file. If a different publisher has already advanced it, the server reconciles the newer version and returns 409. A validation error after graph publication is visible in `last_failure` without publishing the rejected candidate.
+
+The Web message handler and its worker share a 120-second deadline, including queue time. On a 503, check conversation history before retrying. The first response checks media grants against the target selected at admission. A retry checks the current deployment. If an earlier reference becomes invalid after a switch, review the new destination before uploading again. Revocation still blocks the original request.
+
+| Task | Trigger | When omitted |
+| --- | --- | --- |
+| `conversation` | Web, CLI or admitted device input | Required |
+| `memory_capture` | Eligible completed turns with automatic capture allowed | Skip inference |
+| `maintenance` | Extraction and consolidation phases | Skip inference |
+| `insights` | Reflection and habit detection | Skip inference |
+| `cache_review` | Pending entries during consolidation or reflection | Remain pending |
+| `embedding` | Authorized memory, cache, tool index and rebuild operations | Skip vectors |
+| `easy_turn.enabled`, `stt`, `tts` | Turn detection, explicit transcription, playback | Unavailable |
+| `live` | Explicit manual device activity and native audio | Live admission disabled |
+
+A task may name the same profile as another task. Permissions and the user's current context are checked independently. The adapter accepts only declared combinations. Use `["text"]` for a text-only endpoint. Add `text_stream` or `text_tools` only for verified modes. See [model services](../../../docs/operations/model-services.md#server-llm) for native parts.
+
+For a verified Gemini generateContent endpoint and model, `multimodal`
+permits a device WAV. Whole DOCX and ODT inputs also require the separately verified
+`office_documents` combination. Authorize streaming and tools separately with
+`multimodal_stream` and `multimodal_tools`. Add `device_audio_transcript` only
+when the detector transcript is also authorized and required. A missing
+transcript then rejects that request before upload. The per-turn adapter
+requests text output. To speak the reply on a voice channel, explicitly select
+`tts = "gpt_sovits"` under `[deployment]`, configure the service and use a graph with a TTS node.
+See the [graph editor and recovery guide](../../../docs/operations/graph-workbench.md). Native
+audio replies and simultaneous captions are unavailable on this adapter.
 
 Core server services are not configurable slots. The server always owns one
 tool registry, skill registry, rule engine, scheduler, settings registry, sensor
@@ -105,12 +129,8 @@ pipeline. Plugins extend these services through their registries.
 
 Use fragments for implementation details:
 
-- `providers/*.toml`: OpenAI-compatible, Anthropic, Gemini, whisper.cpp, GPT-SoVITS
-- `profiles/llm.toml`: named chat and embedding model profiles
-- `policies/*.toml`: routing, conversation, cache,
-  memory, affect, regulation, expression, insights, rules, scheduler, tools
-- `profiles/*.toml`: LLM profiles, voice profile, expression styles, and TTS reference
-  parameters
+- `policies/*.toml` for conversation, cache, memory, affect, regulation, expression, insights, rules, scheduler and tools
+- `profiles/*.toml` for voice, expression styles and TTS references
 - `resources/*.toml`: directories, runtime roots, model/service resource paths,
   and resource policy lists such as cache exclusion keywords
 - `plugins/*.toml`: plugin configuration, including MCP services and the WASM package directory
@@ -120,10 +140,23 @@ Relative paths are resolved from the base config file directory.
 ## Voice Input
 
 VoiceSession v2 is the sole embedded voice ingress. Configure
-`[providers.easy_turn]` on the server for continuous turn inference; the
+`[deployment.easy_turn]` on the server for continuous turn inference; the
 provider remains disabled until explicitly enabled. Embedded supplies ordered
 mono 16 kHz capture and VAD evidence. The old utterance upload, local STT
 correction role/policy, and channel interrupt flags have been removed.
+
+For manual Live, enable the commented `[deployment.live]` and
+`[deployment.providers.live]` sections in [the example](../../../config/server.example.toml).
+Set `combination = "manual_av_image_text_audio"` only for a verified model
+with manual commit, live audio, camera frames, independent images and text,
+and native audio response. Speech translation is unsupported.
+Use a dedicated Gemini origin without a path, query, user info or health probe.
+Use HTTPS and the name of an environment variable for the API key. The client
+uses the sensitive `x-goog-api-key` header. Only an isolated loopback origin
+may use HTTP with an empty reference. Leave `tools = false` unless authorized
+blocking tools are required. A separate ordinary conversation binding is still
+required. A Live turn selects no Easy-Turn, independent STT or TTS port.
+See the [event and resource contract](../../../docs/architecture/voice-pipeline.md#manual-gemini-live).
 
 Live voice cancellation is owned by the session token, and output Hold/Resume
 uses the registered Playback v3 control contract. Existing duplex/companion
@@ -156,12 +189,12 @@ Explicitly requested keys are applied and saved again even when `changed` is
 empty. A module apply failure does not prevent saving the desired settings.
 
 For a non-policy update, the server rechecks that the caller is still an active
-administrator after the update gate, policy read, and embedding previews, before
+administrator after the update gate and policy read, before
 changing desired settings or applying modules. Demotion, deactivation, or deletion
 observed at this admission point returns 403; a failed or timed-out authorization
 query returns a redacted 503 after at most two seconds of query waiting. These
 rejections do not apply or save the requested settings. The existing SQL policy
-read may independently expire a timed pause. Policy and embedding changes retain
+read may independently expire a timed pause. Policy changes retain
 their transaction-local actor check and version comparison. Admission is not
 continuous revocation: later demotion does not roll back an already admitted
 update. Every explicit retry is a new request and must pass authorization again.
@@ -182,19 +215,14 @@ retains its existing response fields, and never writes a second file projection.
 Authenticated privacy reads remain available and report the committed policy,
 including changes made by another server instance.
 
-Hot-updatable areas include many provider parameters and pipeline policies:
-
-- LLM provider endpoints, model profile names, and timeouts
-- STT/TTS endpoints and timeouts
-- voice profile fields
-- routing, affect, regulation, expression, cache, memory retrieval, and tool policies
+Conversation model publication uses the dedicated deployment API. Ordinary settings may change supported conversation, affect, regulation, expression, cache, memory and tool policies. Configuration fragments and settings cannot replace a model binding.
 
 Restart is expected for:
 
 - server host/port boot behavior
 - database connection settings
 - auth secrets and server key material
-- non-LLM adapter selection in `[modules]` and LLM role binding in `[llm.roles]`
+- runner selection in `[modules]`, speech services, turn detection and vector space
 - channel topology changes requiring adapter construction
 
 ## LAN Discovery

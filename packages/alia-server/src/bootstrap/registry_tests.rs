@@ -75,13 +75,13 @@ fn assert_degraded(health: &ModuleHealth, expected: &str) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn aliases_share_one_probe_but_same_names_do_not_merge_distinct_instances() {
+async fn tasks_share_one_probe_but_same_names_do_not_merge_distinct_instances() {
     let counts = Arc::new(Counts::default());
     let shared = Arc::new(Probe::new(
         &counts,
         Behavior::FinishAfter(Duration::ZERO, ModuleHealth::Healthy),
     ));
-    let alias = shared.clone();
+    let reused = shared.clone();
     let different = Probe::new(
         &counts,
         Behavior::FinishAfter(
@@ -91,18 +91,21 @@ async fn aliases_share_one_probe_but_same_names_do_not_merge_distinct_instances(
     );
     let panic = Probe::new(&counts, Behavior::Panic);
     let modules: Vec<(&str, &dyn ModuleLifecycle)> = vec![
-        ("llm.minor", shared.as_ref()),
-        ("llm.major", alias.as_ref()),
-        ("llm.memory_capture", &different),
+        ("model.conversation", shared.as_ref()),
+        ("model.insights", reused.as_ref()),
+        ("model.memory_capture", &different),
         ("stt", &panic),
     ];
     let result = aggregate_health(&modules, &Mutex::new(()), &CancellationToken::new()).await;
     assert_eq!(result.len(), 4);
     assert_eq!(shared.calls.load(Ordering::SeqCst), 1);
     assert_eq!(different.calls.load(Ordering::SeqCst), 1);
-    assert!(matches!(result["llm.minor"], ModuleHealth::Healthy));
-    assert!(matches!(result["llm.major"], ModuleHealth::Healthy));
-    assert_degraded(&result["llm.memory_capture"], "distinct instance");
+    assert!(matches!(
+        result["model.conversation"],
+        ModuleHealth::Healthy
+    ));
+    assert!(matches!(result["model.insights"], ModuleHealth::Healthy));
+    assert_degraded(&result["model.memory_capture"], "distinct instance");
     assert!(
         matches!(&result["stt"], ModuleHealth::Unhealthy(message) if message == "health check panicked")
     );
@@ -192,7 +195,8 @@ async fn concurrency_limit_also_bounds_queued_checks_by_the_original_deadline() 
 async fn busy_requests_do_not_queue_and_dropped_callers_release_admission() {
     let counts = Arc::new(Counts::default());
     let probe = Probe::new(&counts, Behavior::Hold);
-    let modules: Vec<(&str, &dyn ModuleLifecycle)> = vec![("minor", &probe), ("major", &probe)];
+    let modules: Vec<(&str, &dyn ModuleLifecycle)> =
+        vec![("conversation", &probe), ("maintenance", &probe)];
     let gate = Mutex::new(());
     let cancel = CancellationToken::new();
     let mut first = Box::pin(aggregate_health(&modules, &gate, &cancel));

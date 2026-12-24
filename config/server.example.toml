@@ -6,11 +6,11 @@
 #   3. ~/.config/alia/server.toml  (XDG / macOS Library)
 #   4. /etc/alia/server.toml
 #
-# This base file owns instance-level settings and LLM role binding.
+# This base file owns instance settings and the entire model deployment.
 # Implementation details live in ./server.example.d/**/*.toml and are
 # deep-merged in sorted order. For a runtime config named server.toml,
 # fragments live in ./server.d/**/*.toml. Prefer semantic folders such as
-# providers/, policies/, profiles/, resources/, and future plugins/.
+# policies/, profiles/, resources/, and future plugins/.
 # Relative paths are resolved from the base config file's directory, NOT the
 # working directory.
 # ─────────────────────────────────────────────────────────────────────
@@ -74,20 +74,98 @@ reconnect_max_backoff_sec = 60
 grpc_timeout_sec = 10
 
 [modules]
-stt = "whisper_cpp"
-tts = "gpt_sovits"
+harness = "rig"
 
-[llm.roles]
-# Set to "jev" only after configuring the isolated decision endpoint and credential.
-# "legacy" is an explicit, persistable return to the existing minor classifier.
-routing = "legacy"
-minor = "minor"
-major = "major"
-default = "major"
-embedding = "embedding"
-# Optional dedicated LLM for selective memory capture. Omit to fall back to the
-# configured minor LLM.
-# memory_capture = "memory_capture"
-# Optional dedicated LLM for sentence-level TTS expression judgement. Omit to
-# use deterministic expression rules only.
-sentence_expression = "sentence_expression"
+# Keep this entire section in the base file. A deployment update replaces
+# it in one commit. Each optional assignment below is independent.
+[deployment]
+version = 1
+conversation = "chat"
+# memory_capture = "chat"
+# maintenance = "chat"
+# insights = "chat"
+# cache_review = "chat"
+# embedding = "vectors"
+# stt = "whisper_cpp"
+# Enable TTS only with a declared default voice and a preloaded service.
+# tts = "gpt_sovits"
+
+# Optional, independent Live transport for an explicitly opted-in device.
+# It never opens a camera or grants microphone access. Use the API origin only.
+# [deployment.live]
+# provider = "live"
+# model = "gemini-4-live"
+# combination = "manual_av_image_text_audio"
+# tools = false
+# [deployment.providers.live]
+# type = "gemini"
+# base_url = "https://generativelanguage.googleapis.com"
+# credential_env = "ALIA_MODEL_LIVE"
+
+# Run a compatible service locally and set its exact model ID below.
+# For authenticated endpoints use an environment name such as
+# "ALIA_MODEL_CHAT_TOKEN". Never put the credential itself in the file.
+[deployment.providers.local]
+type = "openai"
+base_url = "http://127.0.0.1:1234/v1"
+api_family = "chat_completions"
+credential_env = ""
+
+[deployment.profiles.chat]
+provider = "local"
+model = "qwen2.5-7b-instruct"
+kind = "chat"
+# Only a verified Gemini profile can enable device WAV via "multimodal".
+# Verify "multimodal_stream" and "multimodal_tools" separately.
+# "device_audio_transcript" also requires and sends detector text.
+# "office_documents" requires "multimodal" plus separate verification of
+# whole DOCX and ODT inputs. Never assume support from PDF alone.
+# Select tts above for synthesized speech. The model returns text.
+combinations = ["text", "text_stream", "text_tools"]
+
+[deployment.profiles.chat.request]
+max_output_tokens = 4096
+temperature = 0.7
+
+# To use vectors, also uncomment the embedding assignment above.
+# [deployment.profiles.vectors]
+# provider = "local"
+# model = "text-embedding-3-small"
+# kind = "embedding"
+# dimensions = 1536
+# combinations = []
+
+[deployment.easy_turn]
+# Start the pinned Easy-Turn service on the server machine before enabling full-duplex input.
+enabled = false
+endpoint = "http://127.0.0.1:8091"
+timeout_ms = 5000
+max_concurrency = 1
+
+[deployment.whisper_cpp]
+endpoint = "http://localhost:8080"
+# Informational: whisper.cpp chooses the model when whisper-server starts.
+model = "large-v3"
+request_timeout_sec = 30
+
+[deployment.gpt_sovits]
+endpoint = "http://localhost:9880/tts"
+request_timeout_sec = 60
+stream_idle_timeout_sec = 10
+
+# Provider-side prosody limits. Expression styles map to GPT-SoVITS generation
+# params. Pitch fallback rewrites the WAV sample-rate header, which changes
+# duration as well as pitch; keep it off unless the deployment accepts that
+# synchronization tradeoff or replaces it with provider/DSP pitch control.
+min_speed_factor = 0.85
+max_speed_factor = 1.15
+min_temperature = 0.75
+max_temperature = 1.25
+min_top_p = 0.82
+max_top_p = 1.0
+min_repetition_penalty = 1.05
+max_repetition_penalty = 1.55
+min_fragment_interval = 0.12
+max_fragment_interval = 0.75
+max_pitch_shift_semitones = 2.0
+sample_rate_pitch_fallback_enabled = false

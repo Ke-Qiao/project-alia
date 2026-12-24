@@ -470,6 +470,8 @@ async fn official_audio(fixture: Fixture) {
             software_hold: true,
             max_hold_ms: NEGOTIATED_HOLD_MS,
             initiative_admission: false,
+            dialogue_tasks: false,
+            live: false,
             initiative_capture_gate_version: 0,
             device_boot_id: boot.to_string(),
             channel_id: CHANNEL.into(),
@@ -582,7 +584,7 @@ async fn official_audio(fixture: Fixture) {
             assert_eq!(input.generation_epoch, 2);
             assert_eq!(input.channel_id, CHANNEL);
             assert_eq!(input.user_id, fixture.user.to_string());
-            assert_eq!(input.transcript, evidence.transcript.trim());
+            assert!(input.transcript == evidence.transcript.trim());
             let response = canonical_response(&fixture, &delivery, &input).await;
             let producer = &input.output.as_ref().unwrap().producer;
             producer.bind(response.clone()).await.unwrap();

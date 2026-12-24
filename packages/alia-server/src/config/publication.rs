@@ -8,7 +8,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::ServerConfig;
+use super::{DeploymentConfig, ServerConfig};
+use crate::deployment::{GraphDraft, GraphPublication, PublishError};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +83,11 @@ impl PendingPublication {
     }
 
     pub(crate) fn retry(&self) -> Result<PathBuf> {
+        let _guard = writer_lock(&self.destination).map_err(|error| self.with_error(error))?;
+        self.retry_locked()
+    }
+
+    fn retry_locked(&self) -> Result<PathBuf> {
         complete(&self.destination, &self.descriptor, false)
             .map_err(|error| self.with_error(error))?;
         Ok(self.target.clone())
@@ -113,17 +119,218 @@ pub(crate) fn recover(target: &Path) -> Result<()> {
     if !entry_exists(&marker)? {
         return Ok(());
     }
-    let descriptor = read_descriptor(&destination)?;
+    let _guard = writer_lock(&destination)?;
+    recover_locked(&destination)
+}
+
+fn recover_locked(destination: &Path) -> Result<()> {
+    if !entry_exists(&marker_path(destination))? {
+        return Ok(());
+    }
+    let descriptor = read_descriptor(destination)?;
     let pending = PendingPublication {
-        target: target.to_path_buf(),
-        destination,
+        target: destination.to_path_buf(),
+        destination: destination.to_path_buf(),
         descriptor,
         reason: String::new(),
     };
-    pending.retry().map(|_| ())
+    pending.retry_locked().map(|_| ())
+}
+
+// The base inode changes on rename. Its parent is stable across publication,
+// retries, recovery and symlink aliases. Use the same lock for all four.
+fn writer_lock(destination: &Path) -> Result<File> {
+    let directory = File::open(parent(destination))?;
+    directory
+        .lock()
+        .context("locking the configuration directory")?;
+    Ok(directory)
+}
+
+/// Publish a complete successor of the expected durable version. A retry of
+/// identical content is idempotent, even if the caller lost the first reply.
+pub fn commit_deployment(path: &Path, expected: u64, candidate: &DeploymentConfig) -> Result<()> {
+    ensure!(
+        candidate.publication.is_none(),
+        "graphs require a preview and deployment manager"
+    );
+    commit_version(path, expected, candidate, None)
+}
+
+pub(crate) fn commit_bound(
+    path: &Path,
+    expected: u64,
+    candidate: &DeploymentConfig,
+    current: &DeploymentConfig,
+    draft: Option<&GraphDraft>,
+) -> Result<()> {
+    commit_version(path, expected, candidate, Some((current, draft)))
+}
+
+fn commit_version(
+    path: &Path,
+    expected: u64,
+    candidate: &DeploymentConfig,
+    basis: Option<(&DeploymentConfig, Option<&GraphDraft>)>,
+) -> Result<()> {
+    candidate.validate()?;
+    ensure!(
+        expected.checked_add(1) == Some(candidate.version),
+        "deployment.version must increment by one"
+    );
+    let target = destination(path)?;
+    let _guard = writer_lock(&target)?;
+    recover_locked(&target)?;
+
+    let original = fs::read_to_string(&target)?;
+    let current = ServerConfig::load_candidate(&target, &original)?;
+    // Graph publications require exactly one winner, even for identical
+    // previews submitted to two independent processes. Only P0 supports retries.
+    if current.deployment == *candidate && !matches!(basis, Some((_, Some(_)))) {
+        return Ok(());
+    }
+    if let Some((active, draft)) = basis {
+        if active != &current.deployment {
+            return Err(PublishError::Conflict.into());
+        }
+        if let Some(draft) = draft {
+            check_draft_locked(&target, active, draft)?;
+        }
+    } else {
+        ensure!(
+            current.deployment.publication.is_none(),
+            "published graphs require the deployment manager"
+        );
+    }
+    ensure!(
+        current.deployment.version == expected,
+        "deployment.version conflict: expected {expected}, found {}",
+        current.deployment.version
+    );
+    let mut document = original.parse::<toml_edit::DocumentMut>()?;
+    let deployment = toml::to_string(candidate)?.parse::<toml_edit::DocumentMut>()?;
+    document["deployment"] = toml_edit::Item::Table(deployment.into_table());
+    let next = document.to_string();
+    ensure!(
+        ServerConfig::load_candidate(&target, &next)?.deployment == *candidate,
+        "deployment cannot round-trip through the base file"
+    );
+    save_locked(&target, &next, true, None).map(|_| ())
+}
+
+// The draft has no runtime authority. Atomic rename protects an incomplete
+// edit without rewriting the deployment or advancing its generation. A
+// publication consumes it by advancing the revision in the *same* base-file
+// record as the plan. An interrupted publish therefore has only two states.
+fn draft_file(target: &Path) -> Result<PathBuf> {
+    Ok(parent(target).join(format!(".{}.graph-draft.json", filename(target)?)))
+}
+
+fn read_draft(target: &Path) -> Result<Option<GraphDraft>> {
+    let path = draft_file(target)?;
+    if !entry_exists(&path)? {
+        return Ok(None);
+    }
+    let metadata = fs::symlink_metadata(&path)?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= 1024 * 1024,
+        "invalid graph draft file"
+    );
+    let draft: GraphDraft = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!(
+        crate::graph::validate_draft(&draft.graph, &draft.layout).is_ok(),
+        "invalid graph draft"
+    );
+    Ok(Some(draft))
+}
+
+pub(crate) fn graph_draft(path: &Path, graphs: &GraphPublication) -> Result<GraphDraft> {
+    if path.as_os_str().is_empty() {
+        return Ok(graphs.draft());
+    }
+    Ok(read_draft(&destination(path)?)?
+        .filter(|d| d.revision > graphs.revision)
+        .unwrap_or_else(|| graphs.draft()))
+}
+
+fn check_draft_locked(
+    target: &Path,
+    active: &DeploymentConfig,
+    expected: &GraphDraft,
+) -> Result<()> {
+    let consumed = active.publication.as_ref().map_or(0, |p| p.revision);
+    let stored = read_draft(target)?.filter(|d| d.revision > consumed);
+    if stored
+        .as_ref()
+        .map_or(expected.revision != consumed, |d| d != expected)
+    {
+        return Err(PublishError::Conflict.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn save_graph_draft(
+    path: &Path,
+    active: &DeploymentConfig,
+    draft: &GraphDraft,
+    next: &GraphDraft,
+) -> Result<()> {
+    ensure!(
+        draft.revision.checked_add(1) == Some(next.revision) && next.revision < i64::MAX as u64,
+        "graph draft revision out of bounds"
+    );
+    let target = destination(path)?;
+    let _guard = writer_lock(&target)?;
+    recover_locked(&target)?;
+    let current = ServerConfig::load_candidate(&target, &fs::read_to_string(&target)?)?;
+    if &current.deployment != active {
+        return Err(PublishError::Conflict.into());
+    }
+    check_draft_locked(&target, active, draft)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent(&target))?;
+    serde_json::to_writer(&mut file, next)?;
+    file.as_file().sync_all()?;
+    file.persist(draft_file(&target)?)?;
+    sync_ancestors(&target)
 }
 
 pub(crate) fn save(
+    target: &Path,
+    content: &str,
+    replace: bool,
+    fragments: Option<&[(&str, &str)]>,
+) -> Result<PathBuf> {
+    let initial_destination = destination(target)?;
+    // A malformed first-install request must not create directories. Check
+    // transport features and credentials before creating a recoverable intent.
+    let was_pending = has_pending(&initial_destination);
+    if !was_pending {
+        let config = validate_input(&initial_destination, content, fragments)?;
+        crate::deployment::preflight(&config)?;
+    }
+    if !parent(&initial_destination).exists() {
+        fs::create_dir_all(parent(&initial_destination))?;
+    }
+    let _guard = writer_lock(&initial_destination)?;
+    if was_pending && !has_pending(&initial_destination) {
+        anyhow::bail!("pending configuration was recovered concurrently, recheck the target");
+    }
+    // Local setup can never replace a deployed model outside the version gate.
+    if replace && initial_destination.exists() && !has_pending(&initial_destination) {
+        let proposed = ServerConfig::load_candidate(&initial_destination, content)?;
+        let current = ServerConfig::load_candidate(
+            &initial_destination,
+            &fs::read_to_string(&initial_destination)?,
+        )?;
+        ensure!(
+            current.deployment == proposed.deployment,
+            "deployment already exists, use an authorized deployment update"
+        );
+    }
+    save_locked(target, content, replace, fragments)
+}
+
+fn save_locked(
     target: &Path,
     content: &str,
     replace: bool,
@@ -143,7 +350,7 @@ pub(crate) fn save(
                 "a different configuration publication is pending recovery"
             )));
         }
-        return pending.retry();
+        return pending.retry_locked();
     }
     ensure!(
         replace || !entry_exists(&initial_destination)?,
@@ -164,8 +371,6 @@ pub(crate) fn save(
     }
     validate_input(&initial_destination, content, fragments)?;
 
-    // Validation precedes mkdir; malformed HTTP requests leave no new directories.
-    fs::create_dir_all(parent(&initial_destination))?;
     let destination = destination(target)?;
     let fragment_dir = destination.with_extension("d");
     let candidate = parent(&destination).join(format!(".alia-setup-{}.tmp", uuid::Uuid::new_v4()));
@@ -193,7 +398,7 @@ pub(crate) fn save(
         sync_fragments(&destination, &manifest)?;
         sync_ancestors(&destination)?;
         // Validate the actual layout as well as the in-memory CLI template.
-        ServerConfig::load_candidate(&destination, content)?.validate_llm_roles()?;
+        ServerConfig::load_candidate(&destination, content)?;
         Ok(Descriptor {
             version: 1,
             target: filename(&destination)?.to_string(),
@@ -249,9 +454,9 @@ fn validate_input(
     destination: &Path,
     content: &str,
     fragments: Option<&[(&str, &str)]>,
-) -> Result<()> {
+) -> Result<ServerConfig> {
     if let Some(fragments) = fragments {
-        let mut value = toml::from_str(content)?;
+        let mut value = super::parse_toml(content)?;
         let mut fragments = fragments.to_vec();
         fragments.sort_by_key(|(name, _)| *name);
         for (name, content) in fragments {
@@ -259,14 +464,17 @@ fn validate_input(
                 safe_relative(Path::new(name)),
                 "invalid example fragment path"
             );
-            super::merge_toml_values(&mut value, toml::from_str(content)?);
+            let fragment: toml::Value = super::parse_toml(content)?;
+            ensure!(
+                fragment.get("deployment").is_none(),
+                "deployment cannot be set in fragment {name}"
+            );
+            super::merge_toml_values(&mut value, fragment);
         }
-        ServerConfig::from_merged_content(destination, &toml::to_string(&value)?)?
-            .validate_llm_roles()?;
+        ServerConfig::from_merged_content(destination, &toml::to_string(&value)?)
     } else {
-        ServerConfig::load_candidate(destination, content)?.validate_llm_roles()?;
+        ServerConfig::load_candidate(destination, content)
     }
-    Ok(())
 }
 
 fn complete(destination: &Path, descriptor: &Descriptor, prepared: bool) -> Result<()> {
@@ -310,7 +518,7 @@ fn complete(destination: &Path, descriptor: &Descriptor, prepared: bool) -> Resu
         &candidate
     };
     let content = fs::read_to_string(content_path)?;
-    ServerConfig::load_candidate(destination, &content)?.validate_llm_roles()?;
+    ServerConfig::load_candidate(destination, &content)?;
     if !prepared {
         sync_file(destination, content_path, &File::open(content_path)?)?;
         sync_fragments(destination, &descriptor.fragments)?;

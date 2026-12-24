@@ -196,3 +196,44 @@ pub enum DeliveryError {
 }
 
 pub type DeliveryResult<T> = Result<T, DeliveryError>;
+
+/// Playback facts belong to one canonical response on one device generation.
+/// Even a valid receipt from a different output cannot release a motion.
+pub(crate) struct PlaybackEvidence<'a> {
+    pub owner: Uuid,
+    pub response: Uuid,
+    pub scope: alia_core::delivery::VoiceScope,
+    pub records: &'a [DeliveryRecord],
+}
+
+impl PlaybackEvidence<'_> {
+    pub(crate) fn completed(&self) -> bool {
+        let mut any = false;
+        for d in self
+            .records
+            .iter()
+            .filter(|d| d.media_kind == DeliveryMedium::Audio)
+        {
+            let Some(p) = &d.progress else { return false };
+            if d.owner_id != self.owner
+                || d.response_id != self.response
+                || p.identity.scope != self.scope
+                || d.identity != Some(p.identity)
+                || d.cancel_requested
+                || d.status != DeliveryStatus::Completed
+                || !p.presentation_finished()
+                || p.validate(None, d.offered_frames).is_err()
+                || d.offered_frames != p.accepted_source_frames
+                || d.accepted_frames != p.accepted_source_frames
+                || d.presented_frames != p.presented_source_frames
+                || d.submitted_frames != p.submitted_source_frames
+                || !d.end_accepted
+                || d.receipt_sequence != p.receipt_sequence
+            {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
+}

@@ -28,9 +28,15 @@ fn test_seed_data() {
 fn test_seed_data_uses_skill_preferred_tools() {
     let bindings = builtin_skill_preferred_tools();
     assert_eq!(bindings.len(), 7);
-    assert!(bindings.iter().any(|(skill, tools)| {
-        *skill == "device_status" && tools == &["sensor_read", "sensor_list"]
-    }));
+    let mut expected = vec!["sensor_read", "sensor_list"];
+    if cfg!(feature = "channel-embedded") {
+        expected.insert(0, "device_posture_read");
+    }
+    let mut status = bindings
+        .iter()
+        .filter(|(skill, _)| *skill == "device_status");
+    assert_eq!(status.next().unwrap().1, expected.as_slice());
+    assert!(status.next().is_none(), "duplicate device status skill");
     assert!(bindings.iter().any(|(skill, tools)| {
         *skill == "embedded_volume_control" && tools == &["embedded_volume_control"]
     }));

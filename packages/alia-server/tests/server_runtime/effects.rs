@@ -5,18 +5,25 @@ use sea_orm::{DatabaseBackend, Statement};
 use serde_json::{Value, json};
 
 fn entry(revision: &str, calls: Arc<AtomicUsize>) -> Arc<ToolEntry> {
-    let tool = rig_core::tool::DynamicTool::new_with_context(
-        rig_core::message::ToolName::new("recovery_echo").unwrap(),
+    let tool = alia_server::providers::adapter::DynamicTool::new(
+        "recovery_echo",
         "Receipt recovery fixture",
         json!({"type":"object"}),
         move |_, arguments| {
             let calls = calls.clone();
             Box::pin(async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok(rig_core::tool::ToolOutput::json(arguments))
+                Ok(alia_server::providers::adapter::ToolResult {
+                    presentation: None,
+                    call_id: String::new(),
+                    success: true,
+                    output: arguments,
+                    display: None,
+                })
             })
         },
-    );
+    )
+    .unwrap();
     ToolEntry::dynamic(tool, "mcp:recovery", revision, true, None, Value::Null).unwrap()
 }
 

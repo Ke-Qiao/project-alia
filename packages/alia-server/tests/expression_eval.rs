@@ -154,7 +154,7 @@ async fn planner_respects_tts_capability_limits_before_synthesis() {
     let plan = runtime
         .plan(ExpressionInput {
             response_text: "Great, I can help with that.".to_string(),
-            route: Some("minor_llm".to_string()),
+            route: Some("conversation".to_string()),
             channel_id: "cli".to_string(),
             user_id: "user".to_string(),
             dialogue_act: "celebrate".to_string(),
@@ -223,7 +223,7 @@ async fn planner_uses_memory_boundaries_to_reduce_motion_intensity() {
     let plan = runtime
         .plan(ExpressionInput {
             response_text: "Great, it is complete.".to_string(),
-            route: Some("minor_llm".to_string()),
+            route: Some("conversation".to_string()),
             channel_id: "cli".to_string(),
             user_id: "user".to_string(),
             dialogue_act: "celebrate".to_string(),
@@ -273,7 +273,7 @@ fn sentence_input(text: &str) -> ExpressionInput {
     constraints.allow_playful = true;
     ExpressionInput {
         response_text: text.to_string(),
-        route: Some("minor_llm".to_string()),
+        route: Some("conversation".to_string()),
         channel_id: "cli".to_string(),
         user_id: "user".to_string(),
         dialogue_act: "explain".to_string(),

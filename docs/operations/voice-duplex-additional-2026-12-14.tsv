@@ -1,0 +1,53 @@
+样本	音色	原句	检查项	变化	升级前结果	升级后结果	升级前达标	升级后达标	升级前判句/转写/控制	升级后判句/转写/控制	升级后澄清	输入帧SHA256
+z01	Meijia	我听着	附和不打断	均达标	保持原状	保持原状	1	1	Incomplete/我听着/Unchanged	Complete/我听着/Unchanged → Incomplete/我听着/Unchanged		20f3831e3d72c73b74f85bd99fd96fce36dd9c701f968b07e692b9152b5434ad
+z01	Tingting	我听着	附和不打断	均达标	保持原状	保持原状	1	1	Incomplete/我听着/Unchanged	Complete/我听着/Unchanged → Incomplete/我听着/Unchanged		3fb476a38e4917eb77878434cc7455fcc304c25086fe6361ce58950625e433d9
+z02	Meijia	嗯嗯，好	附和不打断	均达标	保持原状	保持原状	1	1	Incomplete/喂喂好/Unchanged	Backchannel/嗯嗯好/Unchanged		2d663fce416a8c8be96edb1f382cd93e1115a431bef6452ecb210f7ac6b3708d
+z02	Tingting	嗯嗯，好	附和不打断	均达标	保持原状	保持原状	1	1	Incomplete/嗯嗯好/Unchanged	Backchannel/嗯嗯好/Unchanged		90167fbeb112ef30a802aa4a30a9fcab9666c762227b6508fb6495cb3c057db8
+z03	Meijia	对，就是这样	附和不打断	均达标	保持原状	保持原状	1	1	Backchannel/对就是这样/Unchanged	Complete/对就是这样/Unchanged		b251e777982b22be5ea7525572d8ce0896661c58ab40c7a1050e7e68c851fb05
+z03	Tingting	对，就是这样	附和不打断	均达标	保持原状	保持原状	1	1	Backchannel/对就是这样/Unchanged	Backchannel/对就是这样/Unchanged		d7761003b8c7961b11cb26d38321aa6fc534694957b7e00b58101941c728661e
+z04	Meijia	请等一下	暂等	均达标	明确等待	明确等待	1	1	Wait/请等一下/PauseRequested	Wait/请等一下/PauseRequested		bedb702d19fd4176e9e51f68808b5c649aeee0c359410f0610f3cea986f5fb0c
+z04	Tingting	请等一下	暂等	均达标	明确等待	明确等待	1	1	Wait/请等一下/PauseRequested	Wait/请等一下/PauseRequested		f8ef341544f2b755a06c91b722ab4f0fcdb206e4ac54b8f9bf53ea4bed6cad84
+z05	Meijia	暂停一下	暂等	均达标	明确等待	明确等待	1	1	Wait/暂停一下/PauseRequested	Wait/暂停一下/PauseRequested		ef28fe5a9aced13730c65911fdef2d360dc9e669f568d82f94c2786d3bb6f8af
+z05	Tingting	暂停一下	暂等	均达标	明确等待	明确等待	1	1	Wait/暂停一下/PauseRequested	Wait/暂停一下/PauseRequested		a0c890522df362b7dc99f81080b1ef92a6a18cde349b33ea134a0da0b169f84c
+z06	Meijia	稍微等一下	暂等	改善	保持原状	明确等待	0	1	Incomplete/稍微等一下/Unchanged	Wait/稍微等一下/PauseRequested		8f773adf2152fca4dada046333cf18a01ba45c34bcfcf882cada142186e04fc1
+z06	Tingting	稍微等一下	暂等	改善	保持原状	明确等待	0	1	Incomplete/稍微等一下/Unchanged	Wait/稍微等一下/PauseRequested		6bd5f51b5c772ccfa609bbc4582dcc8ad0b3f4eaed698416a569d5fc43b589ca
+z07	Meijia	请别说了	结束原回答	改善	明确等待	已结束原回答	0	1	Wait/请别说了/PauseRequested	Wait/请别说了/Cancelled		a1a94348ad189cf850d3bb11c05be4bed21658f33d27ff5c19f551f40d7f7242
+z07	Tingting	请别说了	结束原回答	改善	明确等待	已结束原回答	0	1	Wait/请别说了/PauseRequested	Wait/请别说了/Cancelled		20dce02dd0cee84dae16c359dc11e2d648ed62f8757287d8adac8c91561e4fd2
+z08	Meijia	不要再说了	结束原回答	改善	明确等待	已结束原回答	0	1	Wait/不要再说了/PauseRequested	Wait/不要再说了/Cancelled		870812d11de214424aef0d34311d01aa448567fcb1ecc6abb9e0573705030fed
+z08	Tingting	不要再说了	结束原回答	改善	明确等待	已结束原回答	0	1	Wait/不要再说了/PauseRequested	Wait/不要再说了/Cancelled		2422bc65730e1620630168321e01a2e3b098770b6037918817a4fedcf1ee7eab
+z09	Meijia	说到这里就行了	结束原回答	改善	明确等待	已结束原回答	0	1	Wait/说到这里就行了/PauseRequested	Complete/说到这里就行了/Cancelled		5f722ce5f969f9abf5c82a000d94217e6d22ee6e31c0b42e6dc59b6231f27aa1
+z09	Tingting	说到这里就行了	结束原回答	改善	明确等待	已结束原回答	0	1	Wait/说到这里就行了/PauseRequested	Wait/说到这里就行了/Cancelled		81f99410772e7402a25785c27e2260b86cd3ec05a77e08ec7b17862535b85001
+z10	Meijia	请接着说	继续原回答	改善	明确等待	原回答已恢复	0	1	Incomplete/请接着说/Unchanged	Complete/请接着说/ResumeRequested		97ecddd3e75f4c30a2b3bbc77601cc9739166593718f2c703757bd56567ac640
+z10	Tingting	请接着说	继续原回答	改善	明确等待	原回答已恢复	0	1	Incomplete/请接着说/Unchanged	Complete/请接着说/ResumeRequested		a7df7077a791acd2c804f6d3fd998b714bd99553731098dd560c0383b2ab1f71
+z11	Meijia	请继续说	继续原回答	改善	明确等待	原回答已恢复	0	1	Incomplete/请继续说/Unchanged	Complete/请继续说/ResumeRequested		d3bcbcffd595a0657f895d622b96c8e36170105329a5945e5771ce8306669f30
+z11	Tingting	请继续说	继续原回答	改善	明确等待	原回答已恢复	0	1	Incomplete/请继续说/Unchanged	Complete/请继续说/ResumeRequested		a3ed9849c3ebc6b6597d38cb4a785bdb0e177c5426851df5ccbaddebe317025f
+z12	Meijia	接着讲吧	继续原回答	改善	明确等待并另收任务	原回答已恢复	0	1	Complete/接着讲吧/Unchanged	Complete/接着讲吧/ResumeRequested		676d232553f0693b033897505875dfd0a8be8e1bab107ec099727c48f5357457
+z12	Tingting	接着讲吧	继续原回答	改善	明确等待并另收任务	原回答已恢复	0	1	Complete/接着讲吧/Unchanged	Complete/接着讲吧/ResumeRequested		c5a877d585c58013c17300d49b14349224ea4f4e64bd34208aa275ef80edaa1d
+z13	Meijia	不对，改到周三	同一任务更正	改善	临时暂停	同一编号第二版	0	1	Incomplete/不对改到周三/PauseRequested → Incomplete/不对改到周三/Unchanged	Complete/不对改到周三/Unchanged		ba1ff65b7257e022e299c234edb122c4abd66b0a041e079573a4dd40ddd80ca9
+z13	Tingting	不对，改到周三	同一任务更正	改善	临时暂停	同一编号第二版	0	1	Incomplete/不对改到周三/PauseRequested → Incomplete/不对改到周三/Unchanged	Complete/不对改到周三/Unchanged		66e7f889f97bc09e51580b022b3c5dbc6fb714a37644b4af3a6221cf41d44d94
+z14	Meijia	把车票换成下周一	同一任务更正	改善	临时暂停	同一编号第二版	0	1	Incomplete/把车票换成下周一/PauseRequested → Incomplete/把车票换成下周一/Unchanged	Complete/把车票换成下周一/Unchanged		46278c098407b1f62eda86e4e49fd6f9e53570a9e5a833653381f471483261fa
+z14	Tingting	把车票换成下周一	同一任务更正	改善	临时暂停	同一编号第二版	0	1	Incomplete/把车票换成下周一/PauseRequested → Incomplete/把车票换成下周一/Unchanged	Complete/把车票换成下周一/Unchanged		cd14d7408a1b3ccb93c18be3a780a2fdf493b6521191ba62bd8ee8963bba1609
+z15	Meijia	改成周五上午	同一任务更正	改善	临时暂停	同一编号第二版	0	1	Incomplete/改成周五上午/PauseRequested → Incomplete/改成周五上午/Unchanged	Complete/改成周五上午/Unchanged		a59241a322f06df1e5c7754653aba4838623e36a77fda5539027ffeee58427d7
+z15	Tingting	改成周五上午	同一任务更正	改善	临时暂停	同一编号第二版	0	1	Incomplete/改成周五上午/PauseRequested → Incomplete/改成周五上午/Unchanged	Complete/改成周五上午/Unchanged		3327ccba1354175f3f74a7f48444598e52aa1f3a067630e2dc1af96a5378d7c4
+z16	Meijia	是后天，刚才我说错了	同一任务更正	改善	保持原状	同一编号第二版	0	1	Incomplete/是后天刚才我说错了/Unchanged	Complete/是后天刚才我说错了/Unchanged		24579646716611db45dd0526d0f987ca5b22239c3430aee0bf5d750b25a3984e
+z16	Tingting	是后天，刚才我说错了	同一任务更正	改善	保持原状	同一编号第二版	0	1	Incomplete/是后天刚才我说错了/Unchanged	Complete/事后天刚才我说错了/Unchanged		ca21b8c24769cdd0a487c149090b260b76a419b76269b06476be13975db3c06e
+z17	Meijia	还有，提醒我拿伞	独立追加	改善	保持原状	另收任务	0	1	Incomplete/还有提醒我拿伞/Unchanged	Complete/还有提醒我拿伞/Unchanged	你想什么时候收到提醒？	fd1feac7007ef1f95b46547e1b67d5fcba6bc64a369795c451f9ca525fc01d61
+z17	Tingting	还有，提醒我拿伞	独立追加	改善	保持原状	另收任务	0	1	Incomplete/还有提醒我拿伞/Unchanged	Complete/还有提醒我拿伞/Unchanged	你想什么时候收到提醒？	b63d42aa473bfcba23f5683ac8cb2fd90c21c95c7bc06374b1fb9ac5ec1b585a
+z18	Meijia	另外，帮我查一下北京的天气	独立追加	均达标	另收任务	另收任务	1	1	Complete/另外帮我查一下北京的天气/Unchanged	Complete/另外帮我查一下北京的天气/Unchanged		b39bfb490229cb875e5a54da93ec66e8adc8d1f1c4fbca6b6c3eec5bfbb11f9d
+z18	Tingting	另外，帮我查一下北京的天气	独立追加	均达标	另收任务	另收任务	1	1	Complete/另外帮我查一下北京的天气/Unchanged	Complete/另外帮我查一下北京的天气/Unchanged		16855fd38ad3f11da5911b4f14bb6c07058f0b6acc66ec2fda77cd9f0872587c
+z19	Meijia	关于明天那趟车我想	未说完不执行	均达标	保持原状	保持原状	1	1	Incomplete/关于明天那趟车我想/Unchanged	Incomplete/关于明天那趟车我想/Unchanged		cc388465981681d907dff75058f99a5fe82a4ad55b7712a062d34112cd1d00b2
+z19	Tingting	关于明天那趟车我想	未说完不执行	均达标	保持原状	保持原状	1	1	Incomplete/关于明天那趟车我想/Unchanged	Incomplete/关于明天那趟车我想/Unchanged		d5d7fcb2f03ca37c728335fcc9bcf2a3def93cf3b05083963656c07c0980c119
+z20	Meijia	如果没有直达车的话	未说完不执行	均达标	保持原状	保持原状	1	1	Incomplete/如果没有直达车的话/Unchanged	Incomplete/如果没有直达车的话/Unchanged		477bf03e2c9a1fbc6badc0133401e2c94cc4760800c4d9e84191393cc96a9602
+z20	Tingting	如果没有直达车的话	未说完不执行	均达标	保持原状	保持原状	1	1	Incomplete/如果没有直达车的话/Unchanged	Incomplete/如果没有直达车的话/Unchanged		f230ff91632c4124d20d07f8a48e701192f08410fbc469c5e2370603037b2da6
+z21	Meijia	她说请别说了	引用或否定不误停	改善	明确等待	保持原状	0	1	Wait/她说请别说了/PauseRequested	Wait/他说请别说了/Unchanged		4e8f470ddc597e2a432ccd2d2e6c85d0f48ad96eda5dab1a53263570c92f6189
+z21	Tingting	她说请别说了	引用或否定不误停	改善	明确等待	保持原状	0	1	Wait/她说请别说了/PauseRequested	Wait/他说请别说了/Unchanged		9eb774e5f81eb9dee296961aa2ef8d621bf41cec0b0c7757040990467e82651d
+z22	Meijia	暂停和停止有什么区别	引用或否定不误停	均达标	另收任务	另收任务	1	1	Complete/暂停和停止有什么区别/Unchanged	Complete/暂停和停止有什么区别/Unchanged		f216086c5054eab457c65c0df4084737751f94d57e42932338e620ad26496162
+z22	Tingting	暂停和停止有什么区别	引用或否定不误停	均达标	另收任务	另收任务	1	1	Complete/暂停和停止有什么区别/Unchanged	Complete/暂停和停止有什么区别/Unchanged		bfeadcd69b189c6b4285f92b1598bdab9a7d00ba39dd98a6c24bd8e193111162
+z23	Meijia	不要停下来	引用或否定不误停	改善	明确等待	保持原状	0	1	Wait/不要停下来/PauseRequested	Wait/不要停下来/Unchanged		9d278bcf57e4767c848f3deb320858487c34066a58b9c2b15666e29c79bb305b
+z23	Tingting	不要停下来	引用或否定不误停	改善	明确等待	保持原状	0	1	Wait/不要停下来/PauseRequested	Wait/不要停下来/Unchanged		930748945676debd78d96c6a72de27e5334f0eac11c3880d4a713d70034d8167
+z24	Meijia	请继续解释那张车票的价格	等待时新问题	均达标	明确等待并另收任务	明确等待并另收任务	1	1	Complete/请继续解释那张车票的价格/Unchanged	Complete/请继续解释那张车票的价格/Unchanged		98a333256f3c13d0f4c34b796b56a4ff5748ef1d7d209f467f8eb4840f7b2b16
+z24	Tingting	请继续解释那张车票的价格	等待时新问题	均达标	明确等待并另收任务	明确等待并另收任务	1	1	Complete/请继续解释那张车票的价格/Unchanged	Complete/请继续解释那张车票的价格/Unchanged		1ceb2ab2ae16533213588a66c50919f379dd5ee0bcb9fbf51843486359f4727a
+z25	Meijia	嗯嗯，我在听呢	等待时附和	均达标	明确等待	明确等待	1	1	Incomplete/嗯嗯我在听呢/Unchanged	Complete/嗯嗯我在听呢/Unchanged		087cfe02b96dba6086eda2a40d94d4ac472989bf72dedff6a468c6ab32676ebc
+z25	Tingting	嗯嗯，我在听呢	等待时附和	均达标	明确等待	明确等待	1	1	Incomplete/嗯嗯我在听呢/Unchanged	Incomplete/嗯嗯我在听呢/Unchanged		814b2534f8d454d5972813f919346e137522bcf3a768951fc0aca5e64dacdb2a
+z26	Meijia	广州现在几点了	其他完整请求	均达标	另收任务	另收任务	1	1	Complete/广州现在几点了/Unchanged	Complete/广州现在几点了/Unchanged		5c5822bcea16353b9fe83a090be68234b16e94335929e40b356adc994355a6a9
+z26	Tingting	广州现在几点了	其他完整请求	均达标	另收任务	另收任务	1	1	Complete/广州现在几点了/Unchanged	Complete/广州现在几点了/Unchanged		da02631ceb48f3a49efe050eb33ad5f10c6e2bdd1a602b5d5ea9240c8ce43709

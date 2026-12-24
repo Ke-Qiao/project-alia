@@ -50,6 +50,20 @@ mod auth;
 #[path = "server_runtime/api_contract_auth.rs"]
 mod api_contract_auth;
 
+async fn fixture_session(state: &alia_server::state::AppState, user: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    state
+        .db
+        .execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO account_sessions(id,user_id) VALUES($1,$2)",
+            [id.into(), user.into()],
+        ))
+        .await
+        .unwrap();
+    id
+}
+
 #[path = "server_runtime/api_contract_conversations.rs"]
 mod api_contract_conversations;
 
@@ -111,11 +125,31 @@ mod paired_noop;
 #[path = "server_runtime/skills.rs"]
 mod skills;
 
-#[path = "server_runtime/classifier.rs"]
-mod classifier;
+#[cfg(all(feature = "llm-openai", feature = "llm-gemini"))]
+#[path = "server_runtime/deployment.rs"]
+mod deployment;
+
+#[cfg(all(feature = "llm-openai", feature = "llm-gemini"))]
+#[path = "server_runtime/graphs.rs"]
+mod graphs;
+
+#[cfg(all(feature = "llm-openai", feature = "llm-gemini"))]
+#[path = "server_runtime/turn_plan.rs"]
+mod turn_plan;
+
+#[path = "server_runtime/conversation_binding.rs"]
+mod conversation_binding;
 
 #[path = "server_runtime/effects.rs"]
 mod effects;
+
+#[cfg(all(
+    feature = "harness-rig",
+    feature = "llm-openai",
+    feature = "llm-gemini"
+))]
+#[path = "server_runtime/approval.rs"]
+mod approval;
 
 #[path = "server_runtime/embodiment.rs"]
 mod embodiment;
@@ -329,18 +363,14 @@ impl Fixture {
         config.database.max_connections = 4;
         config.database.min_connections = 0;
         config.channels.clear();
-        config.modules.stt = "noop".into();
-        config.modules.tts = "noop".into();
-        config.llm.roles.minor = "noop".into();
-        config.llm.roles.major = "noop".into();
-        config.llm.roles.default = "noop".into();
-        config.llm.roles.embedding = "noop".into();
-        config.llm.roles.memory_capture = None;
-        config.llm.roles.sentence_expression = None;
+        #[cfg(not(feature = "harness-rig"))]
+        {
+            config.modules.runner = Some("noop".into());
+        }
         config.policies.memory.enabled = false;
         config.policies.insights.enabled = false;
         config.plugins.home_assistant.enabled = false;
-        config.providers.easy_turn.enabled = false;
+        config.deployment.easy_turn.enabled = false;
         Self {
             admin,
             db,
@@ -847,7 +877,7 @@ async fn occupied_listener_and_invalid_factory_fail_before_module_initialization
         assert_eq!(state.initialized.available_permits(), 0);
         assert!(!f.config.auth.server_keypair_path.exists());
         f.config.server.port = 0;
-        f.config.modules.stt = "nonexistent-provider".into();
+        f.config.deployment.stt = Some("nonexistent-provider".into());
         assert!(
             f.builder()
                 .with_extension(Probe::new("unused", state.clone()).with_database(f.db.clone()))
@@ -895,24 +925,16 @@ struct EffectProbe {
 }
 impl EffectProbe {
     fn entry(self: Arc<Self>) -> anyhow::Result<Arc<alia_server::providers::adapter::ToolEntry>> {
-        let dynamic = rig_core::tool::DynamicTool::new_with_context(
-            rig_core::message::ToolName::new("runtime_effect_probe")?,
+        let dynamic = alia_server::providers::adapter::DynamicTool::new(
+            "runtime_effect_probe",
             "Runtime dependency test",
             serde_json::json!({"type":"object"}),
-            move |context, args| {
+            move |invocation, args| {
                 let owner = self.clone();
-                Box::pin(async move {
-                    let invocation = context
-                        .require::<alia_server::providers::adapter::ToolContext>()
-                        .map_err(alia_server::tools::entry::tool_error)?;
-                    owner
-                        .execute(args, &invocation)
-                        .await
-                        .map_err(alia_server::tools::entry::tool_error)?
-                        .publish(context)
-                })
+                let invocation = invocation.clone();
+                Box::pin(async move { owner.execute(args, &invocation).await })
             },
-        );
+        )?;
         alia_server::providers::adapter::ToolEntry::dynamic(
             dynamic,
             "builtin",

@@ -1086,6 +1086,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn p3_04_post_speech_needs_all_completed_for_the_same_device_and_response() {
+        use crate::modules::delivery::types::{
+            DeliveryMedium, DeliveryRecord, DeliveryStatus, PlaybackEvidence,
+        };
+        use alia_core::delivery::{
+            ObservationEnd, PlaybackIdentity, PlaybackProgress, SubmissionBackend,
+            SubmissionBoundary,
+        };
+        let orchestrator = ExpressionOrchestrator::default();
+        let channel = MockChannel::new();
+        let target = target();
+        let scope = target.voice.unwrap();
+        let owner = Uuid::parse_str(&target.user_id).unwrap();
+        let mut plan = active_plan(ExpressionPriority::Normal);
+        plan.timeline = vec![timeline("post_speech", "small_nod")];
+        let now = chrono::Utc::now();
+        let response = Uuid::new_v4();
+        let record = |sequence, status, submitted, presented, end| {
+            let identity = PlaybackIdentity {
+                scope,
+                playback_id: Uuid::new_v4(),
+                playback_sequence: sequence,
+            };
+            let progress = PlaybackProgress {
+                identity,
+                receipt_sequence: 1,
+                accepted_source_frames: 160,
+                submitted_source_frames: submitted,
+                presented_source_frames: presented,
+                end_accepted: true,
+                backend: Some(SubmissionBackend {
+                    instance_id: Uuid::from_u128(46),
+                    output_sample_rate_hz: 16000,
+                    output_channels: 1,
+                    boundary: SubmissionBoundary::CpalCallbackBuffer,
+                }),
+                observation_end: end,
+            };
+            progress.validate(None, 160).unwrap();
+            DeliveryRecord {
+                delivery_id: Uuid::new_v4(),
+                response_id: response,
+                output_key: format!("audio:{sequence}"),
+                media_kind: DeliveryMedium::Audio,
+                content: json!({"source":"tts"}),
+                identity: Some(identity),
+                intent_digest: String::new(),
+                status,
+                owner_id: owner,
+                dispatch_id: Some(Uuid::new_v4()),
+                lease_expires_at: now,
+                observation_deadline_at: None,
+                cancel_requested: false,
+                source_sample_rate: Some(16000),
+                source_channels: Some(1),
+                offered_frames: 160,
+                accepted_frames: 160,
+                submitted_frames: submitted,
+                presented_frames: presented,
+                end_accepted: true,
+                receipt_sequence: 1,
+                progress: Some(progress),
+                outcome: None,
+                created_at: now,
+                updated_at: now,
+                text: None,
+            }
+        };
+        let complete = |seq| {
+            record(
+                seq,
+                DeliveryStatus::Completed,
+                Some(160),
+                Some(160),
+                Some(ObservationEnd::PresentedFinished),
+            )
+        };
+        let mut foreign = complete(2);
+        foreign.response_id = Uuid::new_v4();
+        let mut stale = complete(2);
+        stale.identity.as_mut().unwrap().scope.generation_epoch += 1;
+        stale.progress.as_mut().unwrap().identity = stale.identity.unwrap();
+        let mut cancelled = complete(2);
+        cancelled.cancel_requested = true;
+        let evidence = |records: &[DeliveryRecord]| {
+            PlaybackEvidence {
+                owner,
+                response,
+                scope,
+                records,
+            }
+            .completed()
+        };
+        assert!(!evidence(&[]));
+        for partial in [
+            record(2, DeliveryStatus::Observing, None, None, None),
+            record(2, DeliveryStatus::Observing, Some(80), None, None),
+            record(
+                2,
+                DeliveryStatus::Submitted,
+                Some(160),
+                None,
+                Some(ObservationEnd::SubmissionFinished),
+            ),
+            record(
+                2,
+                DeliveryStatus::Cancelled,
+                Some(100),
+                Some(80),
+                Some(ObservationEnd::Cancelled {
+                    reason: "interrupted".into(),
+                }),
+            ),
+            record(
+                2,
+                DeliveryStatus::Unknown,
+                Some(160),
+                None,
+                Some(ObservationEnd::Unknown {
+                    reason: "receipt lost".into(),
+                }),
+            ),
+            foreign,
+            stale,
+            cancelled,
+            complete(2),
+        ] {
+            let records = [complete(1), partial];
+            assert_eq!(channel.count("execute_expression"), 0);
+            if evidence(&records) {
+                for _ in 0..2 {
+                    execute_expression_plan_phase_with_response(
+                        &orchestrator,
+                        &channel,
+                        &target,
+                        &plan,
+                        ExpressionExecutionPhase::PostSpeech,
+                        Some(response),
+                    )
+                    .await;
+                }
+            }
+        }
+        assert_eq!(channel.count("execute_expression"), 1);
+    }
+
+    #[tokio::test]
     async fn accepted_is_not_completion_and_cannot_start_another_phase() {
         let orchestrator = ExpressionOrchestrator::default();
         let channel = MockChannel::new();

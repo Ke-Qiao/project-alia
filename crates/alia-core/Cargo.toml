@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+rubato = { version = "=5.0.0", default-features = false }
 serde.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

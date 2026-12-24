@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct MemoryNode {
     #[serde(default)]
     pub revision: i64,
@@ -324,7 +324,7 @@ pub struct GraphSnippet {
     pub confidence: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SuppressedMemory {
     pub memory_id: String,
     pub reason: String,
@@ -410,7 +410,7 @@ pub struct MemoryConsolidationResult {
     pub transformed_affective_guidance: usize,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct MemoryExport {
     pub memories: Vec<MemoryNode>,
     pub suppressed: Vec<SuppressedMemory>,

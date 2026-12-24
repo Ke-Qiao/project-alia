@@ -30,12 +30,11 @@ cp -R config/server.example.d config/server.d
 # Edit config/server.toml and semantic fragments under config/server.d/.
 ```
 
-`server.toml` is the base config and owns `[modules]` adapter selection plus
-`[llm.roles]` model-profile binding. Files
-under `server.d/**/*.toml` are loaded recursively in sorted order and
-deep-merged. Keep external service settings in `server.d/providers/`, behavior
-settings in `server.d/policies/`, LLM/voice/profile settings in
-`server.d/profiles/`, and future plugin settings in `server.d/plugins/`.
+Keep the complete [model deployment](docs/configuration.md#model-deployment) in
+`server.toml`. A single `deployment.conversation` profile can run the server.
+The `[modules]` table chooses the tool runner. Files under `server.d/**/*.toml`
+are merged in sorted order. Use fragments for policies, voice styles, resources
+and plugins. A fragment that sets `deployment` is rejected.
 
 The `mise.toml` at the workspace root automatically sets `ALIA_CONFIG_PATH=config/server.toml`.
 To override manually:
@@ -47,8 +46,8 @@ export ALIA_CONFIG_PATH=config/server.toml
 Individual values can also be overridden via environment variables:
 
 - `DATABASE_URL` — PostgreSQL connection string
-- `JWT_SECRET` — Secret key for JWT signing
-- `OPENAI_API_KEY` — OpenAI API key (if using OpenAI adapter)
+- `ALIA_JWT_SECRET` — Secret key for JWT signing
+- `ALIA_MODEL_*` — Only the credential named by a provider’s `credential_env` is used.
 
 ### 3. Channel Configuration
 
@@ -112,19 +111,15 @@ src/
 │   ├── embedded.rs    # EmbeddedChannel (gRPC → alia-embedded, lazy connect + retry)
 │   └── cli.rs         # CliChannel (rustyline REPL, history, colored output)
 ├── embedded/          # Reusable embedded gRPC client helpers
-├── module/            # Module lifecycle, registry, builder, factory
+├── bootstrap/         # Registry, builder and provider factories
+├── deployment.rs      # Admission, model bindings and publication
+├── modules/           # Interaction, memory, delivery and platform services
 ├── providers/         # AI adapter trait definitions + implementations
 │   ├── adapter.rs     # Domain records and audio/embedding contracts
 │   ├── llm/           # Rig model service, profile lifecycle and response admission
 │   ├── stt/           # Speech-to-text (whisper.cpp)
 │   ├── tts/           # Text-to-speech (GPT-SoVITS)
-│   ├── embedding/     # Embedding adapters (OpenAI)
-│   ├── memory/        # Built-in Alia memory system
-│   ├── cache/         # Cache backend (two-layer: exact + semantic)
-│   ├── skills/        # Skill provider (builtin skills engine)
-│   ├── persona/       # Persona/prompt provider (Handlebars templates)
-│   ├── insights/      # Background insights strategy
-│   └── router/        # Intent routing (MultiLayerRouter + Passthrough)
+│   └── embedding/     # Embedding adapters (OpenAI)
 ├── rules/             # Rule engine
 ├── scheduler/         # Cron/interval task scheduler
 ├── tools/             # Built-in tools + plugin tool registration
@@ -135,7 +130,7 @@ src/
 
 The server uses two complementary patterns:
 
-- **Fixed core + provider adapters** — The pipeline, tool registry, skill registry, scheduler, rule engine, settings, sensors, persona rendering, cache store, and dependency graph are fixed core services. `[modules]` selects edge providers such as LLM, STT, TTS, embeddings, and memory; plugins extend core services through registration APIs instead of replacing them.
+- **Fixed core + provider adapters** — The pipeline, tool registry, skill registry, scheduler, rule engine, settings, sensors, persona rendering, cache store, and dependency graph are fixed core services. `[deployment]` selects the chat, transcription, synthesis and embedding services. Plugins extend core services through registration APIs.
 
 - **Channel adapter architecture** — Multi-instance I/O channels (gRPC to embedded devices, CLI REPL, future: Telegram/Discord/Web) are registered in a `ChannelRegistry`. Each channel implements the `ChannelAdapter` trait and declares its capabilities (text, voice, streaming, sensors, etc.). Channels are configured as a `[[channels]]` array, allowing multiple instances of the same type.
 

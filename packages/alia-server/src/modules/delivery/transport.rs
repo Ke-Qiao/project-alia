@@ -19,9 +19,18 @@ pub struct DeliveryTarget {
     pub voice: Option<alia_core::delivery::VoiceScope>,
 }
 
+/// Assigned by the original producer, never inferred from a codec or transcript.
+#[derive(Debug, Clone, Copy, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioSource {
+    Tts,
+    Native,
+}
+
 /// Bounded audio payload offered to an output transport.
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioPayload {
+    pub source: AudioSource,
     pub data: AudioBuffer,
     pub sample_rate: u32,
     pub channels: u16,

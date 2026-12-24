@@ -2,7 +2,6 @@
 //!
 //! Available implementations:
 //! - `OpenAiEmbedding`: OpenAI embedding models
-//! - `NoopEmbedding`: No-op placeholder
 
 pub(crate) mod profile_store;
 
@@ -12,27 +11,32 @@ pub mod openai;
 #[cfg(feature = "embed-openai")]
 pub use openai::OpenAiEmbedding;
 
+use crate::modules::platform::lifecycle::{ModuleHealth, ModuleLifecycle};
+use crate::providers::adapter::EmbeddingAdapter;
 use async_trait::async_trait;
 
-use crate::modules::platform::lifecycle::ModuleLifecycle;
-use crate::providers::adapter::EmbeddingAdapter;
-
-pub struct NoopEmbedding;
+pub struct DisabledEmbedding;
 
 #[async_trait]
-impl ModuleLifecycle for NoopEmbedding {
+impl ModuleLifecycle for DisabledEmbedding {
     fn name(&self) -> &'static str {
-        "noop_embedding"
+        "disabled_embedding"
+    }
+    async fn health_check(&self) -> ModuleHealth {
+        ModuleHealth::Degraded("deployment.embedding disabled".into())
     }
 }
 
 #[async_trait]
-impl EmbeddingAdapter for NoopEmbedding {
-    async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
-        Ok(texts.iter().map(|_| vec![0.0; 1024]).collect())
+impl EmbeddingAdapter for DisabledEmbedding {
+    fn enabled(&self) -> bool {
+        false
+    }
+    async fn embed(&self, _: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        anyhow::bail!("deployment.embedding disabled")
     }
 
     fn dimension(&self) -> usize {
-        1024
+        0
     }
 }

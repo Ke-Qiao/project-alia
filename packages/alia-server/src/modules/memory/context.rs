@@ -14,6 +14,7 @@ pub use appraisal::{AffectProjection, AppraisalFact, AppraisalInput, AppraisalRe
 pub use appraisal_policy::{
     AFFECT_REDUCER_VERSION, APPRAISAL_INTERPRETER_VERSION, AppraisalPolicy,
 };
+mod focus;
 mod materialize;
 pub mod policy;
 mod repository;

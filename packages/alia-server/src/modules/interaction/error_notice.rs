@@ -1,4 +1,4 @@
-use crate::modules::delivery::transport::{AudioFormat, AudioPayload, DeliveryTarget};
+use crate::modules::delivery::transport::{AudioFormat, AudioPayload, AudioSource, DeliveryTarget};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -112,7 +112,20 @@ pub(super) async fn notify_interaction_error(
             delivery: InteractionErrorDelivery::Failed,
         };
     };
-    if turn_is_interrupted(turn) {
+    if turn_is_interrupted(turn)
+        || original_turn
+            .output
+            .as_ref()
+            .is_some_and(|producer| producer.dialogue_lookup.is_some())
+        || raw_error
+            .and_then(|error| error.downcast_ref::<crate::modules::memory::context::ContextError>())
+            .is_some()
+    {
+        // A revoked context or a failed receipt must never obtain a new
+        // notice lease. The original execution remains available for audit.
+        if let Ok(owner) = Uuid::parse_str(user_id) {
+            super::delivery::interrupt_response(modules, original_turn, owner).await;
+        }
         return InteractionErrorNotification {
             notice,
             delivery: InteractionErrorDelivery::Cancelled,
@@ -277,7 +290,7 @@ pub(super) async fn record_interaction_error_event(
             "stage": notice.stage.code(),
             "safe_summary": notice.safe_summary,
             "delivery": delivery,
-            "user_input_preview": user_input.map(|input| preview(input, 240)),
+            "user_input_chars": user_input.map(|input| input.chars().count()),
         }),
     };
     if let Err(error) = modules.conversation.append_event(session_id, event).await {
@@ -385,7 +398,7 @@ async fn deliver_voice_error_notice(
     if turn_is_interrupted(turn) {
         return InteractionErrorDelivery::Cancelled;
     }
-    if notice.stage == InteractionErrorStage::Tts {
+    if notice.stage == InteractionErrorStage::Tts || !modules.tts.enabled() {
         return InteractionErrorDelivery::Failed;
     }
 
@@ -435,6 +448,7 @@ async fn deliver_voice_error_notice(
     };
 
     let audio_out = AudioPayload {
+        source: AudioSource::Tts,
         data: audio_bytes.into_buffer(),
         sample_rate: 24000,
         channels: 1,
@@ -487,14 +501,6 @@ fn contains_cjk(input: &str) -> bool {
                 | 0xAC00..=0xD7AF
         )
     })
-}
-
-fn preview(input: &str, max_chars: usize) -> String {
-    let mut out = input.chars().take(max_chars).collect::<String>();
-    if input.chars().count() > max_chars {
-        out.push_str("...");
-    }
-    out
 }
 
 #[cfg(test)]

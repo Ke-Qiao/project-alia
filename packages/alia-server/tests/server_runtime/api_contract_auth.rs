@@ -27,6 +27,11 @@ where
             .await
             .unwrap();
         let state = runtime.state().clone();
+        let local_admin = || alia_server::api::auth::RegisterRequest {
+            email: "admin@contract.test".into(),
+            name: "Installer".into(),
+            password: PASSWORD.into(),
+        };
         let base = format!("http://{}/api/v1", runtime.http_addr());
         let stop = state.cancel_token.clone();
         let mut serving = tokio::spawn(runtime.run());
@@ -35,6 +40,15 @@ where
             .timeout(Duration::from_secs(12))
             .build()
             .unwrap();
+        wire(registration(&client, &base, "remote@contract.test"), 403).await;
+        alia_server::api::auth::claim_installation(&state.db, local_admin())
+            .await
+            .unwrap();
+        assert!(
+            alia_server::api::auth::claim_installation(&state.db, local_admin())
+                .await
+                .is_err()
+        );
         let result = AssertUnwindSafe(tokio::time::timeout(
             Duration::from_secs(30),
             test(f, state, base, client),
@@ -233,7 +247,7 @@ async fn http_registration_normalizes_email_and_serializes_duplicate_writes() {
         assert_eq!(results.iter().filter(|r| r.0 == 200).count(), 1);
         let success = &results.iter().find(|r| r.0 == 200).unwrap().1;
         assert_eq!(success["user"]["email"], "same@contract.test");
-        assert_eq!(success["user"]["role"], "admin");
+        assert_eq!(success["user"]["role"], "user");
         let duplicate = results
             .iter()
             .find(|r| r.0 == 409)
@@ -249,13 +263,13 @@ async fn http_registration_normalizes_email_and_serializes_duplicate_writes() {
             "ALREADY_EXISTS",
             Some("email_already_registered"),
         );
-        assert_eq!(user::Entity::find().count(&state.db).await.unwrap(), 1);
+        assert_eq!(user::Entity::find().count(&state.db).await.unwrap(), 2);
         assert_eq!(
             user_identity_link::Entity::find()
                 .count(&state.db)
                 .await
                 .unwrap(),
-            1
+            2
         );
         assert_eq!(
             refresh_token::Entity::find()
@@ -317,12 +331,11 @@ async fn http_auth_reasons_rotation_logout_and_inactive_accounts() {
         let latest = rotated["refresh_token"].as_str().unwrap();
         for _ in 0..2 {
             assert_eq!(wire(client.post(format!("{base}/auth/logout"))
-                .json(&json!({"refresh_token":latest})), 200).await, json!({"success":true}));
+                .json(&json!({"refresh_token":refresh_token})), 200).await, json!({"success":true}));
         }
         error(&wire(refresh(&client, &base, latest), 401).await,
             "AUTH_INVALID_CREDENTIALS", Some("refresh_token_invalid"));
-        assert_eq!(refresh_token::Entity::find().filter(refresh_token::Column::RevokedAt.is_null())
-            .count(&state.db).await.unwrap(), 0);
+        wire(client.get(format!("{base}/users/me")).bearer_auth(rotated["access_token"].as_str().unwrap()),401).await;
 
         let login = wire(client.post(format!("{base}/auth/login"))
             .json(&json!({"email":"rotation@contract.test","password":PASSWORD})), 200).await;
@@ -335,7 +348,7 @@ async fn http_auth_reasons_rotation_logout_and_inactive_accounts() {
             .json(&json!({"email":"rotation@contract.test","password":PASSWORD})), 401).await,
             "AUTH_INVALID_CREDENTIALS", Some("invalid_credentials"));
         assert_eq!(refresh_token::Entity::find().filter(refresh_token::Column::RevokedAt.is_null())
-            .count(&state.db).await.unwrap(), 1, "inactive refresh must roll back consumption");
+            .count(&state.db).await.unwrap(), 2, "inactive refresh must roll back consumption");
         state.db.execute_unprepared("UPDATE users SET status='active'; UPDATE refresh_tokens SET expires_at=now()-interval '1 second' WHERE revoked_at IS NULL").await.unwrap();
         error(&wire(refresh(&client, &base, login["refresh_token"].as_str().unwrap()), 401).await,
             "AUTH_INVALID_CREDENTIALS", Some("refresh_token_invalid"));
@@ -394,7 +407,13 @@ async fn http_account_lookup_lock_timeout_is_503_and_recovers_after_unlock() {
 #[tokio::test]
 async fn http_json_extractors_and_patch_me_match_declared_wire_contract() {
     with_http(|_f, state, base, client| async move {
-        let admin = register(&client, &base, "admin@contract.test").await;
+        let admin = wire(
+            client
+                .post(format!("{base}/auth/login"))
+                .json(&json!({"email":"admin@contract.test","password":PASSWORD})),
+            200,
+        )
+        .await;
         let member = register(&client, &base, "user@contract.test").await;
         let token = member["access_token"].as_str().unwrap();
         for path in [

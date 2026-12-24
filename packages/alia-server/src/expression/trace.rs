@@ -45,8 +45,6 @@ pub struct ExpressionTrace {
     #[serde(default)]
     pub tts_provider_adjustments: Vec<Value>,
     #[serde(default)]
-    pub sentence_expression_llm: Vec<Value>,
-    #[serde(default)]
     pub source_events: Vec<ExpressionTraceEventSummary>,
 }
 
@@ -57,7 +55,6 @@ impl ExpressionTrace {
             turn_id: event.turn_id,
             tts_requests: Vec::new(),
             tts_provider_adjustments: Vec::new(),
-            sentence_expression_llm: Vec::new(),
             source_events: Vec::new(),
         }
     }
@@ -70,10 +67,7 @@ pub fn expression_traces_from_events(
     let mut traces = std::collections::BTreeMap::<Uuid, ExpressionTrace>::new();
 
     for event in events {
-        if !matches!(
-            event.event_type.as_str(),
-            "tts_provider_adjustments" | "sentence_expression_llm"
-        ) {
+        if event.event_type != "tts_provider_adjustments" {
             continue;
         }
         let trace = traces
@@ -87,23 +81,13 @@ pub fn expression_traces_from_events(
             created_at: event.created_at.clone(),
         });
 
-        match event.event_type.as_str() {
-            "tts_provider_adjustments" => {
-                if let Some(request) = event.payload.get("request") {
-                    trace.tts_requests.push(request.clone());
-                }
-                if let Some(adjustments) =
-                    event.payload.get("adjustments").and_then(Value::as_array)
-                {
-                    trace
-                        .tts_provider_adjustments
-                        .extend(adjustments.iter().cloned());
-                }
-            }
-            "sentence_expression_llm" => {
-                trace.sentence_expression_llm.push(event.payload.clone());
-            }
-            _ => {}
+        if let Some(request) = event.payload.get("request") {
+            trace.tts_requests.push(request.clone());
+        }
+        if let Some(adjustments) = event.payload.get("adjustments").and_then(Value::as_array) {
+            trace
+                .tts_provider_adjustments
+                .extend(adjustments.iter().cloned());
         }
     }
 

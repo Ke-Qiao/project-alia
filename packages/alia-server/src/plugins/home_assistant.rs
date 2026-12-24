@@ -488,29 +488,15 @@ pub struct HomeAssistantListLightsToolArgs {
     pub refresh_cache: Option<bool>,
 }
 
-impl rig_core::tool::Tool for HomeAssistantListLightsTool {
+#[async_trait::async_trait]
+impl crate::tools::entry::AliaTool for HomeAssistantListLightsTool {
     const NAME: &'static str = LIST_LIGHTS_TOOL;
     type Args = HomeAssistantListLightsToolArgs;
-    type Output = rig_core::tool::ToolOutput;
-    type Error = rig_core::tool::ToolExecutionError;
     fn description(&self) -> String {
         "List Home Assistant light entities and cache them in plugin storage.".to_string()
     }
-    fn parameters(&self) -> serde_json::Value {
-        crate::tools::entry::parameters::<Self::Args>()
-    }
-    async fn call(
-        &self,
-        context: &mut rig_core::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let invocation = context
-            .require::<ToolContext>()
-            .map_err(crate::tools::entry::tool_error)?;
-        self.execute(args, &invocation)
-            .await
-            .map_err(crate::tools::entry::tool_error)?
-            .publish(context)
+    async fn call(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<ToolResult> {
+        self.execute(args, ctx).await
     }
 }
 
@@ -606,29 +592,15 @@ pub struct HomeAssistantLightControlToolArgs {
     pub refresh_cache: Option<bool>,
 }
 
-impl rig_core::tool::Tool for HomeAssistantLightControlTool {
+#[async_trait::async_trait]
+impl crate::tools::entry::AliaTool for HomeAssistantLightControlTool {
     const NAME: &'static str = CONTROL_LIGHT_TOOL;
     type Args = HomeAssistantLightControlToolArgs;
-    type Output = rig_core::tool::ToolOutput;
-    type Error = rig_core::tool::ToolExecutionError;
     fn description(&self) -> String {
         "Turn a Home Assistant light on or off by entity_id or friendly name.".to_string()
     }
-    fn parameters(&self) -> serde_json::Value {
-        crate::tools::entry::parameters::<Self::Args>()
-    }
-    async fn call(
-        &self,
-        context: &mut rig_core::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let invocation = context
-            .require::<ToolContext>()
-            .map_err(crate::tools::entry::tool_error)?;
-        self.execute(args, &invocation)
-            .await
-            .map_err(crate::tools::entry::tool_error)?
-            .publish(context)
+    async fn call(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<ToolResult> {
+        self.execute(args, ctx).await
     }
 }
 

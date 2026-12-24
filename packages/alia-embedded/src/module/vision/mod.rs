@@ -15,6 +15,7 @@ use crate::module::lifecycle::{ModuleHealth, ModuleLifecycle};
 use crate::module::motion::MotionRuntime;
 use crate::module::traits::{FaceDetection, FaceTracker};
 use crate::module::vision_debug::VisionDebugHub;
+pub(crate) mod live;
 #[cfg(feature = "vision-opencv")]
 use crate::module::vision_debug::{VisionDebugFrame, vision_debug_meta};
 

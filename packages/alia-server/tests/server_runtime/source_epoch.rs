@@ -2,7 +2,7 @@
 use super::*;
 use alia_server::event::ServerEvent;
 use alia_server::modules::execution::repository::ExecutionRepository;
-use alia_server::modules::execution::types::EffectStatus;
+use alia_server::modules::execution::types::{Completion, EffectStatus};
 use alia_server::providers::adapter::{
     ActionContext, ActionExecutor, AutomationRule, EventSubscription, ScheduleConfig, ScheduledTask,
 };
@@ -187,11 +187,10 @@ async fn old_source_cannot_refresh_after_slow_condition(producer: Producer) {
             "{:?}",
             records[0].completion
         );
-        assert!(
-            serde_json::to_string(&records[0].completion)
-                .unwrap()
-                .contains("memory source privacy epoch changed")
-        );
+        assert!(matches!(
+            records[0].completion.as_ref(),
+            Some(Completion::Unknown { reason }) if reason == "memory source privacy epoch changed"
+        ));
         assert!(
             state
                 .modules

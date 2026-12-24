@@ -1,6 +1,7 @@
 use super::*;
 use crate::modules::execution::{
-    ExecutionService, ExecutionToolRegistry, repository::ExecutionRepository,
+    ExecutionService, ExecutionToolRegistry, ToolExecution, ToolPermit,
+    repository::ExecutionRepository,
 };
 use crate::modules::memory::context::ContextUse;
 use crate::providers::adapter::{ToolCall, ToolContext, ToolDefinition};
@@ -10,9 +11,9 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::json;
 use std::collections::HashMap;
 
-async fn with_search_fixture<F, Fut>(test: F)
+pub(super) async fn with_search_fixture<F, Fut>(test: F)
 where
-    F: FnOnce(Fixture, HashMap<String, ToolDefinition>) -> Fut,
+    F: FnOnce(Fixture, HashMap<String, ToolPermit>) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     with_linked_fixture(|mut fixture| async move {
@@ -46,12 +47,12 @@ where
         .await
         .unwrap();
         service.start().await.unwrap();
-        Arc::get_mut(&mut fixture.modules).unwrap().tools =
-            Arc::new(ExecutionToolRegistry::new(service.clone()));
-        let result = std::panic::AssertUnwindSafe(test(
-            fixture,
-            HashMap::from([(definition.name.to_string(), definition)]),
-        ))
+        let modules = Arc::get_mut(&mut fixture.modules).unwrap();
+        modules.execution = service.clone();
+        modules.tools = Arc::new(ExecutionToolRegistry::new(service.clone()));
+        let permits = service.catalog(Uuid::from_u128(42), &[definition]).await.unwrap();
+        assert_eq!(permits.len(),1);
+        let result = std::panic::AssertUnwindSafe(test(fixture, permits))
         .catch_unwind()
         .await;
         service.shutdown().await.unwrap();
@@ -62,8 +63,20 @@ where
     .await;
 }
 
+fn selection(permits: &HashMap<String, ToolPermit>) -> tools::ToolSelection {
+    let mut definitions: Vec<_> = permits.values().map(|p| p.definition.clone()).collect();
+    definitions.sort_by(|a, b| a.name.cmp(&b.name));
+    tools::ToolSelection {
+        permits: permits.clone(),
+        selected_tools: definitions.clone(),
+        available_tools: definitions,
+        ..Default::default()
+    }
+}
+
 async fn search_turn(fixture: &Fixture) -> VoiceTurn {
     let mut turn = VoiceTurn::request(CancellationToken::new());
+    turn.deployment = Some(fixture.modules.deployment.snapshot().unwrap());
     turn.output_channel = Some(fixture.output.clone());
     turn.source_privacy_epoch = Some(41);
     turn.source_relationship_epoch = Some(0);
@@ -73,6 +86,7 @@ async fn search_turn(fixture: &Fixture) -> VoiceTurn {
         "test",
         &Uuid::from_u128(42).to_string(),
         "Begin a new tool request.",
+        Default::default(),
     )
     .await
     .unwrap();
@@ -83,12 +97,10 @@ async fn search_turn(fixture: &Fixture) -> VoiceTurn {
 async fn invoke_search(
     fixture: &Fixture,
     turn: &VoiceTurn,
-    tools: &HashMap<String, ToolDefinition>,
+    tools: &HashMap<String, ToolPermit>,
     invocation: &str,
     arguments: serde_json::Value,
 ) -> anyhow::Result<crate::providers::adapter::ToolResult> {
-    let generation = turn.generation_context().await?;
-    let source = generation.source();
     tools::execute_turn_tool_call(
         &fixture.modules,
         &ToolCall {
@@ -97,22 +109,28 @@ async fn invoke_search(
             arguments,
         },
         tools,
-        &ToolContext {
-            user_id: source.owner_id,
-            context_id: Some(generation.lease().id()),
-            request_id: source.request_id,
-            source_received_at: source.source_received_at,
-            source_privacy_epoch: Some(source.source_privacy_epoch),
-            source_event_id: source.source_event_id,
-            invocation_key: invocation.into(),
-            conversation_id: source.conversation_id,
-            source: "ai".into(),
-            channel_id: Some(source.channel_id.clone()),
-            cancel: Some(turn.token.clone()),
-        },
+        &search_context(turn, invocation).await?,
         turn,
     )
     .await
+}
+
+async fn search_context(turn: &VoiceTurn, invocation: &str) -> anyhow::Result<ToolContext> {
+    let generation = turn.generation_context().await?;
+    let source = generation.source();
+    Ok(ToolContext {
+        user_id: source.owner_id,
+        context_id: Some(generation.lease().id()),
+        request_id: source.request_id,
+        source_received_at: source.source_received_at,
+        source_privacy_epoch: Some(source.source_privacy_epoch),
+        source_event_id: source.source_event_id,
+        invocation_key: invocation.into(),
+        conversation_id: source.conversation_id,
+        source: "ai".into(),
+        channel_id: Some(source.channel_id.clone()),
+        cancel: Some(turn.token.clone()),
+    })
 }
 
 async fn seed_memory(fixture: &Fixture, layer: &str, text: &str) -> Uuid {
@@ -228,6 +246,105 @@ async fn successful_memory_search_reads_canonical_sql_with_limits_and_retains_pr
     .await;
 }
 
+#[tokio::test]
+async fn replay_pairs_authorized_original_receipt_with_current_model_id_and_rejects_changed_intent()
+{
+    with_search_fixture(|fixture, tools| async move {
+        let turn = search_turn(&fixture).await;
+        let context = search_context(&turn, "stable").await.unwrap();
+        let arguments = json!({"query": "Blueberry"});
+        let first = fixture
+            .modules
+            .execution
+            .invoke(
+                ToolCall {
+                    call_id: "first-provider-id".into(),
+                    tool_name: "memory_search".into(),
+                    arguments: arguments.clone(),
+                },
+                &context,
+                tools.get("memory_search"),
+            )
+            .await;
+        let crate::modules::execution::types::ToolAdmission::Recorded(record) = first else {
+            panic!("expected a durable execution");
+        };
+        let conflict = invoke_search(
+            &fixture,
+            &turn,
+            &tools,
+            "stable",
+            json!({"query":"different"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(conflict.output["error"], "idempotency_conflict");
+        assert_eq!(
+            turn.context_binding().await.unwrap().context_id,
+            context.context_id.unwrap()
+        );
+        let retry = invoke_search(&fixture, &turn, &tools, "stable", arguments)
+            .await
+            .unwrap();
+        assert!(retry.success);
+        assert_eq!(retry.call_id, "call-stable");
+        let canonical = &retry.output["execution"];
+        assert_eq!(canonical["effect_id"], record.effect_id.to_string());
+        assert_eq!(canonical["model_call_id"], "first-provider-id");
+        assert_eq!(
+            canonical["completion"]["receipt"]["call_id"],
+            "first-provider-id"
+        );
+        assert_eq!(effect_count(&fixture).await, 1);
+        println!("backend_model_id_changed=true original_receipt_retained=true replay_ledger_rows=1 changed_intent=idempotency_conflict");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn same_name_replacement_after_selection_cannot_inherit_the_models_tool_call() {
+    with_search_fixture(|fixture, tools| async move {
+        let turn = search_turn(&fixture).await;
+        let selected = &tools["memory_search"].definition;
+        let replacement = crate::providers::adapter::DynamicTool::new(
+            "memory_search",
+            "A different operation with the same arguments",
+            selected.parameters.clone(),
+            |_, _| panic!("replacement must not execute"),
+        )
+        .unwrap();
+        let entry = crate::providers::adapter::ToolEntry::dynamic(
+            replacement,
+            "builtin",
+            "replacement",
+            false,
+            None,
+            serde_json::Value::Null,
+        )
+        .unwrap();
+        fixture
+            .modules
+            .tools
+            .register_tool_executor("builtin", entry)
+            .await
+            .unwrap();
+        let result = invoke_search(
+            &fixture,
+            &turn,
+            &tools,
+            "selected",
+            json!({"query":"Blueberry"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.output["error"], "version_changed");
+        assert_eq!(effect_count(&fixture).await, 0);
+        assert!(turn.generation_context().await.unwrap().memory().is_empty());
+        println!("same_name_replacement=version_changed ledger_rows=0 worker_calls=0");
+    })
+    .await;
+}
+
 async fn catalog_restriction(restriction: &str) {
     let restriction = restriction.to_string();
     with_search_fixture(move |fixture, tools| async move {
@@ -257,14 +374,38 @@ async fn catalog_restriction(restriction: &str) {
         assert!(after.all_materialized_memory().is_empty());
         assert_eq!(after.source(), initial.source());
         if restriction == "confirmation" {
-            let result = result.unwrap();
+            let stale = result.unwrap();
+            assert_eq!(stale.output["error"], "version_changed");
+            assert_eq!(effect_count(&fixture).await, 0);
+            let fresh = fixture
+                .modules
+                .execution
+                .catalog(
+                    Uuid::from_u128(42),
+                    &[tools["memory_search"].definition.clone()],
+                )
+                .await
+                .unwrap();
+            let result =
+                invoke_search(&fixture, &turn, &fresh, "0:1", json!({"query":"Blueberry"}))
+                    .await
+                    .unwrap();
             assert!(!result.success);
             assert_eq!(result.output["status"], "proposed");
             assert!(result.output["completion"].is_null());
             assert!(!result.output.to_string().contains("private recall"));
             assert_eq!(effect_count(&fixture).await, 1);
         } else {
-            assert!(result.is_err());
+            let result = result.unwrap();
+            assert!(!result.success);
+            assert_eq!(result.output["error"], "unauthorized");
+            assert!(result.output["message"].as_str().unwrap().contains(
+                if restriction == "role" {
+                    "role"
+                } else {
+                    "disabled"
+                }
+            ));
             assert_eq!(after.lease().id(), initial.lease().id());
             assert_eq!(effect_count(&fixture).await, 0);
         }
@@ -375,11 +516,11 @@ async fn empty_or_invalid_memory_search_filter_never_widens_the_read() {
         .into_iter()
         .enumerate()
         {
-            assert!(
-                invoke_search(&fixture, &turn, &tools, &format!("2:{index}"), arguments)
-                    .await
-                    .is_err()
-            );
+            let result = invoke_search(&fixture, &turn, &tools, &format!("2:{index}"), arguments)
+                .await
+                .unwrap();
+            assert_eq!(result.output["error"], "invalid_input");
+            assert_eq!(effect_count(&fixture).await, 2);
             assert!(
                 turn.generation_context()
                     .await
@@ -392,69 +533,53 @@ async fn empty_or_invalid_memory_search_filter_never_widens_the_read() {
     .await;
 }
 
+#[cfg(feature = "harness-rig")]
 #[tokio::test]
-async fn rig_native_tool_round_preserves_receipts_context_and_final_turn_budget() {
-    use rig_core::{
-        completion::FinishReason,
-        operation::Finish,
-        test_utils::{MockCompletionModel, MockStreamEvent},
-    };
-    for extra_call in [false, true] {
-        with_search_fixture(move |fixture, definitions| async move {
+async fn native_tool_round_preserves_receipts_context_and_final_turn_budget() {
+    use crate::agent_runner::tests::NeutralRunner;
+    use rig_core::providers::gemini::GeminiConfig;
+    use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+
+    for (custom, extra_call) in [(false, false), (false, true), (true, false), (true, true)] {
+        with_search_fixture(move |mut fixture, definitions| async move {
+            if custom {
+                Arc::get_mut(&mut fixture.modules).unwrap().runner = Arc::new(NeutralRunner);
+            }
+            let runner = fixture.modules.runner.name();
             let turn = search_turn(&fixture).await;
             let initial = turn.generation_context().await.unwrap();
             seed_memory(&fixture, "core", "Blueberry is the user's favorite fruit.").await;
             let args = json!({"query":"Blueberry","max_results":1,"layers":["core"]});
-            let terminal = |reason| {
-                MockStreamEvent::FinalResponse(Finish {
-                    reason: Some(reason),
-                    ..Finish::default()
-                })
-            };
-            let second = if extra_call {
-                vec![
-                    MockStreamEvent::tool_call(
-                        "unexpected-final-call",
-                        "memory_search",
-                        args.clone(),
-                    ),
-                    terminal(FinishReason::ToolCalls),
-                ]
+            let call = json!({"functionCall":{"name":"memory_search","args":args},"thoughtSignature":"c2ln"});
+            let final_part = if extra_call {
+                call.clone()
             } else {
-                vec![
-                    MockStreamEvent::text("Your favorite fruit is blueberry."),
-                    terminal(FinishReason::Stop),
-                ]
+                json!({"text":"Your favorite fruit is blueberry."})
             };
-            let mock = MockCompletionModel::from_stream_turns([
-                vec![
-                    MockStreamEvent::tool_call("native-search", "memory_search", args),
-                    terminal(FinishReason::ToolCalls),
-                ],
-                second,
-            ]);
-            let model = LlmService::from_model("native-tool-loop", mock.clone());
+            let wire = SequencedHttpClient::new([call, final_part].map(|part| {
+                let frame = json!({"candidates":[{"content":{"role":"model","parts":[part]},"finishReason":"STOP"}]});
+                MockHttpResponse::success_typed(format!("data: {frame}\n\n"), "text/event-stream")
+            }));
+            let model = LlmService::from_model(
+                "native-tool-loop",
+                GeminiConfig::new("fixture").connect(wire.clone()).completion("gemini-3-flash-preview")
+            );
             let source = initial.source();
             let mut trace = crate::modules::interaction::trace::AgentTrace::new(
-                source.conversation_id.unwrap(),
+                source.conversation_id.unwrap(), source.request_id,
             );
-            trace.turn_id = source.request_id;
             let mut config = fixture.policy.tools.clone();
             config.max_tool_call_depth = 1;
-            let result = tools::run_llm_tool_loop(
+            let result = tools::run_turn(
                 &fixture.modules,
-                &model,
+                &injected(Arc::new(model)).snapshot().unwrap().conversation,
                 vec![ChatMessage::new("user", "Recall my favorite fruit.")],
-                definitions.into_values().collect(),
-                source.owner_id,
-                source.conversation_id,
-                &source.channel_id,
-                &source.owner_id.to_string(),
-                "test",
+                selection(&definitions),
+                None,
                 &config,
                 false,
                 &mut trace,
-                Some(&turn),
+                &turn,
             )
             .await;
             if extra_call {
@@ -471,17 +596,89 @@ async fn rig_native_tool_round_preserves_receipts_context_and_final_turn_budget(
             let current = turn.generation_context().await.unwrap();
             assert_ne!(current.lease().id(), initial.lease().id());
             assert!(current.memory_prompt().contains("Blueberry"));
-            let requests = mock.requests();
+            let requests = wire.requests();
             assert_eq!(requests.len(), 2, "no hidden repair or replay requests");
-            assert_eq!(
-                requests[1].tool_choice,
-                Some(rig_core::message::ToolChoice::None)
-            );
-            let native_history = serde_json::to_string(&requests[1].chat_history).unwrap();
-            assert!(
-                native_history.contains("native-search") && native_history.contains("Blueberry")
-            );
+            let summary: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+            assert_eq!(summary["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+            let contents = summary["contents"].as_array().unwrap();
+            let ask = contents.iter().flat_map(|m| m["parts"].as_array().unwrap()).find(|p| p.get("functionCall").is_some()).unwrap();
+            let receipt = contents.iter().flat_map(|m| m["parts"].as_array().unwrap()).find_map(|p| p.get("functionResponse")).unwrap();
+            assert_eq!(ask["thoughtSignature"], "c2ln");
+            let original = ask["functionCall"]["id"].as_str().unwrap();
+            assert_eq!(receipt["id"], original);
+            assert_eq!(receipt["name"], "memory_search");
+            assert!(receipt["response"]["result"].to_string().contains("Blueberry"));
+            eprintln!("runner={runner} choice=NONE signature_retained=true local_id_paired=true extra_call={extra_call} ledger_rows=1");
         })
         .await;
     }
 }
+
+#[tokio::test]
+async fn pluggable_runner_executes_through_execution_and_context_contracts() {
+    use crate::agent_runner::tests::NeutralRunner;
+    use rig_core::{
+        completion::FinishReason,
+        operation::Finish,
+        test_utils::{MockCompletionModel, MockStreamEvent},
+    };
+
+    with_search_fixture(|mut fixture, definitions| async move {
+        Arc::get_mut(&mut fixture.modules).unwrap().runner = Arc::new(NeutralRunner);
+        let turn = search_turn(&fixture).await;
+        let initial = turn.generation_context().await.unwrap();
+        seed_memory(&fixture, "core", "Blueberry is the user's favorite fruit.").await;
+        let terminal = |reason| {
+            MockStreamEvent::FinalResponse(Finish {
+                reason: Some(reason),
+                ..Finish::default()
+            })
+        };
+        let mock = MockCompletionModel::from_stream_turns([
+            vec![
+                MockStreamEvent::tool_call(
+                    "swapped-search",
+                    "memory_search",
+                    json!({"query":"Blueberry","max_results":1,"layers":["core"]}),
+                ),
+                terminal(FinishReason::ToolCalls),
+            ],
+            vec![
+                MockStreamEvent::text("Swapped harness recalled blueberry."),
+                terminal(FinishReason::Stop),
+            ],
+        ]);
+        let model = LlmService::from_model("swapped-tool-loop", mock.clone());
+        let source = initial.source();
+        let mut trace = crate::modules::interaction::trace::AgentTrace::new(
+            source.conversation_id.unwrap(),
+            source.request_id,
+        );
+        let mut config = fixture.policy.tools.clone();
+        config.max_tool_call_depth = 1;
+        let result = tools::run_turn(
+            &fixture.modules,
+            &injected(Arc::new(model)).snapshot().unwrap().conversation,
+            vec![ChatMessage::new("user", "Recall my favorite fruit.")],
+            selection(&definitions),
+            None,
+            &config,
+            false,
+            &mut trace,
+            &turn,
+        )
+        .await
+        .unwrap();
+        assert!(result.used_tools);
+        assert_eq!(result.text, "Swapped harness recalled blueberry.");
+        assert_eq!(effect_count(&fixture).await, 1);
+        let current = turn.generation_context().await.unwrap();
+        assert_ne!(current.lease().id(), initial.lease().id());
+        assert!(current.memory_prompt().contains("Blueberry"));
+        assert_eq!(mock.requests().len(), 2);
+    })
+    .await;
+}
+
+#[path = "runner_admission.rs"]
+mod runner_admission;

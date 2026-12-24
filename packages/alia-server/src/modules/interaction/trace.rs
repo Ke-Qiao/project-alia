@@ -12,10 +12,10 @@ pub(super) struct AgentTrace {
 }
 
 impl AgentTrace {
-    pub(super) fn new(session_id: Uuid) -> Self {
+    pub(super) fn new(session_id: Uuid, turn_id: Uuid) -> Self {
         Self {
             session_id,
-            turn_id: Uuid::new_v4(),
+            turn_id,
             next_sequence: 0,
             tts_sequence: Arc::new(std::sync::atomic::AtomicI32::new(10_000)),
         }

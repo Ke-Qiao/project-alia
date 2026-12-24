@@ -42,6 +42,41 @@ async fn pending_handoff_cannot_be_replaced_by_bind_and_restart_retains_original
         let replacement_key = replacement.verifying_key().to_bytes();
         let endpoint = "http://127.0.0.1:3000";
         let issued_at = current_unix_timestamp().unwrap();
+        let signature = sign_payload(
+            &original,
+            &bind_payload("original", "original", endpoint, &original_key, issued_at),
+        );
+        assert!(
+            manager
+                .bind(
+                    "original",
+                    "original",
+                    endpoint,
+                    &original_key,
+                    &signature,
+                    issued_at
+                )
+                .await
+                .is_err()
+        );
+        manager
+            .authorize_next_binding(&replacement_key)
+            .await
+            .unwrap();
+        assert!(
+            manager
+                .bind(
+                    "original",
+                    "original",
+                    endpoint,
+                    &original_key,
+                    &signature,
+                    issued_at
+                )
+                .await
+                .is_err()
+        );
+        manager.authorize_next_binding(&original_key).await.unwrap();
         manager
             .bind(
                 "original",

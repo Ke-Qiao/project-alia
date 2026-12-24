@@ -7,6 +7,7 @@ use super::persistence::{persist_interrupted_user_context, persist_text_interact
 use super::policy::InteractionPolicies;
 use super::runtime::resolve_event_channel;
 use super::services::InteractionServices;
+use super::speech::SpeechOutput;
 use super::streaming::{TtsDeliveryOutcome, deliver_tts_audio};
 use super::turn::{
     VoiceSessionScope, VoiceTurn, VoiceTurnRegistry, cancellable_stage, turn_is_interrupted,
@@ -19,12 +20,19 @@ use crate::config::{
 };
 use crate::event::EventBus;
 use crate::expression::orchestrator::ExpressionExecutionPhase;
-use crate::modules::delivery::transport::DeliveryTarget;
+use crate::modules::delivery::{
+    transport::DeliveryTarget,
+    types::{DeliveryMedium, DeliveryStatus, PlaybackEvidence},
+};
 use uuid::Uuid;
 
 pub(super) enum InteractionInput {
-    ChannelEvent(ChannelEvent),
+    ChannelEvent(
+        ChannelEvent,
+        Option<std::sync::Arc<crate::deployment::DeploymentSnapshot>>,
+    ),
     Recognized(RecognizedVoiceInput),
+    Web(super::web::WebInput),
 }
 
 pub(super) async fn process_recognized_voice(
@@ -36,16 +44,24 @@ pub(super) async fn process_recognized_voice(
     debug_output: bool,
     policy: &InteractionPolicies,
 ) -> anyhow::Result<()> {
-    if input.cancel.is_cancelled() || input.transcript.trim().is_empty() {
+    if input.cancel.is_cancelled()
+        || (input.audio.is_none() && input.live.is_none() && input.transcript.trim().is_empty())
+    {
         return Ok(());
     }
+    let deployment = input
+        .deployment
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("voice input not admitted to a deployment"))?;
     let (channel_id, channel) = resolve_event_channel(channels, &input.channel_id).await?;
     let channel = if let Some(binding) = &input.output {
         let output = &binding.producer;
         let transport: std::sync::Arc<dyn crate::modules::delivery::transport::DeliveryTransport> =
             binding.channel.clone();
         anyhow::ensure!(
-            output.request_id() == input.request_id
+            ((input.audio.is_none() && input.live.is_none())
+                || std::sync::Arc::ptr_eq(&channel, &binding.channel))
+                && output.request_id() == input.request_id
                 && output.owner().to_string() == input.user_id
                 && output.scope()
                     == VoiceSessionScope {
@@ -64,6 +80,8 @@ pub(super) async fn process_recognized_voice(
     if input.cancel.is_cancelled() {
         return Ok(());
     }
+    let admission =
+        super::speech::admit(&input, &deployment, channel.as_ref(), modules.tts.enabled()).await?;
     let target = DeliveryTarget {
         voice: Some(VoiceSessionScope {
             session_id: input.session_id,
@@ -80,6 +98,9 @@ pub(super) async fn process_recognized_voice(
             input.cancel,
         )
         .await;
+    turn.deployment = Some(deployment);
+    turn.live = input.live;
+    turn.speech = Some(admission.plan);
     turn.voice_scope = Some(VoiceSessionScope {
         session_id: input.session_id,
         device_boot_id: input.device_boot_id,
@@ -93,14 +114,15 @@ pub(super) async fn process_recognized_voice(
     tracing::debug!(session_id = %input.session_id, device_boot_id = %input.device_boot_id,
         generation_epoch = input.generation_epoch, "processing recognized voice input");
     let result = process_voice_response(
-        &input.transcript,
+        &admission.text,
+        admission.parts,
         &input.user_id,
         modules,
         channel.as_ref(),
         &target,
         &channel_id,
         event_bus,
-        debug_output,
+        debug_output && turn.live.is_none(),
         &policy.conversation,
         &policy.tools,
         &policy.cache,
@@ -114,8 +136,9 @@ pub(super) async fn process_recognized_voice(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn process_voice_response(
+async fn process_voice_response(
     text: &str,
+    parts: std::sync::Arc<[crate::media::NativePart]>,
     user_id: &str,
     modules: &InteractionServices,
     channel: &dyn ChannelAdapter,
@@ -130,29 +153,38 @@ pub(super) async fn process_voice_response(
     memory_config: &MemorySection,
     turn: &VoiceTurn,
 ) -> anyhow::Result<()> {
-    let result = match process_text(
-        text,
-        user_id,
-        modules,
-        channel,
-        target,
-        channel_id,
-        event_bus,
-        debug_output,
-        channel.capabilities().voice_output && channel.audio_streaming(),
-        true,
-        conversation_config,
-        tools_config,
-        cache_config,
-        cache_policy,
-        memory_config,
-        Some(turn),
-        true,
+    let plan = turn.speech.as_ref().expect("admitted speech plan");
+    let synthesize = plan.output == SpeechOutput::Synthesize;
+    let result = match crate::media::with_parts(
+        parts,
+        process_text(
+            text,
+            user_id,
+            modules,
+            channel,
+            target,
+            channel_id,
+            event_bus,
+            debug_output,
+            synthesize && channel.audio_streaming(),
+            false,
+            conversation_config,
+            tools_config,
+            cache_config,
+            cache_policy,
+            memory_config,
+            Some(turn),
+            true,
+        ),
     )
     .await
     {
         Ok(result) => result,
         Err(error) => {
+            if plan.input_facts.is_some() || plan.output.native() {
+                delivery::interrupt_response(modules, turn, Uuid::parse_str(user_id)?).await;
+                return Err(error);
+            }
             notify_interaction_error(
                 modules,
                 channel,
@@ -163,7 +195,7 @@ pub(super) async fn process_voice_response(
                 Some(text),
                 Some(&error),
                 debug_output,
-                true,
+                synthesize,
                 Some(turn),
             )
             .await;
@@ -171,12 +203,12 @@ pub(super) async fn process_voice_response(
         }
     };
 
-    if result.interrupted || turn_is_interrupted(Some(turn)) {
+    if result.silent || result.interrupted || turn_is_interrupted(Some(turn)) {
         return Ok(());
     }
 
     // Text delivery: only if not already streamed
-    if !result.streamed && channel.capabilities().text {
+    if !result.streamed && !result.text.is_empty() && channel.capabilities().text {
         debug_component_text(
             debug_output,
             "channel",
@@ -191,6 +223,9 @@ pub(super) async fn process_voice_response(
         )
         .await
         {
+            if plan.input_facts.is_some() {
+                return Err(error);
+            }
             log_channel_delivery_failure(channel, error).await;
             return Ok(());
         }
@@ -211,7 +246,26 @@ pub(super) async fn process_voice_response(
         .await;
     }
 
-    if channel.capabilities().voice_output && !result.audio_streamed {
+    if plan.output.native() {
+        let reply = turn
+            .native_reply
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("missing native speech terminal"))?;
+        if !super::context::validate_open_context(modules, turn, "first_output").await? {
+            return Ok(());
+        }
+        match delivery::native_audio(modules, target, turn, reply.audio.clone()).await {
+            Ok(record) if record.status == DeliveryStatus::Cancelled => {
+                turn.mark_interrupted_stage("playback_cancelled");
+                turn.token.cancel();
+            }
+            Err(error) => {
+                delivery::interrupt_response(modules, turn, Uuid::parse_str(user_id)?).await;
+                return Err(error);
+            }
+            Ok(_) => {}
+        }
+    } else if synthesize && !result.audio_streamed {
         let tts_delivery = deliver_tts_audio(
             modules,
             channel,
@@ -224,12 +278,20 @@ pub(super) async fn process_voice_response(
                 .as_ref()
                 .and_then(|plan| plan.speech.as_ref()),
             result.expression_plan.as_ref(),
-            result.expression_input.as_ref(),
-            result.tts_trace.clone(),
             debug_output,
             Some(turn),
+            result.tts_trace.as_ref(),
         )
         .await;
+        // A device may report an interruption before the input actor
+        // receives a cancellation. The submitted tail is not a heard answer.
+        if matches!(
+            tts_delivery,
+            TtsDeliveryOutcome::Observed(DeliveryStatus::Cancelled)
+        ) {
+            turn.mark_interrupted_stage("playback_cancelled");
+            turn.token.cancel();
+        }
         if let TtsDeliveryOutcome::Failed(stage) = tts_delivery
             && !turn_is_interrupted(Some(turn))
         {
@@ -250,31 +312,44 @@ pub(super) async fn process_voice_response(
         }
     }
 
-    let presented_finished = if let Some(response_id) = turn.response_id.get() {
-        match modules
-            .delivery
-            .list_deliveries(Uuid::parse_str(user_id)?, *response_id)
-            .await
-        {
-            Ok(deliveries) => {
-                let deliveries = deliveries
-                    .into_iter()
-                    .filter(|delivery| {
-                        delivery.media_kind
-                            == crate::modules::delivery::types::DeliveryMedium::Audio
-                    })
-                    .collect::<Vec<_>>();
-                !deliveries.is_empty()
-                    && deliveries.iter().all(|delivery| {
-                        delivery.status
-                            == crate::modules::delivery::types::DeliveryStatus::Completed
-                    })
-            }
-            Err(_) => false,
+    let owner = Uuid::parse_str(user_id)?;
+    let mut presented_finished = false;
+    if let (Some(&response), Some(scope)) = (turn.response_id.get(), turn.voice_scope) {
+        let records = modules.delivery.list_deliveries(owner, response).await?;
+        presented_finished = PlaybackEvidence {
+            owner,
+            response,
+            scope,
+            records: &records,
         }
-    } else {
-        false
-    };
+        .completed();
+        let incomplete = records.iter().find(|d| {
+            d.media_kind == DeliveryMedium::Audio
+                && (d.cancel_requested
+                    || !matches!(
+                        d.status,
+                        DeliveryStatus::Submitted | DeliveryStatus::Completed
+                    ))
+        });
+        if let Some(failed) = incomplete {
+            if let Some(trace) = &result.tts_trace {
+                trace
+                    .record(
+                        "playback_incomplete",
+                        "delivery",
+                        None,
+                        serde_json::json!({
+                            "status": failed.status, "accepted":failed.accepted_frames,
+                            "submitted":failed.submitted_frames,"presented":failed.presented_frames
+                        }),
+                    )
+                    .await;
+            }
+            turn.mark_interrupted_stage("playback_incomplete");
+            turn.token.cancel();
+            delivery::interrupt_response(modules, turn, owner).await;
+        }
+    }
     if !presented_finished && result.expression_plan.is_some() {
         if let Some(trace) = &result.tts_trace {
             trace
@@ -289,6 +364,7 @@ pub(super) async fn process_voice_response(
     }
     if let Some(plan) = &result.expression_plan
         && presented_finished
+        && super::context::validate_open_context(modules, turn, "post_speech").await?
     {
         execute_expression_and_trace(
             modules.expression.orchestrator(),
@@ -313,7 +389,11 @@ pub(super) async fn process_voice_response(
     }
 
     if let Some(pending) = result.pending_persistence {
-        persist_text_interaction(modules, pending, memory_config, event_bus, None).await;
+        let saved =
+            persist_text_interaction(modules, turn, pending, memory_config, event_bus, None).await;
+        if plan.input_facts.is_some() {
+            anyhow::ensure!(saved.is_some(), "speech history unavailable");
+        }
     }
 
     Ok(())

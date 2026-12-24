@@ -43,6 +43,45 @@ pub struct ScanProgress {
     pub recorded: u64,
     pub rejected: u64,
     pub last_failure: Option<(&'static str, &'static str)>,
+    /// Live invitation attempts are never counted as shadow decisions.
+    pub live: LiveProgress,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LiveProgress {
+    pub started: u64,
+    pub finished: u64,
+    pub no_opportunity: u64,
+    pub existing: u64,
+    pub retired: u64,
+    pub failed: u64,
+    pub submitted: u64,
+    pub presented: u64,
+    pub unconfirmed: u64,
+    pub elapsed_ms: u64,
+}
+
+impl LiveProgress {
+    fn record(&mut self, outcome: RunOutcome, elapsed: Duration) {
+        use crate::modules::delivery::types::DeliveryStatus;
+        self.finished += 1;
+        self.elapsed_ms = self.elapsed_ms.saturating_add(elapsed.as_millis() as u64);
+        match outcome {
+            RunOutcome::NoOpportunity => self.no_opportunity += 1,
+            RunOutcome::Existing => self.existing += 1,
+            RunOutcome::Retired => self.retired += 1,
+            RunOutcome::Failed(stage) => {
+                self.failed += 1;
+                tracing::warn!(
+                    stage,
+                    "original Companion attempt ended without confirmed output"
+                );
+            }
+            RunOutcome::Observed(DeliveryStatus::Submitted) => self.submitted += 1,
+            RunOutcome::Observed(DeliveryStatus::Completed) => self.presented += 1,
+            RunOutcome::Observed(_) => self.unconfirmed += 1,
+        }
+    }
 }
 
 pub struct CompanionService {
@@ -212,12 +251,12 @@ impl CompanionService {
                     _ = service.cancel.cancelled() => break,
                     result = live_tasks.join_next(), if !live_tasks.is_empty() => {
                         match result.expect("nonempty live tasks") {
-                            Ok((id, channel, outcome)) => {
+                            Ok((id, channel, outcome, elapsed)) => {
                                 active_channels.remove(&channel);
                                 if matches!(outcome, RunOutcome::NoOpportunity) {
                                     attempted.remove(&id);
                                 }
-                                report_live_outcome(outcome);
+                                service.scan_progress.lock().expect("companion progress").live.record(outcome, elapsed);
                             }
                             Err(error) => {
                                 service.close();
@@ -279,8 +318,21 @@ impl CompanionService {
                                 attempted.insert(id, pending.expires_at);
                                 inspected.insert(id, pending.expires_at);
                                 let runner = runner.clone();
-                                live_tasks
-                                    .spawn(async move { (id, channel, runner.run(pending).await) });
+                                service
+                                    .scan_progress
+                                    .lock()
+                                    .expect("companion progress")
+                                    .live
+                                    .started += 1;
+                                live_tasks.spawn(async move {
+                                    let started = tokio::time::Instant::now();
+                                    let outcome = runner.run(pending).await;
+                                    let elapsed = started.elapsed();
+                                    tracing::debug!(purpose = "live_invitation", candidate_id = %id, ?outcome,
+                                        elapsed_ms = elapsed.as_millis() as u64, model_requests = 0,
+                                        synthesis_cost_usd = "unknown", "Companion live attempt");
+                                    (id, channel, outcome, elapsed)
+                                });
                             }
                         }
                         Err(_) => tracing::warn!(
@@ -294,7 +346,12 @@ impl CompanionService {
             // with outstanding attempts while shared dependencies are released.
             while let Some(result) = live_tasks.join_next().await {
                 match result {
-                    Ok((_, _, outcome)) => report_live_outcome(outcome),
+                    Ok((_, _, outcome, elapsed)) => service
+                        .scan_progress
+                        .lock()
+                        .expect("companion progress")
+                        .live
+                        .record(outcome, elapsed),
                     Err(error) if failure.is_none() => failure = Some(error.into()),
                     Err(_) => (),
                 }
@@ -441,18 +498,5 @@ fn live_error(error: LiveError) -> RepoError {
         LiveError::Unavailable(_) | LiveError::CommitUnknown { .. } => {
             RepoError::Unavailable("live Companion completion unconfirmed".into())
         }
-    }
-}
-
-fn report_live_outcome(outcome: RunOutcome) {
-    match outcome {
-        RunOutcome::Failed(stage) => tracing::warn!(
-            stage,
-            "original Companion attempt ended without confirmed output"
-        ),
-        RunOutcome::Observed(status) => {
-            tracing::debug!(?status, "original Companion Delivery observation recorded")
-        }
-        RunOutcome::NoOpportunity | RunOutcome::Existing | RunOutcome::Retired => (),
     }
 }

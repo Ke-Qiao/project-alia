@@ -73,6 +73,10 @@ impl SensorReadProvider for EmbeddedSensorReadProvider {
         _definition: &ServerSensorDefinition,
     ) -> anyhow::Result<ServerSensorReading> {
         let remote_sensor_id = embedded_sensor_remote_id(&self.channel_id, sensor_id);
+        anyhow::ensure!(
+            remote_sensor_id != crate::channels::posture::SENSOR_ID,
+            "use account-scoped device posture"
+        );
         let mut client = self.client().await?;
         let response = match client
             .read_sensor(auth_request_with_signing_key(
@@ -137,8 +141,9 @@ pub fn embedded_sensor_remote_id(channel_id: &str, sensor_id: &str) -> String {
 pub async fn mirror_embedded_sensor_definitions(
     registry: &SensorRegistry,
     channel_id: &str,
-    definitions: Vec<alia_proto::sensor::SensorDefinition>,
+    mut definitions: Vec<alia_proto::sensor::SensorDefinition>,
 ) -> anyhow::Result<usize> {
+    definitions.retain(|definition| definition.sensor_id != crate::channels::posture::SENSOR_ID);
     let source = embedded_sensor_source(channel_id);
     let now = Utc::now();
     let mut active_sensor_ids = HashSet::with_capacity(definitions.len());
@@ -174,7 +179,7 @@ pub async fn ingest_embedded_sensor_reading(
     channel_id: &str,
     reading: &alia_proto::sensor::SensorReading,
 ) -> anyhow::Result<()> {
-    if !reading.available {
+    if !reading.available || reading.sensor_id == crate::channels::posture::SENSOR_ID {
         return Ok(());
     }
 

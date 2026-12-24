@@ -68,9 +68,6 @@ impl TurnController {
             return Ok(TurnDecision::Stale);
         }
         Ok(match observation.state {
-            TurnState::Complete if observation.transcript.trim().is_empty() => {
-                TurnDecision::ContinueListening
-            }
             TurnState::Complete => TurnDecision::Respond {
                 generation_epoch: self.invalidate()?,
                 transcript: observation.transcript.trim().to_string(),
@@ -186,7 +183,10 @@ mod tests {
             controller
                 .observe(&evidence(id, TurnState::Complete, " "), 2)
                 .unwrap(),
-            TurnDecision::ContinueListening
+            TurnDecision::Respond {
+                generation_epoch: 2,
+                transcript: String::new(),
+            }
         );
     }
     #[test]

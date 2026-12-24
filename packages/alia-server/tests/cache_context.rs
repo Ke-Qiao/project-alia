@@ -14,7 +14,7 @@ use alia_server::{
         },
         platform::migrations,
     },
-    providers::{adapter::*, embedding::NoopEmbedding},
+    providers::{adapter::*, embedding::DisabledEmbedding},
 };
 use futures::FutureExt;
 #[cfg(feature = "insights")]
@@ -83,7 +83,7 @@ impl Fixture {
             .sqlx_logging(false)
             .set_schema_search_path(format!("{schema},public"));
         let db = Database::connect(options).await.unwrap();
-        let context = Arc::new(ContextService::new(db.clone(), Arc::new(NoopEmbedding)));
+        let context = Arc::new(ContextService::new(db.clone(), Arc::new(DisabledEmbedding)));
         let f = Self {
             admin,
             cache: Arc::new(CacheService::with_database(db.clone())),
@@ -880,6 +880,14 @@ mod insights {
         )
         .unwrap();
         config.policies.insights.enabled = true;
+        let id = config.deployment.conversation.clone();
+        config.deployment.cache_review = Some(id.clone());
+        config.deployment.maintenance = Some(id.clone());
+        let deployment = alia_server::deployment::DeploymentManager::new(
+            &config,
+            std::collections::HashMap::from([(id, llm.service())]),
+        )
+        .unwrap();
         let mut service = InsightService::with_runtime(InsightDependencies {
             config: config.policies.insights,
             db: f.db.clone(),
@@ -888,7 +896,7 @@ mod insights {
             scheduler: None,
             conditions: None,
             memory,
-            llm: Some(llm.service()),
+            deployment: Some(Arc::new(deployment)),
             embedding: Some(embedding),
             cache: Some(f.cache.clone()),
         })

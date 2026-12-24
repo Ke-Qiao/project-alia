@@ -151,5 +151,23 @@ pub(crate) async fn lock_invitation_grant(
     if locked_digest != initial.digest()? || locked != *initial {
         return Err(revoked());
     }
+    // An opportunity was observed while this conversation was idle. New user
+    // input invalidates that opportunity even if its audio lease is still live.
+    // History reconstruction uses read_history_identity, never this live gate.
+    if tx
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM chat_messages
+         WHERE session_id=$1 AND role='user' AND created_at>$2 LIMIT 1",
+            [
+                locked.candidate.observation.conversation_id.into(),
+                locked.opportunity.observed_at.into(),
+            ],
+        ))
+        .await?
+        .is_some()
+    {
+        return Err(revoked());
+    }
     Ok((locked, locked_digest))
 }

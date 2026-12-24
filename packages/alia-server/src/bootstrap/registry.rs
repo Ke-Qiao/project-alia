@@ -1,4 +1,4 @@
-use crate::providers::llm::LlmService;
+use crate::deployment::DeploymentManager;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,13 +9,14 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent_runner::AgentRunner;
 use crate::expression::ExpressionRuntime;
 use crate::modules::platform::lifecycle::{ModuleHealth, ModuleLifecycle};
 use crate::{
     modules::{
         interaction::{
             cache::CacheService, conversation::ConversationService, persona::PersonaService,
-            routing::RouterService, skills::SkillRegistry,
+            skills::SkillRegistry,
         },
         platform::insights::InsightService,
     },
@@ -30,11 +31,8 @@ pub struct ModuleRegistry {
     pub(crate) health_gate: Mutex<()>,
     pub(crate) health_cancel: CancellationToken,
     // AI adapters
-    pub llm: Arc<LlmService>,
-    pub minor_llm: Arc<LlmService>,
-    pub major_llm: Arc<LlmService>,
-    pub memory_capture_llm: Option<Arc<LlmService>>,
-    pub sentence_expression_llm: Option<Arc<LlmService>>,
+    pub runner: Arc<dyn AgentRunner>,
+    pub deployment: Arc<DeploymentManager>,
     pub stt: Arc<dyn SttAdapter>,
     pub tts: Arc<dyn TtsAdapter>,
     pub embedding: Arc<dyn EmbeddingAdapter>,
@@ -48,7 +46,6 @@ pub struct ModuleRegistry {
     pub skills: Arc<SkillRegistry>,
     pub persona: Arc<PersonaService>,
     pub insights: Arc<InsightService>,
-    pub router: Arc<RouterService>,
     // Infrastructure
     pub rule_engine: Arc<dyn RuleEvaluator>,
     pub scheduler: Arc<dyn SchedulerBackend>,
@@ -59,7 +56,7 @@ pub struct ModuleRegistry {
     pub extensions: Vec<Arc<dyn ModuleLifecycle>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct ModuleSettingsApplyReport {
     pub module: String,
     pub applied: Vec<String>,
@@ -78,54 +75,50 @@ impl ModuleRegistry {
 
     /// Aggregate health check for GET /health endpoint
     pub async fn health(&self) -> HashMap<String, ModuleHealth> {
-        let mut modules: Vec<(&str, &dyn ModuleLifecycle)> = self
-            .llm_roles()
-            .into_iter()
-            .map(|(role, llm)| (role, llm.as_ref() as &dyn ModuleLifecycle))
-            .collect();
+        let snapshot = self.deployment.snapshot();
+        let mut modules: Vec<(&str, &dyn ModuleLifecycle)> = Vec::new();
+        if let Ok(active) = &snapshot {
+            for (name, binding) in [
+                ("model.conversation", Some(&active.conversation)),
+                ("model.memory_capture", active.memory_capture.as_ref()),
+                ("model.maintenance", active.maintenance.as_ref()),
+                ("model.insights", active.insights.as_ref()),
+                ("model.cache_review", active.cache_review.as_ref()),
+            ] {
+                if let Some(binding) = binding {
+                    modules.push((name, binding.client.as_ref()));
+                }
+            }
+        }
+        if self.stt.enabled() {
+            modules.push(("stt", self.stt.as_ref()));
+        }
+        if self.tts.enabled() {
+            modules.push(("tts", self.tts.as_ref()));
+        }
+        if self.embedding.enabled() {
+            modules.push(("embedding", self.embedding.as_ref()));
+        }
         modules.extend([
-            ("stt", self.stt.as_ref() as &dyn ModuleLifecycle),
-            ("tts", self.tts.as_ref()),
-            ("embedding", self.embedding.as_ref()),
+            ("harness", self.runner.as_ref() as &dyn ModuleLifecycle),
             ("conversation", self.conversation.as_ref()),
             ("memory", self.memory.as_ref()),
             ("cache", self.cache.as_ref()),
             ("skills", self.skills.as_ref()),
             ("persona", self.persona.as_ref()),
             ("insights", self.insights.as_ref()),
-            ("router", self.router.as_ref()),
             ("rule_engine", self.rule_engine.as_ref()),
             ("scheduler", self.scheduler.as_ref()),
             ("tools", self.tools.as_ref()),
         ]);
-        aggregate_health(&modules, &self.health_gate, &self.health_cancel).await
-    }
-
-    fn llm_roles(&self) -> Vec<(&'static str, &Arc<LlmService>)> {
-        [
-            ("llm.default", Some(&self.llm)),
-            ("llm.minor", Some(&self.minor_llm)),
-            ("llm.major", Some(&self.major_llm)),
-            ("llm.memory_capture", self.memory_capture_llm.as_ref()),
-            (
-                "llm.sentence_expression",
-                self.sentence_expression_llm.as_ref(),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(role, llm)| llm.map(|llm| (role, llm)))
-        .collect()
-    }
-
-    /// A configured instance may serve multiple roles but has one lifecycle.
-    pub(crate) fn unique_llms(&self) -> Vec<&Arc<LlmService>> {
-        let mut unique: Vec<&Arc<LlmService>> = Vec::new();
-        for (_, llm) in self.llm_roles() {
-            if !unique.iter().any(|known| Arc::ptr_eq(known, llm)) {
-                unique.push(llm);
-            }
+        let mut result = aggregate_health(&modules, &self.health_gate, &self.health_cancel).await;
+        if snapshot.is_err() {
+            result.insert(
+                "deployment".into(),
+                ModuleHealth::Unhealthy("model deployment unavailable".into()),
+            );
         }
-        unique
+        result
     }
 
     /// Apply runtime settings to modules that support hot reload.
@@ -133,22 +126,14 @@ impl ModuleRegistry {
         &self,
         updates: &BTreeMap<String, Value>,
     ) -> Vec<ModuleSettingsApplyReport> {
-        let mut modules: Vec<&dyn ModuleLifecycle> = self
-            .unique_llms()
-            .into_iter()
-            .map(|llm| llm.as_ref() as &dyn ModuleLifecycle)
-            .collect();
-        modules.extend([
-            self.stt.as_ref() as &dyn ModuleLifecycle,
-            self.tts.as_ref(),
-            self.embedding.as_ref(),
+        let modules: &[&dyn ModuleLifecycle] = &[
+            self.runner.as_ref(),
             self.cache.as_ref(),
             self.skills.as_ref(),
-            self.router.as_ref(),
             self.insights.as_ref(),
             self.rule_engine.as_ref(),
             self.tools.as_ref(),
-        ]);
+        ];
 
         let mut reports = Vec::new();
         for module in modules {

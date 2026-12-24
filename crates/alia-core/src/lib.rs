@@ -6,6 +6,7 @@ pub mod delivery;
 pub mod embodiment;
 pub mod output_control;
 pub mod playback_control;
+pub mod resampler;
 pub mod text_delivery;
 pub mod turn;
 pub mod voice;

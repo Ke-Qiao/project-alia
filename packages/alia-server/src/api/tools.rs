@@ -9,11 +9,15 @@ use uuid::Uuid;
 
 use super::effects::ExecutionApiError;
 use crate::auth::AuthUser;
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::modules::execution::types::EffectRecord;
 use crate::providers::adapter::{ToolCall, ToolContext, ToolDefinition};
 use crate::state::AppState;
 use crate::tools::builtin::to_openai_functions;
+use crate::tools::mcp::{
+    McpStatus,
+    oauth::{AuthorizationFinish, AuthorizationStart, ProviderCallback},
+};
 
 // ========== Request/Response Types ==========
 
@@ -42,6 +46,8 @@ pub struct OpenAIFunctionsResponse {
 // ========== Handlers ==========
 
 /// List all available tools
+#[utoipa::path(get, path = "/api/v1/tools", tag = "tools", security(("bearer" = [])),
+    responses((status = 200, body = Vec<ToolDefinition>), (status = 401, description = "Authentication required")))]
 async fn list_tools(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -114,6 +120,9 @@ pub async fn execute_tool(
 }
 
 /// Get a specific tool definition
+#[utoipa::path(get, path = "/api/v1/tools/{name}", tag = "tools", security(("bearer" = [])),
+    params(("name" = String, Path, description = "Registered tool name")),
+    responses((status = 200, body = ToolDefinition), (status = 401, description = "Authentication required"), (status = 404, description = "Tool unavailable to the current member")))]
 async fn get_tool(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -132,26 +141,30 @@ async fn get_tool(
 
 /// MCP manages configured services only; executable paths/endpoints and
 /// credentials cannot be supplied by an API request or a model argument.
+#[utoipa::path(get, path = "/api/v1/tools/mcp/services", tag = "tools", security(("bearer" = [])),
+    responses((status = 200, body = Vec<crate::tools::mcp::McpStatus>), (status = 401, description = "Authentication required"), (status = 403, description = "Unavailable to this account")))]
 async fn list_mcp(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> Result<Json<Vec<crate::tools::mcp::McpStatus>>> {
-    super::plugins::require_admin(&auth)?;
-    super::plugins::require_current_actor(&state.db, &auth, true, false).await?;
-    Ok(Json(state.mcp.statuses().await))
+    Ok(Json(state.mcp.statuses_for(auth.id, &auth.role).await))
 }
+#[utoipa::path(post, path = "/api/v1/tools/mcp/services/{id}/restart", tag = "tools", security(("bearer" = [])),
+    params(("id" = String, Path)), responses((status = 200, body = McpStatus), (status = 401), (status = 403), (status = 409)))]
 async fn restart_mcp(
     State(state): State<AppState>,
     auth: AuthUser,
     axum::extract::Path(id): axum::extract::Path<String>,
-) -> Result<Json<serde_json::Value>> {
+) -> Result<Json<McpStatus>> {
     mutate_mcp(state, auth, id, true).await
 }
+#[utoipa::path(post, path = "/api/v1/tools/mcp/services/{id}/stop", tag = "tools", security(("bearer" = [])),
+    params(("id" = String, Path)), responses((status = 200, body = McpStatus), (status = 401), (status = 403), (status = 409)))]
 async fn stop_mcp(
     State(state): State<AppState>,
     auth: AuthUser,
     axum::extract::Path(id): axum::extract::Path<String>,
-) -> Result<Json<serde_json::Value>> {
+) -> Result<Json<McpStatus>> {
     mutate_mcp(state, auth, id, false).await
 }
 
@@ -160,9 +173,7 @@ async fn mutate_mcp(
     auth: AuthUser,
     id: String,
     restart: bool,
-) -> Result<Json<serde_json::Value>> {
-    use crate::error::AppError;
-    super::plugins::require_admin(&auth)?;
+) -> Result<Json<McpStatus>> {
     let (reply, response) = tokio::sync::oneshot::channel();
     let db = state.db.clone();
     let manager = state.mcp.clone();
@@ -171,16 +182,33 @@ async fn mutate_mcp(
     state
         .runtime_tasks
         .try_spawn("mcp_management", async move {
-            let result: Result<serde_json::Value> = async {
+            let result: Result<McpStatus> = async {
                 let tx = db.begin().await?;
-                super::plugins::require_current_actor(&tx, &auth, true, true).await?;
+                use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+                let authorized = tx.query_one(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+                    "SELECT id FROM users WHERE id=$1 AND status='active' AND role IN ('admin','maintainer') FOR SHARE",
+                    [auth.id.into()])).await?;
+                if authorized.is_none() { return Err(AppError::Forbidden); }
+                if !manager
+                    .statuses_for(auth.id, &auth.role)
+                    .await
+                    .iter()
+                    .any(|s| s.id == id && s.can_manage)
+                {
+                    return Err(AppError::Forbidden);
+                }
                 if restart {
                     manager.restart(&id).await?;
                 } else {
                     manager.stop(&id).await?;
                 }
                 tx.commit().await?;
-                Ok(serde_json::json!({"id":id,"state":if restart {"connecting"} else {"stopped"}}))
+                manager
+                    .statuses_for(auth.id, &auth.role)
+                    .await
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .ok_or(AppError::Forbidden)
             }
             .await;
             let _ = reply.send(result);
@@ -197,11 +225,86 @@ async fn mutate_mcp(
         .map(Json)
 }
 
+#[utoipa::path(post, path = "/api/v1/tools/mcp/services/{id}/authorization", tag = "tools", security(("bearer" = [])),
+    params(("id" = String, Path)), responses((status = 200, body = AuthorizationStart), (status = 401), (status = 403), (status = 409), (status = 503)))]
+async fn start_mcp_authorization(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<impl axum::response::IntoResponse> {
+    let tx = state.db.begin().await?;
+    super::plugins::require_current_actor(&tx, &auth, false, true).await?;
+    let challenge = state.mcp.start_authorization(&id, auth.id).await?;
+    tx.commit().await?;
+    Ok(([("cache-control", "no-store")], Json(challenge)))
+}
+
+// Only the provider's opaque code lands here. The browser receives a single-use
+// receipt and must prove the initiating Alia account and browser tab to redeem it.
+async fn mcp_authorization_callback(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<ProviderCallback>,
+) -> Result<impl axum::response::IntoResponse> {
+    let target = state.mcp.receive_authorization(&id, query).await?;
+    Ok((
+        [
+            ("cache-control", "no-store"),
+            ("referrer-policy", "no-referrer"),
+        ],
+        axum::response::Redirect::to(&target),
+    ))
+}
+
+#[utoipa::path(post, path = "/api/v1/tools/mcp/services/{id}/authorization/finish", tag = "tools", security(("bearer" = [])),
+    params(("id" = String, Path)), request_body = AuthorizationFinish, responses((status = 204), (status = 401), (status = 403), (status = 409), (status = 503)))]
+async fn finish_mcp_authorization(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(proof): Json<AuthorizationFinish>,
+) -> Result<axum::http::StatusCode> {
+    let (reply, response) = tokio::sync::oneshot::channel();
+    let manager = state.mcp.clone();
+    let db = state.db.clone();
+    state
+        .runtime_tasks
+        .try_spawn("mcp_authorization", async move {
+            let result: Result<()> = async {
+                let tx = db.begin().await?;
+                super::plugins::require_current_actor(&tx, &auth, false, true).await?;
+                manager.finish_authorization(&id, auth.id, proof).await?;
+                tx.commit().await?;
+                Ok(())
+            }
+            .await;
+            let _ = reply.send(result);
+            Ok(())
+        })
+        .map_err(|_| AppError::Unavailable("MCP runtime is stopping"))?;
+    response
+        .await
+        .map_err(|_| AppError::Unavailable("Check service state and retry authorization"))??;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
 // ========== Routes ==========
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/tools/mcp/services", get(list_mcp))
+        .route(
+            "/tools/mcp/services/{id}/authorization",
+            post(start_mcp_authorization),
+        )
+        .route(
+            "/tools/mcp/services/{id}/authorization/callback",
+            get(mcp_authorization_callback),
+        )
+        .route(
+            "/tools/mcp/services/{id}/authorization/finish",
+            post(finish_mcp_authorization),
+        )
         .route("/tools/mcp/services/{id}/restart", post(restart_mcp))
         .route("/tools/mcp/services/{id}/stop", post(stop_mcp))
         .route("/tools", get(list_tools))

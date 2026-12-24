@@ -55,6 +55,7 @@ async fn signed_system_start_stop_and_disconnect_use_real_server_ownership() {
         binding.unbind("server").await.unwrap();
         let issued = alia_transport::current_unix_timestamp().unwrap();
         let public = key.public_key_bytes();
+        binding.authorize_next_binding(&public).await.unwrap();
         let payload = alia_transport::bind_payload("server", "server", &endpoint, &public, issued);
         binding.bind("server", "server", &endpoint, &public, &alia_transport::sign_payload(key.signing_key(), &payload), issued).await.unwrap();
         assert!(!binding.status().await.dev_skip_auth);

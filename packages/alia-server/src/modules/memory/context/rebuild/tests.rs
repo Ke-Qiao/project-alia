@@ -4,7 +4,7 @@ use crate::{
     config::ServerConfig,
     expression::{AppraisalEvent, ExpressionRuntime, rule_based_user_appraisals},
     modules::{memory::source::capture_source_epochs, platform::migrations},
-    providers::embedding::NoopEmbedding,
+    providers::embedding::DisabledEmbedding,
 };
 use futures::FutureExt;
 use sea_orm::{ConnectOptions, Database, DatabaseConnection};
@@ -90,7 +90,7 @@ impl Fixture {
     }
 
     fn service(&self) -> ContextService {
-        ContextService::new(self.db.clone(), Arc::new(NoopEmbedding))
+        ContextService::new(self.db.clone(), Arc::new(DisabledEmbedding))
     }
 
     async fn seed(&self) -> AppraisalReceipt {

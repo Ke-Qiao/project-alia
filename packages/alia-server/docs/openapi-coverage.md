@@ -1,15 +1,18 @@
 # OpenAPI coverage
 
-Updated 2026-11-11. One operation is one explicitly registered HTTP method and path. The table matches [router mounts](../src/api/mod.rs) and handler `#[utoipa::path]` declarations registered in [`ApiDoc.paths`](../src/openapi.rs). It excludes Axum's implicit HEAD handling and routes outside `src/api/`, such as WebSocket, Scalar, and setup routes. The health check is mounted at `/health`; the other API modules are mounted under `/api/v1`.
+One operation is one explicitly registered HTTP method and path. The table matches [router mounts](../src/api/mod.rs) and handler `#[utoipa::path]` declarations registered in [`ApiDoc.paths`](../src/openapi.rs). It excludes Axum's implicit HEAD handling and routes outside `src/api/`, such as WebSocket, Scalar, and setup routes. The health check is mounted at `/health`; the other API modules are mounted under `/api/v1`.
 
-47 of 143 explicitly registered HTTP operations are declared, leaving 96 for later batches. All eight planned additions are included: logout, `PATCH /api/v1/users/me`, and the six conversation operations. Expression traces required two schemas outside `api/`, within the five-type limit.
+The generated [OpenAPI document](../../../clients/web/openapi/openapi.json) is the current inventory. This table tracks coverage by area.
 
 | API file | Declared operations | Undeclared methods and paths | Notes |
 | --- | ---: | --- | --- |
 | `auth.rs` | 4 | — | All registered operations declared. |
 | `channels.rs` | 0 | `GET /api/v1/channels`<br>`POST /api/v1/channels/{channel_id}/restart` | Pending later contract batches. |
 | `companion.rs` | 4 | — | All registered operations declared. |
-| `conversations.rs` | 6 | — | All six operations added; traces require only two schemas outside api/. Payloads remain arbitrary JSON. |
+| `conversations.rs` | 11 | — | Owner-only upload, preview, withdrawal and ordered message submission. |
+| `deployment.rs` | 2 | — | Administrator read and versioned publication. |
+| `graphs.rs` | 5 | — | Administrator workspace, draft, replacement, preview and publication. |
+| `replay.rs` | 2 | — | Owner-scoped turn list and redacted graph replay. |
 | `deliveries.rs` | 6 | — | All registered operations declared. |
 | `devices.rs` | 0 | `GET /api/v1/device`<br>`GET /api/v1/device/status`<br>`POST /api/v1/device/bind`<br>`POST /api/v1/device/unbind`<br>`GET /api/v1/device/settings`<br>`PATCH /api/v1/device/settings`<br>`GET /api/v1/device/settings/direct-responses`<br>`POST /api/v1/device/settings/direct-responses`<br>`DELETE /api/v1/device/settings/direct-responses/{id}` | Pending later contract batches. |
 | `effects.rs` | 4 | — | All registered operations declared. |
@@ -29,12 +32,12 @@ Updated 2026-11-11. One operation is one explicitly registered HTTP method and p
 | `skills.rs` | 2 | `POST /api/v1/skills/match`<br>`POST /api/v1/skills`<br>`PUT /api/v1/skills/{name}`<br>`DELETE /api/v1/skills/{name}` | Existing declared operations still need a later audit of operation-specific errors. |
 | `tools.rs` | 1 | `GET /api/v1/tools/mcp/services`<br>`POST /api/v1/tools/mcp/services/{id}/restart`<br>`POST /api/v1/tools/mcp/services/{id}/stop`<br>`GET /api/v1/tools`<br>`GET /api/v1/tools/openai`<br>`GET /api/v1/tools/{name}` | Pending later contract batches. |
 | `users.rs` | 6 | — | Existing declared operations still need a later audit of operation-specific errors. |
-| `voice.rs` | 1 | `POST /api/v1/voice/chat`<br>`POST /api/v1/voice/chat/{channel_id}`<br>`GET /api/v1/voice/capabilities`<br>`POST /api/v1/voice/transcribe`<br>`POST /api/v1/voice/synthesize` | Pending later contract batches. |
+| `voice.rs` | 1 | `GET /api/v1/voice/capabilities`<br>`POST /api/v1/voice/transcribe`<br>`POST /api/v1/voice/synthesize` | Pending later contract batches. |
 | `wasm_plugins.rs` | 0 | `GET /api/v1/plugins/wasm`<br>`POST /api/v1/plugins/wasm`<br>`PUT /api/v1/plugins/wasm/{name}`<br>`DELETE /api/v1/plugins/wasm/{name}`<br>`POST /api/v1/plugins/wasm/{name}/enable`<br>`POST /api/v1/plugins/wasm/{name}/revoke` | Pending later contract batches. |
 
 ## Behavior recorded while adding contracts
 
-- Conversation details, deletion, messages, events and expression traces require ownership or an administrator role. Missing conversations return 404; another user's existing conversation returns 403.
+- Conversation details, deletion, history, events and expression traces require ownership or an administrator role. Missing conversations return 404. Only the Web conversation owner may submit input, upload, preview or withdraw a file. An administrator viewing a different account's history sees unavailable attachments.
 - Conversation query limits accept zero. Lists default to 100 and clamp to 500; messages/events/traces default to 1000 and clamp to 5000. Trace limits count source events, and the returned traces are grouped and ordered by turn UUID.
 - In conversation operations, malformed path UUIDs and query values are rejected by Axum with plain-text 400 responses before the handler runs; they do not use `ErrorResponse`.
 - Event payloads and expression diagnostics can carry any JSON value, including arrays and scalars. Their schemas do not require an object.

@@ -238,6 +238,7 @@ fn explicit_hold_then_immediate_resume_never_replays_cue_but_retains_voice_tail(
     assert_eq!(buffer.next_sample(), 0);
     assert_eq!(voice.snapshot(1).submitted_source_frames, Some(0));
     assert_eq!(cue.snapshot(1).submitted_source_frames, Some(0));
+    owner.observe_capture(1, true).unwrap();
     let resume = ControlCommand {
         command_id: uuid::Uuid::new_v4(),
         sequence: 2,
@@ -245,7 +246,7 @@ fn explicit_hold_then_immediate_resume_never_replays_cue_but_retains_voice_tail(
             authorization: ResumeAuthorization {
                 kind: ResumeKind::ExplicitContinue,
                 detection_id: uuid::Uuid::new_v4(),
-                through_sequence: 0,
+                through_sequence: 1,
             },
         },
         ..pause

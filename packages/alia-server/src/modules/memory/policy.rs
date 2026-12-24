@@ -84,6 +84,14 @@ pub fn sensitive_memory_allowed_for_source(source: &str) -> bool {
     )
 }
 
+pub(super) fn capture_importance_threshold(configured: f32, intraday: bool) -> f32 {
+    if intraday {
+        configured.min(0.35)
+    } else {
+        configured
+    }
+}
+
 pub fn normalize_memory_layer(layer: &str) -> String {
     match layer.trim().to_ascii_lowercase().as_str() {
         "core" => "core".to_string(),

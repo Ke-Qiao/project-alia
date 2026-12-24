@@ -16,14 +16,12 @@ context and available tools. The LLM then decides whether to call tools.
 ## Runtime Flow
 
 1. Authorized user input enters Interaction.
-2. Interaction routing and the skill registry decide whether a skill context is relevant.
+2. The host checks for an explicit focus change and resolves matching skills against the current catalog. A request with an unclear target gets a clarification without tools.
 3. The skill contributes a prompt template and a bounded set of tool names.
-4. The tool registry resolves those names into tool definitions.
-5. The LLM receives the prompt plus tool definitions.
-6. Rig AgentRun processes native function/tool calls. Text resembling a tool
-   invocation remains text; there is no text-based execution fallback.
-7. Execution validates identity, policy, implementation and approval, records
-   the effect, and returns its actual result or uncertainty to the LLM loop.
+4. Interaction checks permissions, the runner and the capabilities of the admitted model. An eligible turn selects definitions from the tool registry.
+5. The runner requests a model response from the host, which sends the allowed definitions and tool choice.
+6. The host validates all native calls in the response and gives the runner one reference per admitted call.
+7. When the runner redeems a reference, Execution checks arguments, permissions and approval, then records the operation. The host returns the visible result or explains a refusal or pending confirmation.
 8. Final assistant text is delivered and persisted.
 
 ## Tool Registration
@@ -44,9 +42,10 @@ in the [plugin contract](../architecture/plugin-contract.md). External
 tools must use the same Execution authority; tool descriptions and responses
 remain source-tagged data.
 
-Rust tool authors implement Rig `Tool` with one `Deserialize + JsonSchema`
+Rust tool authors implement `AliaTool` with one `Deserialize + JsonSchema`
 argument type and register a `ToolEntry` with an implementation revision and
-host policy. Dynamic schemas use the same bounded local validator. See
+host policy. Agent runners translate `ToolDefinition` and `ToolResult` at
+their boundary. Dynamic schemas use the same bounded local validator. See
 [MCP configuration](../operations/mcp-tools.md) and
 [WASM packages](../operations/wasm-plugins.md) for external registrations.
 
@@ -91,7 +90,7 @@ is layered filtering:
 - database `routing_keywords` and `routing_text` provide the lexical candidate
   pool
 - embeddings persisted in `routing_embedding` can narrow candidates quickly
-- a lightweight minor LLM can filter the candidate pool before major LLM use
+- the host ranks authorized tools against the message and skill preferences within the configured limit
 - insights can improve catalog keywords, examples, and routing text during idle
   time
 

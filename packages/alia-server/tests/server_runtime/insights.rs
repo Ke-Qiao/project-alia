@@ -61,6 +61,8 @@ impl ControlledLlm {
 }
 
 fn enable_insights(f: &mut Fixture) {
+    f.config.deployment.insights = Some(f.config.deployment.conversation.clone());
+    f.config.deployment.maintenance = Some(f.config.deployment.conversation.clone());
     f.config.policies.memory.enabled = true;
     f.config.policies.insights.enabled = true;
     f.config.policies.insights.extraction_enabled = true;
@@ -139,7 +141,7 @@ async fn extraction_uses_current_source_epoch_without_comparing_server_and_datab
         *llm.response.lock().unwrap() = serde_json::json!({
             "memories": [{"content": "Current source preference", "confidence": 0.9}]
         }).to_string();
-        let runtime = f.builder().with_major_llm(llm.service()).build().await.unwrap();
+        let runtime = f.builder().with_llm(llm.service()).build().await.unwrap();
         let state = runtime.state().clone();
         let owner = user(&state).await;
         let foreign_owner = user(&state).await;
@@ -194,12 +196,7 @@ async fn stale_snapshot_reaches_trigger_as_error_and_persists_failure_log() {
     with_fixture(|mut f| async move {
         enable_insights(&mut f);
         let llm = ControlledLlm::new(true);
-        let runtime = f
-            .builder()
-            .with_major_llm(llm.service())
-            .build()
-            .await
-            .unwrap();
+        let runtime = f.builder().with_llm(llm.service()).build().await.unwrap();
         let state = runtime.state().clone();
         let owner = user(&state).await;
         let id = seed(&state, owner).await;
@@ -252,7 +249,7 @@ async fn log_insert_failure_is_error_even_when_memory_batch_already_committed() 
     with_fixture(|mut f| async move {
         enable_insights(&mut f);
         let llm = ControlledLlm::new(false);
-        let runtime = f.builder().with_major_llm(llm.service()).build().await.unwrap();
+        let runtime = f.builder().with_llm(llm.service()).build().await.unwrap();
         let state = runtime.state().clone();
         let owner = user(&state).await;
         let id = seed(&state, owner).await;
@@ -284,7 +281,7 @@ async fn disabled_cached_user_is_rejected_by_trigger_and_schedule_without_llm() 
     with_fixture(|mut f| async move {
         enable_insights(&mut f);
         let llm = ControlledLlm::new(false);
-        let runtime = f.builder().with_major_llm(llm.service()).build().await.unwrap();
+        let runtime = f.builder().with_llm(llm.service()).build().await.unwrap();
         let state = runtime.state().clone();
         let owner = user(&state).await;
         let id = seed(&state, owner).await;
@@ -332,12 +329,7 @@ async fn cancelled_trigger_releases_count_and_waiter_rechecks_account_after_capa
     with_fixture(|mut f| async move {
         enable_insights(&mut f);
         let llm = ControlledLlm::new(true);
-        let runtime = f
-            .builder()
-            .with_major_llm(llm.service())
-            .build()
-            .await
-            .unwrap();
+        let runtime = f.builder().with_llm(llm.service()).build().await.unwrap();
         let state = runtime.state().clone();
         let first_owner = user(&state).await;
         let second_owner = user(&state).await;
@@ -370,4 +362,128 @@ async fn cancelled_trigger_releases_count_and_waiter_rechecks_account_after_capa
         runtime.shutdown().await.unwrap();
     })
     .await;
+}
+
+/// A signed Web turn, then manual maintenance and reflection. The same two
+/// phases also exercise cache review without relying on a timer or scheduler.
+#[cfg(feature = "llm-openai")]
+#[tokio::test]
+async fn p0_01_optional_consumers_use_only_their_own_deployment() {
+    use super::skills::{client, response};
+    use axum::{Json, Router, http::Uri, routing::post};
+    use serde_json::{Value, json};
+
+    for enabled in [
+        "memory_capture",
+        "maintenance",
+        "insights",
+        "cache_review",
+        "",
+    ] {
+        with_fixture(move |mut f| async move {
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", socket.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let probe = requests.clone();
+            let app = Router::new().fallback(post(move |uri: Uri, Json(body): Json<Value>| {
+                let probe = probe.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap();
+                    probe.lock().unwrap().push((uri.path().to_owned(),model.to_owned()));
+                    let content = match model {
+                        "chat" => "Halving the interval narrows the search.",
+                        "cache_review" => r#"{"decision":"reject"}"#,
+                        _ => r#"{"memories":[]}"#,
+                    };
+                    Json(json!({"id":"fixture","model":model,"choices":[{"index":0,
+                        "message":{"role":"assistant","content":content},"finish_reason":"stop"}]}))
+                }
+            }));
+            let listener = tokio::spawn(async move { axum::serve(socket,app).await.unwrap() });
+            enable_insights(&mut f);
+            f.config.policies.tools.max_tools_per_turn = 0;
+            f.config.policies.memory.capture_mode = alia_server::config::MemoryCaptureMode::LlmSelected;
+            f.config.policies.cache.enabled = true;
+            f.config.policies.cache.exact_match_enabled = true;
+            f.config.policies.cache.semantic_match_enabled = false;
+            let mut deployment = serde_json::to_value(&f.config.deployment).unwrap();
+            deployment["maintenance"] = Value::Null;
+            deployment["insights"] = Value::Null;
+            deployment["providers"] = json!({});
+            for task in ["chat",enabled].into_iter().filter(|task|!task.is_empty()) {
+                deployment["providers"][task] = json!({"type":"openai","api_family":"chat_completions",
+                    "base_url":format!("{origin}/{task}/v1"),"credential_env":""});
+                deployment["profiles"][task] = json!({"provider":task,"model":task,"kind":"chat","combinations":["text"]});
+                if task!="chat" {deployment[task] = json!(task);}
+            }
+            f.config.deployment = serde_json::from_value(deployment).unwrap();
+            let runtime = f.builder().build().await.unwrap();
+            let state = runtime.state().clone();
+            let snapshot = state.modules.deployment.snapshot().unwrap();
+            let bindings = [
+                ("memory_capture", &snapshot.memory_capture),
+                ("maintenance", &snapshot.maintenance),
+                ("insights", &snapshot.insights),
+                ("cache_review", &snapshot.cache_review),
+            ];
+            for (task,binding) in bindings {
+                assert_eq!(binding.is_some(),task==enabled);
+                if let Some(binding) = binding {
+                    assert_eq!(binding.version,snapshot.version);
+                    assert_ne!(binding.generation,snapshot.conversation.generation);
+                    assert_eq!(binding.model,task);
+                    assert_eq!(binding.protocol,"openai/v1/chat/completions");
+                }
+            }
+            let (owner, token) = delivery::account(&state, "user").await;
+            let http = client();
+            let url = format!("http://{}/api/v1/conversations",runtime.http_addr());
+            let stop = state.cancel_token.clone();
+            let _guard = stop.clone().drop_guard();
+            let job = tokio::spawn(runtime.run());
+            let thread = response(http.post(&url).bearer_auth(&token).json(&json!({})),201).await;
+            let messages = format!("{url}/{}/messages",thread["id"].as_str().unwrap());
+            response(http.post(messages).bearer_auth(&token).json(&json!({"request_id":Uuid::new_v4(),"parts":[{"type":"text","text":"Explain binary search."}]})),200).await;
+            let expected = |task:&str| (format!("/{task}/v1/chat/completions"),task.to_owned());
+            let mut sent = vec![expected("chat")];
+            if enabled=="memory_capture" { sent.push(expected(enabled)); }
+            assert_eq!(*requests.lock().unwrap(), sent);
+            assert_eq!(state.modules.cache.load_pending(owner,None,5).await.unwrap().len(),1);
+            state.modules.insights.trigger(owner,InsightPhase::Extraction).await.unwrap();
+            if enabled=="maintenance" { sent.push(expected(enabled)); }
+            assert_eq!(*requests.lock().unwrap(), sent);
+            state.modules.insights.trigger(owner,InsightPhase::Reflection).await.unwrap();
+            if matches!(enabled,"insights"|"cache_review") { sent.push(expected(enabled)); }
+            assert_eq!(*requests.lock().unwrap(), sent);
+            // Match the actual provider boundary to the records of each
+            // optional consumer. A disabled binding must contribute no steps.
+            let records = state.db.query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT step FROM insight_logs l, LATERAL jsonb_array_elements(l.model_steps) step
+                 WHERE user_id=$1 UNION ALL
+                 SELECT step FROM conversation_events e, LATERAL jsonb_array_elements(e.payload->'model_steps') step
+                 WHERE session_id=$2 AND event_type='memory_capture'",
+                [owner.into(), Uuid::parse_str(thread["id"].as_str().unwrap()).unwrap().into()]
+            )).await.unwrap();
+            assert_eq!(records.len(), sent.len() - 1);
+            for row in records {
+                let step: Value = row.try_get("", "step").unwrap();
+                assert_eq!(step["purpose"], enabled);
+                assert_eq!(step["model_step"], 1);
+                assert_eq!(step["terminal"], "completed");
+                assert_eq!(step["deployment_version"], json!(snapshot.version));
+                let expected = bindings.iter().find(|(task,_)|*task==enabled).unwrap().1.as_ref().unwrap();
+                assert_eq!(step["model_generation"], json!(expected.generation));
+                assert!(step["work_id"].is_string());
+                assert_eq!(step["turn_id"].is_string(), enabled=="memory_capture");
+                assert_eq!(step.get("cost_usd"), Some(&Value::Null));
+            }
+            let pending = state.modules.cache.load_pending(owner,None,5).await.unwrap().len();
+            assert_eq!(pending,usize::from(enabled!="cache_review"));
+            eprintln!("enabled={enabled:?} version={} sent={sent:?} pending={pending}",snapshot.version);
+            stop.cancel();
+            job.await.unwrap().unwrap();
+            listener.abort();
+        }).await;
+    }
 }

@@ -75,12 +75,9 @@ async fn adapter_matches(
     adapter: &dyn EmbeddingAdapter,
     expected: &EmbeddingProfile,
 ) -> anyhow::Result<bool> {
-    let actual = tokio::time::timeout(
-        DB_BUDGET,
-        adapter.preview_profile_settings(&BTreeMap::new()),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("Memory embedding profile preview timed out"))??;
+    let actual = tokio::time::timeout(DB_BUDGET, adapter.embedding_profile())
+        .await
+        .map_err(|_| anyhow::anyhow!("Memory embedding profile preview timed out"))??;
     Ok(actual.as_ref() == Some(expected))
 }
 
@@ -90,7 +87,7 @@ pub(crate) async fn query_for_policy(
     policy: &PolicySnapshot,
     text: &str,
 ) -> anyhow::Result<Option<ProfiledMemoryQuery>> {
-    if !policy.policy.reads_memory() || text.len() > MAX_INPUT_BYTES {
+    if !policy.policy.reads_memory() || text.trim().is_empty() || text.len() > MAX_INPUT_BYTES {
         return Ok(None);
     }
     let Some(id) = policy.policy.active_embedding_profile.as_deref() else {
@@ -172,7 +169,7 @@ pub(super) async fn prepare(
         return Ok(None);
     }
     let Some(row) = tx.query_one(sql(
-        "SELECT content,sensitive,visibility FROM memory_items WHERE id=$1 AND user_id=$2 AND tenant_id=$3 AND revision=$4 AND status='active' AND (expires_at IS NULL OR expires_at>clock_timestamp()) FOR SHARE",
+        "SELECT content,sensitive,visibility FROM memory_items WHERE id=$1 AND user_id=$2 AND persona_scope=conversation_persona_scope($2) AND tenant_id=$3 AND revision=$4 AND status='active' AND (expires_at IS NULL OR expires_at>clock_timestamp()) FOR SHARE",
         vec![seed.id.into(),seed.owner.into(),DEFAULT_TENANT_ID.into(),seed.revision.into()],
     )).await? else { return Ok(None); };
     let text: String = row.try_get("", "content")?;
@@ -228,7 +225,7 @@ async fn valid(tx: &DatabaseTransaction, work: &MemoryEmbeddingWork) -> anyhow::
         return Ok(false);
     }
     let Some(row) = tx.query_one(sql(
-        "SELECT content,sensitive,visibility FROM memory_items WHERE id=$1 AND user_id=$2 AND tenant_id=$3 AND revision=$4 AND status='active' AND (expires_at IS NULL OR expires_at>clock_timestamp()) FOR SHARE",
+        "SELECT content,sensitive,visibility FROM memory_items WHERE id=$1 AND user_id=$2 AND persona_scope=conversation_persona_scope($2) AND tenant_id=$3 AND revision=$4 AND status='active' AND (expires_at IS NULL OR expires_at>clock_timestamp()) FOR SHARE",
         vec![work.seed.id.into(),work.seed.owner.into(),DEFAULT_TENANT_ID.into(),work.seed.revision.into()],
     )).await? else { return Ok(false); };
     let text: String = row.try_get("", "content")?;

@@ -73,13 +73,20 @@ impl EmbeddedModuleRegistry {
         } else {
             None
         };
-        start_module(self.wakeword.as_ref(), cancel).await?;
-        start_module(self.vad.as_ref(), cancel).await?;
-        start_module(self.direct_response.as_ref(), cancel).await?;
+        let manual = ctx.config.speech.trigger == crate::config::SpeechTrigger::LiveManual;
+        if !manual || self.speech_pipeline.live_keywords {
+            start_module(self.wakeword.as_ref(), cancel).await?;
+        }
+        if !manual {
+            start_module(self.vad.as_ref(), cancel).await?;
+            start_module(self.direct_response.as_ref(), cancel).await?;
+        }
         start_module(self.audio_playback.as_ref(), cancel).await?;
         start_module(self.motion.as_ref(), cancel).await?;
-        start_module(self.face_tracker.as_ref(), cancel).await?;
-        start_module(self.vision_debug.as_ref(), cancel).await?;
+        if !manual {
+            start_module(self.face_tracker.as_ref(), cancel).await?;
+            start_module(self.vision_debug.as_ref(), cancel).await?;
+        }
         for module in &self.sensor_modules {
             start_module(module.as_ref(), cancel).await?;
         }
@@ -89,9 +96,11 @@ impl EmbeddedModuleRegistry {
             "startup cancelled before microphone start"
         );
         let mut initialization_audio = r1_cold_boot.map(|_| ctx.audio_bus.subscribe());
-        self.audio_capture
-            .start_capture(&ctx.audio_bus)
-            .map_err(|error| error.context("starting microphone capture"))?;
+        if !manual {
+            self.audio_capture
+                .start_capture(&ctx.audio_bus)
+                .map_err(|error| error.context("starting microphone capture"))?;
+        }
         if let Some(initialization) = initialization {
             anyhow::ensure!(
                 self.audio_capture.is_available(),
@@ -144,7 +153,7 @@ impl EmbeddedModuleRegistry {
                 "R1 manual command accepted; audio validity requires separate evidence"
             );
         }
-        if self.audio_capture.is_available() {
+        if manual || self.audio_capture.is_available() {
             start_module(self.speech_pipeline.as_ref(), cancel).await?;
         }
         start_module(self.discovery.as_ref(), cancel).await?;

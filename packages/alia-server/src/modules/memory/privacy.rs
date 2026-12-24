@@ -165,6 +165,12 @@ pub(super) async fn erase(
         crate::modules::memory::context::memory_appraisal::erase_revoked_memories(tx, user, ids)
             .await?;
     // An empty clear/topic selection still invalidates uncommitted work.
+    tx.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "DELETE FROM voice_todos WHERE owner_id=$1",
+        [user.into()],
+    ))
+    .await?;
     tx.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
         "UPDATE memory_privacy_state SET privacy_epoch=privacy_epoch+1,source_cutoff_at=clock_timestamp() WHERE user_id=$1", [user.into()])).await?;
     tx.execute(Statement::from_sql_and_values(

@@ -299,7 +299,7 @@ impl Fixture {
     pub fn context(&self) -> ContextService {
         ContextService::new(
             self.db.clone(),
-            Arc::new(alia_server::providers::embedding::NoopEmbedding),
+            Arc::new(alia_server::providers::embedding::DisabledEmbedding),
         )
     }
     pub async fn response(&self) -> NewResponse {

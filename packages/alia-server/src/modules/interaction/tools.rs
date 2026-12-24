@@ -1,301 +1,133 @@
-use crate::providers::llm::LlmService;
 use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
 use super::InteractionServices;
-use super::debug::{debug_component_tool_calls, debug_component_tool_result};
-use super::trace::AgentTrace;
-use super::turn::{VoiceTurn, cancellable_stage, turn_is_interrupted};
+mod host;
+mod live;
+mod sources;
+use super::turn::VoiceTurn;
 use crate::config::ToolsSection;
-use crate::registry::is_plugin_source;
-use crate::{
-    modules::interaction::routing::{ToolCandidateInfo, ToolSelectionInput},
-    providers::adapter::{
-        ChatMessage, ToolCall, ToolContext, ToolDefinition, ToolResult, ToolRoutingEmbedding,
-        ToolRoutingIndexEntry,
-    },
+use crate::modules::execution::{
+    ToolPermit,
+    types::{ApprovalKind, EffectKey, EffectStatus, ToolAdmission},
 };
+use crate::providers::adapter::{
+    ChatMessage, ToolCall, ToolContext, ToolDefinition, ToolResult, ToolRoutingEmbedding,
+    ToolRoutingIndexEntry,
+};
+use crate::registry::is_plugin_source;
+pub(super) use host::run_turn;
+pub use host::{CallRef, InteractionTurnHost, ModelRound};
 
 const PREFERRED_TOOL_SCORE_BOOST: i32 = 4;
-const TOOL_USE_SYSTEM_PROMPT: &str = "Use only the native tools advertised for this turn. Tools are the only executable units; skills are context. Arguments must match the tool schema. Never claim an action succeeded without its execution receipt. Pending, unknown, or confirmation-required results do not authorize retry or claims of completion. After tool results, answer in natural language.";
+
+/// Shared by every continuation of this turn, including newly created hosts.
+#[derive(Debug, Default)]
+pub(super) struct ToolWork {
+    proposals: usize,
+    repeats: usize,
+    unresolved: Option<&'static str>,
+    receipts: HashMap<String, (tokio::time::Instant, ToolResult)>,
+}
+const TOOL_USE_SYSTEM_PROMPT: &str = "Use only the native tools advertised for this turn. Tools are the only executable units; skills are context. Arguments must match the tool schema. Never claim an action succeeded without its execution receipt. Pending, unknown, or confirmation-required results do not authorize retry or claims of completion. Explain a rejected request using the reason in its receipt and the user's language. After tool results, answer in natural language.";
 
 #[derive(Debug, Clone)]
-pub(super) struct ToolLoopOutcome {
+pub(super) struct TurnOutcome {
+    pub audio_streamed: bool,
     pub text: String,
     pub used_tools: bool,
 }
 
-/// Rig owns the native transcript and round state. Execution alone owns dispatch.
-pub(super) async fn run_llm_tool_loop(
-    modules: &InteractionServices,
-    llm: &LlmService,
-    base_messages: Vec<ChatMessage>,
-    tools: Vec<ToolDefinition>,
-    user_id: Uuid,
-    session_id: Option<Uuid>,
-    channel_id: &str,
-    user_id_text: &str,
-    _route: &'static str,
-    tools_config: &ToolsSection,
-    debug_output: bool,
-    trace: &mut AgentTrace,
-    turn: Option<&VoiceTurn>,
-) -> anyhow::Result<ToolLoopOutcome> {
-    use futures::StreamExt;
-    use rig_agent::run::{AgentRun, AgentRunStep, ModelTurn, RunSpec, prepare_request};
-    use rig_core::{
-        completion::CompletionRequest,
-        message::{Message, ToolChoice, UserContent},
-    };
-    let messages = inject_tool_prompt(base_messages, &tools)?;
-    let mut native = crate::providers::llm::text_request(&messages)?.chat_history;
-    let prompt = native
-        .pop()
-        .ok_or_else(|| anyhow::anyhow!("tool run requires an initial prompt"))?;
-    let max_depth = tools_config.max_tool_call_depth.max(1) as usize;
-    let mut run = AgentRun::new(prompt)
-        .with_history(native)
-        .max_turns(max_depth + 1);
-    let tool_map = tools
-        .iter()
-        .map(|tool| (tool.name.to_string(), tool.clone()))
-        .collect::<HashMap<_, _>>();
-    let admitted_turn = turn.ok_or_else(|| anyhow::anyhow!("tool loop has no original context"))?;
-    let ctx = ToolContext {
-        context_id: Some(admitted_turn.context_binding().await?.context_id),
-        source_privacy_epoch: admitted_turn.source_privacy_epoch,
-        user_id,
-        source_received_at: admitted_turn.received_at,
-        source_event_id: admitted_turn.source_event_id.get().copied(),
-        request_id: trace.turn_id,
-        invocation_key: String::new(),
-        conversation_id: session_id,
-        source: "ai".to_string(),
-        channel_id: Some(channel_id.to_string()),
-        cancel: Some(admitted_turn.token.clone()),
-    };
-    let mut used_tools = false;
-    loop {
-        if turn_is_interrupted(turn) {
-            return Ok(ToolLoopOutcome {
-                text: String::new(),
-                used_tools,
-            });
-        }
-        match run.next_step()? {
-            AgentRunStep::CallModel {
-                prompt,
-                mut history,
-                turn: round,
-            } => {
-                // Recheck the original context and every extension before every network attempt.
-                super::context::validate_generation_context(modules, turn).await?;
-                let mut spec = RunSpec::new();
-                spec.tool_choice = llm.tool_choice().await?;
-                if round > max_depth {
-                    spec.tool_choice = Some(ToolChoice::None);
-                    history.push(Message::system("Tool-call depth limit reached. Give a final natural-language answer using the existing receipts. Do not request further actions."));
-                }
-                let definitions = tools.iter().map(ToolDefinition::to_rig).collect::<Vec<_>>();
-                let prepared = prepare_request(
-                    &spec,
-                    &Default::default(),
-                    &history,
-                    definitions,
-                    None,
-                    None,
-                )?;
-                run.advertise_tools(round, prepared.tools.clone());
-                let request = prepared.clone().apply(CompletionRequest::new(prompt));
-                let response = cancellable_stage(turn, "llm_tool_turn", async {
-                    let deadline =
-                        tokio::time::Instant::now() + crate::providers::llm::MODEL_TIMEOUT;
-                    let mut stream = llm.completion_stream(request).await?;
-                    // Stream once through Rig's fold. No parallel transcript or argument parser.
-                    while let Some(item) = tokio::time::timeout_at(deadline, stream.next()).await? {
-                        if matches!(item?, rig_core::streaming::Item::Unknown(_)) {
-                            anyhow::bail!("unsupported provider stream event");
-                        }
-                    }
-                    let response = tokio::time::timeout_at(deadline, stream.finish()).await??;
-                    crate::providers::llm::validate_response(&response)?;
-                    Ok(response)
-                })
-                .await?;
-                let Some(response) = response else {
-                    return Ok(ToolLoopOutcome {
-                        text: String::new(),
-                        used_tools,
-                    });
-                };
-                // Defaults fail malformed/unknown tools and do not repair or retry calls.
-                run.model_response(ModelTurn::from_response(&response, &prepared))?;
-            }
-            AgentRunStep::CallTools { calls } => {
-                anyhow::ensure!(
-                    run.turn() <= max_depth,
-                    "tool dispatch exceeds the turn budget"
-                );
-                let mut results = Vec::with_capacity(calls.len());
-                for (index, pending) in calls.into_iter().enumerate() {
-                    anyhow::ensure!(
-                        pending.preresolved_result.is_none(),
-                        "automatic tool recovery is disabled"
-                    );
-                    if turn_is_interrupted(turn) {
-                        return Ok(ToolLoopOutcome {
-                            text: String::new(),
-                            used_tools,
-                        });
-                    }
-                    super::context::validate_generation_context(modules, turn).await?;
-                    let native = pending.tool_call;
-                    let call = ToolCall {
-                        call_id: native.id.to_string(),
-                        tool_name: native.function.name.to_string(),
-                        arguments: serde_json::Value::Object(native.function.arguments),
-                    };
-                    debug_component_tool_calls(
-                        debug_output,
-                        run.turn() as u32,
-                        std::slice::from_ref(&call),
-                        Some((channel_id, user_id_text)),
-                    );
-                    used_tools = true;
-                    // Never drop a dispatched Execution future on generation cancellation.
-                    let mut call_context = ctx.clone();
-                    call_context.invocation_key = format!("{}:{index}", run.turn() - 1);
-                    call_context.context_id =
-                        Some(admitted_turn.context_binding().await?.context_id);
-                    let result = execute_turn_tool_call(
-                        modules,
-                        &call,
-                        &tool_map,
-                        &call_context,
-                        admitted_turn,
-                    )
-                    .await?;
-                    trace.record(modules, "tool_result", "tool", Some(call.tool_name.clone()), serde_json::json!({"tool":call.tool_name,"call_id":result.call_id,"success":result.success,"output":result.output})).await;
-                    debug_component_tool_result(
-                        debug_output,
-                        &call.tool_name,
-                        &result,
-                        Some((channel_id, user_id_text)),
-                    );
-                    results.push(UserContent::ToolResult(rig_core::message::ToolResult {
-                        call: native.id,
-                        name: native.function.name,
-                        content: result.to_rig_output().into_content(),
-                        is_error: !result.success,
-                    }));
-                }
-                run.tool_results(results)?;
-            }
-            AgentRunStep::Done(response) => {
-                return Ok(ToolLoopOutcome {
-                    text: response.output().to_string(),
-                    used_tools,
-                });
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub(super) struct ToolSelection {
+    pub permits: HashMap<String, ToolPermit>,
     pub available_tools: Vec<ToolDefinition>,
     pub selected_tools: Vec<ToolDefinition>,
     pub preferred_tool_names: Vec<String>,
+    pub choice: Option<crate::agent_runner::ToolChoice>,
 }
 
-pub(super) async fn select_tools_for_skill(
-    modules: &InteractionServices,
-    user_id: Uuid,
-    preferred_names: &[String],
-    user_text: &str,
-    tools_config: &ToolsSection,
-    channel_id: &str,
-    assistant_name: &str,
-) -> anyhow::Result<ToolSelection> {
-    select_tools(
-        modules,
-        user_id,
-        Some(preferred_names),
-        user_text,
-        tools_config,
-        channel_id,
-        assistant_name,
-    )
-    .await
-}
-
-pub(super) async fn select_all_tools(
-    modules: &InteractionServices,
-    user_id: Uuid,
-    user_text: &str,
-    tools_config: &ToolsSection,
-    channel_id: &str,
-    assistant_name: &str,
-) -> anyhow::Result<ToolSelection> {
-    select_tools(
-        modules,
-        user_id,
-        None,
-        user_text,
-        tools_config,
-        channel_id,
-        assistant_name,
-    )
-    .await
-}
-
-async fn select_tools(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn select_tools(
     modules: &InteractionServices,
     user_id: Uuid,
     preferred_names: Option<&[String]>,
+    mut choice: Option<crate::agent_runner::ToolChoice>,
     user_text: &str,
     tools_config: &ToolsSection,
-    channel_id: &str,
-    assistant_name: &str,
+    fixed_catalog: bool,
+    allow_memory: bool,
 ) -> anyhow::Result<ToolSelection> {
     let all_tools = modules.tools.list_tools_for(user_id).await?;
     let skill_context = preferred_names.is_some();
     let preferred_names = preferred_names
         .map(preferred_tool_names)
         .unwrap_or_default();
-    let mut preferred_tool_names = preferred_names.iter().cloned().collect::<Vec<_>>();
-    preferred_tool_names.sort();
 
-    let available_tools = all_tools
+    let mut available_tools = all_tools
         .into_iter()
-        .filter(|tool| tools_config.allow_plugin_tools || !is_plugin_source(&tool.source))
+        .filter(|tool| {
+            (allow_memory || tool.name != "memory_search")
+                && tool.name != SEARCH_TOOLS
+                && tool.name != sources::READ_SOURCE
+                && (tools_config.allow_plugin_tools || !is_plugin_source(&tool.source))
+        })
         .collect::<Vec<_>>();
 
-    if !preferred_names.is_empty() {
-        let found = available_tools
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect::<HashSet<_>>();
-        for name in preferred_names
-            .iter()
-            .filter(|name| !found.contains(name.as_str()))
-        {
-            tracing::warn!(tool = %name, "skill preferred unavailable tool");
-        }
-    }
+    let permits = modules.execution.catalog(user_id, &available_tools).await?;
+    available_tools.retain(|tool| permits.contains_key(&tool.name));
+    available_tools.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut preferred_tool_names = preferred_names
+        .iter()
+        .filter(|name| permits.contains_key(*name))
+        .cloned()
+        .collect::<Vec<_>>();
+    preferred_tool_names.sort();
 
     let total = available_tools.len();
-    let selected_tools = select_ranked_or_llm_filtered_tools(
-        modules,
-        available_tools.clone(),
-        user_text,
-        tools_config,
-        &preferred_names,
-        channel_id,
-        assistant_name,
-    )
-    .await;
+    let mut selected_tools =
+        if let Some(crate::agent_runner::ToolChoice::Specific(names)) = &mut choice {
+            let matching: Vec<_> = available_tools
+                .iter()
+                .filter(|tool| names.contains(&tool.name))
+                .take(tools_config.max_tools_per_turn)
+                .cloned()
+                .collect();
+            *names = matching.iter().map(|tool| tool.name.clone()).collect();
+            matching
+        } else if fixed_catalog
+            || (user_text.trim().is_empty() && crate::media::current_parts().is_some())
+        {
+            // The model can hear the user even when the host cannot rank
+            // tools by text. Offer a bounded, stable subset of the same
+            // authorized catalog. Never invent a query for an embedding.
+            available_tools
+                .iter()
+                .take(tools_config.max_tools_per_turn)
+                .cloned()
+                .collect()
+        } else {
+            select_ranked_tools(
+                modules,
+                available_tools.clone(),
+                &permits,
+                user_text,
+                tools_config,
+                &preferred_names,
+            )
+            .await
+        };
+    if !fixed_catalog
+        && selected_tools.len() < total
+        && tools_config.max_tools_per_turn >= 2
+        && tools_config.max_tool_call_depth >= 2
+        && matches!(choice, None | Some(crate::agent_runner::ToolChoice::Auto))
+    {
+        selected_tools.truncate(tools_config.max_tools_per_turn - 1);
+        selected_tools.push(discovery_definition()?);
+    }
     if selected_tools.len() < total {
         tracing::debug!(
             total,
@@ -306,10 +138,27 @@ async fn select_tools(
     }
 
     Ok(ToolSelection {
+        permits,
         available_tools,
         selected_tools,
         preferred_tool_names,
+        choice,
     })
+}
+
+const SEARCH_TOOLS: &str = "search_tools";
+
+fn discovery_definition() -> anyhow::Result<ToolDefinition> {
+    ToolDefinition::new(
+        SEARCH_TOOLS,
+        "Find an available tool by name or purpose. Results are catalog entries only. Call only tools declared in your next request.",
+        serde_json::json!({
+            "type":"object","additionalProperties":false,
+            "properties":{"query":{"type":"string","pattern":r"\S","minLength":1,"maxLength":256}},
+            "required":["query"]
+        }),
+        "turn_host",
+    )
 }
 
 fn preferred_tool_names(names: &[String]) -> HashSet<String> {
@@ -356,14 +205,13 @@ impl<const N: usize> ToolPreferenceArg for &[&str; N] {
     }
 }
 
-async fn select_ranked_or_llm_filtered_tools(
+async fn select_ranked_tools(
     modules: &InteractionServices,
     tools: Vec<ToolDefinition>,
+    permits: &HashMap<String, ToolPermit>,
     user_text: &str,
     tools_config: &ToolsSection,
     preferred_names: &HashSet<String>,
-    channel_id: &str,
-    assistant_name: &str,
 ) -> Vec<ToolDefinition> {
     let max_tools_per_turn = tools_config.max_tools_per_turn;
     if tools.is_empty() || max_tools_per_turn == 0 {
@@ -375,16 +223,23 @@ async fn select_ranked_or_llm_filtered_tools(
         .max(max_tools_per_turn)
         .max(1);
     let index_by_name = load_tool_routing_index(modules, &tools).await;
-    let ranked = indexed_rank_tool_candidates(
-        modules,
-        &tools,
-        user_text,
-        candidate_pool_size,
-        preferred_names,
-        tools_config,
-        &index_by_name,
+    // Optional semantic ranking cannot monopolize the turn. The fallback
+    // ranks the same authorized list using the local catalog.
+    let ranked = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        indexed_rank_tool_candidates(
+            modules,
+            &tools,
+            permits,
+            user_text,
+            candidate_pool_size,
+            preferred_names,
+            tools_config,
+            &index_by_name,
+        ),
     )
     .await
+    .unwrap_or_default()
     .unwrap_or_else(|| {
         rank_tool_candidates(
             tools,
@@ -394,52 +249,6 @@ async fn select_ranked_or_llm_filtered_tools(
             &index_by_name,
         )
     });
-
-    if ranked.is_empty() {
-        return Vec::new();
-    }
-
-    let should_use_llm_filter = tools_config.llm_candidate_filter_enabled
-        && ranked.len() > max_tools_per_turn
-        && ranked.len()
-            >= tools_config
-                .llm_candidate_filter_threshold
-                .max(max_tools_per_turn + 1);
-
-    if should_use_llm_filter {
-        let candidate_infos = ranked.iter().map(tool_candidate_info).collect::<Vec<_>>();
-        let input = ToolSelectionInput {
-            text: user_text.to_string(),
-            channel_id: channel_id.to_string(),
-            assistant_name: assistant_name.to_string(),
-            candidates: candidate_infos,
-            max_tools: max_tools_per_turn,
-        };
-
-        match modules.router.select_tool_candidates(&input).await {
-            Ok(Some(names)) => {
-                let selected = select_tools_by_name_order(&ranked, &names, max_tools_per_turn);
-                if !selected.is_empty() || names.is_empty() {
-                    tracing::debug!(
-                        candidates = ranked.len(),
-                        selected = selected.len(),
-                        "minor LLM selected tool candidates"
-                    );
-                    return selected;
-                }
-                tracing::debug!(
-                    candidates = ranked.len(),
-                    "minor LLM selected no valid tool names; using ranked fallback"
-                );
-            }
-            Ok(None) => {
-                tracing::debug!("router does not provide LLM tool candidate filtering");
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "LLM tool candidate filtering failed; using ranked fallback");
-            }
-        }
-    }
 
     ranked
         .into_iter()
@@ -506,7 +315,6 @@ struct RankedToolCandidate {
     score: i32,
     index: usize,
     semantic_similarity: Option<f32>,
-    routing: ToolRoutingMetadata,
     tool: ToolDefinition,
 }
 
@@ -559,6 +367,7 @@ async fn load_tool_routing_index(
 async fn indexed_rank_tool_candidates(
     modules: &InteractionServices,
     tools: &[ToolDefinition],
+    permits: &HashMap<String, ToolPermit>,
     user_text: &str,
     limit: usize,
     preferred_names: &HashSet<String>,
@@ -569,25 +378,37 @@ async fn indexed_rank_tool_candidates(
         || tools.is_empty()
         || limit == 0
         || user_text.trim().is_empty()
-        || modules.embedding.name() == "noop_embedding"
+        || !modules.embedding.enabled()
     {
         return None;
     }
 
-    let query_embedding = match modules.embedding.embed(&[user_text.to_string()]).await {
-        Ok(mut embeddings) => embeddings.pop().filter(|embedding| !embedding.is_empty())?,
-        Err(error) => {
-            tracing::debug!(error = ?error, "tool indexed search query embedding failed");
-            return None;
-        }
+    // A stored tool vector is reusable only in the exact same vector space.
+    let profiled = modules
+        .embedding
+        .embed_profiled(&[user_text.to_owned()])
+        .await
+        .ok()??;
+    let embedding_model = profiled.profile.id().ok()?;
+    let [query] = profiled.vectors.as_slice() else {
+        return None;
     };
-    let embedding_model = modules.embedding.name().to_string();
+    query.validate(&profiled.profile).ok()?;
+    if query.input_digest != crate::providers::adapter::embedding_text_digest(user_text) {
+        return None;
+    }
+    let query_embedding = &query.values;
     let mut embeddings_by_name = HashMap::<String, Vec<f32>>::new();
-    let mut missing = Vec::<(String, String)>::new();
+    let mut missing = Vec::<(String, String, String)>::new();
     for tool in tools {
         let routing = tool_routing_metadata(tool, index_by_name);
+        // A name can be reused by another user or implementation. Bind the
+        // stored vector to its generation, policy, principal and actual input.
+        let scoped_model = permits
+            .get(&tool.name)?
+            .intent_key(&serde_json::json!([embedding_model, routing.routing_text]));
         if let Some(stored) = &routing.routing_embedding
-            && stored.model.as_deref() == Some(embedding_model.as_str())
+            && stored.model.as_deref() == Some(scoped_model.as_str())
             && stored.vector.len() == query_embedding.len()
         {
             embeddings_by_name.insert(tool.name.to_string(), stored.vector.clone());
@@ -595,37 +416,35 @@ async fn indexed_rank_tool_candidates(
         }
 
         if tools_config.indexed_search_refresh_missing_embeddings {
-            missing.push((tool.name.to_string(), routing.routing_text));
+            missing.push((tool.name.to_string(), routing.routing_text, scoped_model));
         }
     }
 
     if !missing.is_empty() {
         let texts = missing
             .iter()
-            .map(|(_, text)| text.clone())
+            .map(|(_, text, _)| text.clone())
             .collect::<Vec<_>>();
-        match modules.embedding.embed(&texts).await {
-            Ok(vectors) => {
-                for ((tool_name, _), vector) in missing.into_iter().zip(vectors.into_iter()) {
-                    if vector.len() != query_embedding.len() || vector.is_empty() {
-                        continue;
-                    }
-                    if let Err(error) = modules
-                        .tools
-                        .update_routing_embedding(&tool_name, &embedding_model, &vector)
-                        .await
-                    {
-                        tracing::debug!(
-                            tool = %tool_name,
-                            error = ?error,
-                            "failed to persist tool routing embedding"
-                        );
-                    }
-                    embeddings_by_name.insert(tool_name, vector);
+        if let Ok(Some(batch)) = modules.embedding.embed_profiled(&texts).await
+            && batch.profile == profiled.profile
+            && batch.vectors.len() == missing.len()
+        {
+            for ((tool_name, text, scoped_model), vector) in missing.into_iter().zip(batch.vectors)
+            {
+                if vector.validate(&batch.profile).is_err()
+                    || vector.input_digest
+                        != crate::providers::adapter::embedding_text_digest(&text)
+                {
+                    continue;
                 }
-            }
-            Err(error) => {
-                tracing::debug!(error = ?error, "tool routing embedding refresh failed");
+                if let Err(error) = modules
+                    .tools
+                    .update_routing_embedding(&tool_name, &scoped_model, &vector.values)
+                    .await
+                {
+                    tracing::debug!(tool=%tool_name, ?error, "failed to persist tool routing embedding");
+                }
+                embeddings_by_name.insert(tool_name, vector.values);
             }
         }
     }
@@ -652,7 +471,7 @@ async fn indexed_rank_tool_candidates(
             );
             let semantic_similarity = embeddings_by_name
                 .get(tool.name.as_str())
-                .and_then(|embedding| cosine_similarity(&query_embedding, embedding));
+                .and_then(|embedding| cosine_similarity(query_embedding, embedding));
             let semantic_match = semantic_similarity.is_some_and(|score| score >= min_similarity);
             if lexical_score <= 0 && !semantic_match {
                 return None;
@@ -665,7 +484,6 @@ async fn indexed_rank_tool_candidates(
                 score: lexical_score + semantic_boost,
                 index,
                 semantic_similarity,
-                routing,
                 tool,
             })
         })
@@ -727,7 +545,6 @@ fn rank_tool_candidates(
                 score,
                 index,
                 semantic_similarity: None,
-                routing,
                 tool,
             }
         })
@@ -747,40 +564,6 @@ fn rank_tool_candidates(
     });
 
     ranked.into_iter().take(limit).collect()
-}
-
-fn select_tools_by_name_order(
-    ranked: &[RankedToolCandidate],
-    names: &[String],
-    max_tools: usize,
-) -> Vec<ToolDefinition> {
-    let ranked_by_name = ranked
-        .iter()
-        .map(|candidate| (candidate.tool.name.as_str(), &candidate.tool))
-        .collect::<HashMap<_, _>>();
-    let mut selected = Vec::new();
-    let mut seen = HashSet::new();
-    for name in names {
-        if selected.len() >= max_tools {
-            break;
-        }
-        if seen.insert(name.as_str())
-            && let Some(tool) = ranked_by_name.get(name.as_str())
-        {
-            selected.push((*tool).clone());
-        }
-    }
-    selected
-}
-
-fn tool_candidate_info(candidate: &RankedToolCandidate) -> ToolCandidateInfo {
-    ToolCandidateInfo {
-        name: candidate.tool.name.to_string(),
-        description: candidate.tool.description.clone(),
-        source: candidate.tool.source.clone(),
-        require_confirmation: candidate.tool.require_confirmation,
-        keywords: candidate.routing.routing_keywords.clone(),
-    }
 }
 
 fn tool_routing_metadata(
@@ -961,43 +744,27 @@ fn looks_like_arithmetic(query: &str) -> bool {
     has_operator && digit_count >= 2
 }
 
-fn inject_tool_prompt(
-    mut messages: Vec<ChatMessage>,
-    tools: &[ToolDefinition],
-) -> anyhow::Result<Vec<ChatMessage>> {
-    let tool_summary = tools
-        .iter()
-        .map(|tool| {
-            serde_json::json!({
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.parameters,
-                "requires_confirmation": tool.require_confirmation,
-            })
-        })
-        .collect::<Vec<_>>();
-    let prompt = format!(
-        "{TOOL_USE_SYSTEM_PROMPT}\nAvailable tools:\n{}",
-        serde_json::to_string_pretty(&tool_summary)?
-    );
-
+fn inject_tool_prompt(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     let insert_at = messages
         .iter()
         .rposition(|message| message.role == "system")
         .map(|index| index + 1)
         .unwrap_or(0);
-    messages.insert(insert_at, ChatMessage::new("system", prompt));
-    Ok(messages)
+    messages.insert(
+        insert_at,
+        ChatMessage::new("system", TOOL_USE_SYSTEM_PROMPT),
+    );
+    messages
 }
 
 pub(super) async fn execute_turn_tool_call(
     modules: &InteractionServices,
     call: &ToolCall,
-    tool_map: &HashMap<String, ToolDefinition>,
+    tool_map: &HashMap<String, ToolPermit>,
     ctx: &ToolContext,
     turn: &VoiceTurn,
 ) -> anyhow::Result<ToolResult> {
-    let Some(tool) = tool_map.get(&call.tool_name) else {
+    let Some(permit) = tool_map.get(&call.tool_name) else {
         return Ok(ToolResult {
             presentation: None,
             call_id: call.call_id.clone(),
@@ -1008,7 +775,8 @@ pub(super) async fn execute_turn_tool_call(
     };
     // Output admission and every tool extension share this gate. Hold it through
     // durable execution so preparation cannot freeze an incomplete read set.
-    let mut state = turn.context.lock().await;
+    let mut guard = turn.context.lock().await;
+    let state = &mut *guard;
     anyhow::ensure!(
         !state.frozen,
         "tool completion cannot extend a frozen response"
@@ -1021,49 +789,188 @@ pub(super) async fn execute_turn_tool_call(
         ctx.context_id == Some(original.lease().id()),
         "tool invocation changed its original context"
     );
-    let result = modules
-        .tools
-        .execute(
-            ToolCall {
-                tool_name: call.tool_name.clone(),
-                arguments: call.arguments.clone(),
-                call_id: call.call_id.clone(),
-            },
-            ctx,
-        )
-        .await?;
-    let effect_id = result
+    let voice_task = turn
         .output
-        .get("effect_id")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .ok_or_else(|| anyhow::anyhow!("tool result has no durable execution identity"))?;
+        .as_ref()
+        .filter(|producer| producer.dialogue_task.is_some());
+    if let Some(producer) = voice_task {
+        producer.claim_tool_admission(&ctx.invocation_key).await?;
+    }
+    // The voice admission gate can hold the task while its user revokes Context.
+    let check = super::context::validate_open_binding(
+        &modules.context,
+        turn,
+        "tool_admission",
+        &original.lease().binding(),
+        crate::modules::memory::context::ContextUse::Execution,
+    )
+    .await
+    .and_then(|open| {
+        anyhow::ensure!(open, "tool invocation cancelled");
+        Ok(())
+    });
+    if let Err(error) = check {
+        if let Some(producer) = voice_task {
+            producer
+                .record_tool_rejection(&ctx.invocation_key, "context_unavailable")
+                .await?;
+        }
+        return Err(error);
+    }
+    turn.model()?;
+    // Lost admission acknowledgements cancel the individual effect's guard.
+    // The parent turn must still be able to explain the outcome.
+    let mut admission_context = ctx.clone();
+    admission_context.cancel = ctx.cancel.as_ref().map(|token| token.child_token());
+    let mut admission = modules
+        .execution
+        .invoke(call.clone(), &admission_context, Some(permit))
+        .await;
+    let parent = original.lease().binding();
+    if let ToolAdmission::Recorded(proposal) = &admission
+        && proposal.requires_confirmation
+        && proposal.status == EffectStatus::Proposed
+    {
+        anyhow::ensure!(
+            proposal.key == EffectKey::from_context(ctx)
+                && proposal.context_id == ctx.context_id
+                && proposal.model_call_id == call.call_id
+                && proposal.tool_name == call.tool_name
+                && proposal.arguments == call.arguments,
+            "approval proposal belongs to another invocation"
+        );
+        // Park only after the exact effect and intent are durable. The
+        // native transcript and budget stay on this same host's stack.
+        let wait = modules
+            .execution
+            .wait_for_confirmation(proposal.clone(), &admission_context);
+        let observed = if turn.token.is_cancelled() {
+            wait.await
+        } else {
+            super::supervision::wait_for_dependency(wait).await
+        };
+        anyhow::ensure!(
+            observed.effect_id == proposal.effect_id
+                && observed.intent_digest == proposal.intent_digest
+                && observed.model_call_id == proposal.model_call_id
+                && observed.requires_confirmation,
+            "approval changed the proposed intent"
+        );
+        anyhow::ensure!(
+            super::context::validate_open_binding(
+                &modules.context,
+                turn,
+                "tool_confirmation",
+                &parent,
+                crate::modules::memory::context::ContextUse::Execution,
+            )
+            .await?,
+            "turn cancelled while awaiting confirmation"
+        );
+        turn.model()?;
+        admission = ToolAdmission::Recorded(observed);
+    }
+    apply_admission(
+        modules,
+        turn,
+        state,
+        &parent,
+        call,
+        &permit.definition,
+        ctx,
+        admission,
+    )
+    .await
+}
+
+/// Independent reads may share the same initial lease. Their evidence is
+/// merged in protocol order, while each appraisal still uses its own parent.
+#[allow(clippy::too_many_arguments)]
+async fn apply_admission(
+    modules: &InteractionServices,
+    turn: &VoiceTurn,
+    state: &mut super::turn::TurnContext,
+    parent: &crate::modules::memory::context::ContextBinding,
+    call: &ToolCall,
+    tool: &ToolDefinition,
+    ctx: &ToolContext,
+    admission: crate::modules::execution::types::ToolAdmission,
+) -> anyhow::Result<ToolResult> {
+    let original = state
+        .generation
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing original generation"))?;
+    let voice_task = turn
+        .output
+        .as_ref()
+        .filter(|producer| producer.dialogue_task.is_some());
+    let record = match admission {
+        ToolAdmission::Recorded(record) => record,
+        other => {
+            match (&other, voice_task) {
+                (ToolAdmission::SubmissionUnconfirmed { .. }, _) => {
+                    state.tools_closed = true;
+                    state.tool_work.unresolved = Some(
+                        "I could not verify whether the operation was submitted. Check the original operation before trying again.",
+                    );
+                }
+                (ToolAdmission::Rejected(error), Some(producer)) => {
+                    producer
+                        .record_tool_rejection(&ctx.invocation_key, error.public_code())
+                        .await?;
+                }
+                _ => {}
+            }
+            return Ok(other.into_tool_result(call.call_id.clone()));
+        }
+    };
+    anyhow::ensure!(
+        record.key == EffectKey::from_context(ctx)
+            && record.context_id == ctx.context_id
+            && record.source == ctx.source
+            && record.source_received_at.timestamp_micros()
+                == ctx.source_received_at.timestamp_micros()
+            && record.source_event_id == ctx.source_event_id
+            && record.source_privacy_epoch == ctx.source_privacy_epoch
+            && record.channel_id == ctx.channel_id
+            && record.conversation_id == ctx.conversation_id
+            && record.tool_name == call.tool_name
+            && record.arguments == call.arguments,
+        "execution record belongs to another invocation"
+    );
+    if !record.status.is_terminal() || record.status == EffectStatus::Unknown {
+        state.tools_closed = true;
+    }
+    anyhow::ensure!(
+        !turn.token.is_cancelled(),
+        "turn cancelled before tool result disclosure"
+    );
+    turn.model()?;
+    let effect_id = record.effect_id;
     let (extended, canonical) = modules
         .context
         .extend_execution(original, effect_id)
         .await?;
     anyhow::ensure!(
-        canonical
-            .get("tool_name")
-            .and_then(serde_json::Value::as_str)
-            == Some(call.tool_name.as_str())
-            && canonical
-                .get("model_call_id")
-                .and_then(serde_json::Value::as_str)
-                == Some(call.call_id.as_str()),
+        canonical["tool_name"] == record.tool_name
+            && canonical["model_call_id"] == record.model_call_id
+            && canonical["intent_digest"] == record.intent_digest,
         "canonical execution belongs to another tool invocation"
     );
-    let status = canonical.get("status").and_then(serde_json::Value::as_str);
-    let success = status == Some("succeeded");
-    if original.policy().appraisal.affect.enabled
-        && matches!(
-            status,
-            Some("succeeded" | "failed" | "unknown" | "cancelled")
-        )
-    {
+    let status: EffectStatus = serde_json::from_value(canonical["status"].clone())?;
+    if record.requires_confirmation && status.is_terminal() && status != EffectStatus::Cancelled {
+        anyhow::ensure!(
+            record.status == status
+                && record.approval_kind == Some(ApprovalKind::Explicit)
+                && record.approved_by == Some(ctx.user_id),
+            "terminal execution lacks matching explicit approval"
+        );
+    }
+    let success = status == EffectStatus::Succeeded;
+    if original.policy().appraisal.affect.enabled && status.is_terminal() {
         Box::pin(modules.expression.observe_execution_completion(
             &modules.context,
-            &original.lease().binding(),
+            parent,
             effect_id,
         ))
         .await?;
@@ -1073,14 +980,16 @@ pub(super) async fn execute_turn_tool_call(
         anyhow::ensure!(
             canonical["completion"]["status"] == "succeeded"
                 && canonical["completion"]["receipt"]["success"] == true
-                && canonical["completion"]["receipt"]["call_id"] == call.call_id
+                && canonical["completion"]["receipt"]["call_id"] == record.model_call_id
                 && canonical["completion"]["receipt"]["output"]["context_read_requested"] == true,
             "memory search lacks a canonical successful read authorization"
         );
-        let (query, opts) = memory_search_request(&call.arguments)?;
+        let args: crate::tools::builtin::MemorySearchArgs =
+            serde_json::from_value(record.arguments)?;
+        let (query, opts) = args.into_search()?;
         let extended = modules
             .context
-            .extend_memory_with_opts(&extended, query, opts)
+            .extend_memory_with_opts(&extended, query.trim(), opts)
             .await?;
         let result = ToolResult {
             presentation: None,
@@ -1093,85 +1002,55 @@ pub(super) async fn execute_turn_tool_call(
             display: None,
         };
         state.generation = Some(extended);
-        Box::pin(super::expression::project_turn_affect(modules, &mut state)).await?;
+        Box::pin(super::expression::project_turn_affect(modules, state)).await?;
         return Ok(result);
     }
     let display = match status {
-        Some("succeeded") => "Execution succeeded.",
-        Some("failed") => "Execution definitively failed.",
-        Some("cancelled") => "Execution was cancelled before dispatch.",
-        Some("proposed") => "Authenticated confirmation is required before execution.",
-        Some("approved" | "dispatched") => {
+        EffectStatus::Succeeded => "Execution succeeded.",
+        EffectStatus::Failed => "Execution definitively failed.",
+        EffectStatus::Cancelled => "Execution was cancelled before dispatch.",
+        EffectStatus::Proposed if record.requires_confirmation => {
+            "Authenticated confirmation is required before execution."
+        }
+        EffectStatus::Proposed | EffectStatus::Approved | EffectStatus::Dispatched => {
             "Execution is pending; do not claim completion or repeat it."
         }
-        _ => "Execution outcome is unknown; inspect its record before any retry.",
+        EffectStatus::Unknown => {
+            "Execution outcome is unknown; inspect its record before any retry."
+        }
     };
+    if !status.is_terminal() || matches!(status, EffectStatus::Unknown | EffectStatus::Cancelled) {
+        state.tools_closed = true;
+        state.tool_work.unresolved = Some(display);
+    }
     state.generation = Some(extended);
-    Box::pin(super::expression::project_turn_affect(modules, &mut state)).await?;
+    Box::pin(super::expression::project_turn_affect(modules, state)).await?;
+    let mut output = canonical;
+    if !success {
+        // Detailed adapter errors and raw failure bodies stay in the ledger.
+        output["completion"] = serde_json::Value::Null;
+    }
+    if output.pointer("/completion/receipt/presentation").is_some() {
+        anyhow::ensure!(
+            success
+                && record.status == EffectStatus::Succeeded
+                && record.model_call_id == call.call_id
+                && output["completion"]["receipt"]["call_id"] == call.call_id
+                && output["completion"]["receipt"]["success"] == true
+                && output["completion"] == serde_json::json!(record.completion),
+            "invalid canonical tool receipt"
+        );
+    }
+    // Add guidance only to the model's display copy; the Context digest covers
+    // the unmodified ledger projection.
+    output["message"] = display.into();
     Ok(ToolResult {
-        presentation: ToolResult::canonical_presentation(&canonical),
+        presentation: None,
         call_id: call.call_id.clone(),
         success,
-        output: canonical,
+        output,
         display: Some(display.into()),
     })
-}
-
-fn memory_search_request(
-    arguments: &serde_json::Value,
-) -> anyhow::Result<(&str, crate::modules::memory::RetrievalOpts)> {
-    let query = arguments
-        .get("query")
-        .and_then(serde_json::Value::as_str)
-        .filter(|query| !query.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("memory search requires a non-empty query"))?;
-    let max_results = match arguments.get("max_results") {
-        None => 5,
-        Some(value) => value
-            .as_u64()
-            .filter(|value| (1..=20).contains(value))
-            .ok_or_else(|| anyhow::anyhow!("memory search max_results must be 1..=20"))?
-            as u32,
-    };
-    let layers = arguments
-        .get("layers")
-        .map(|value| -> anyhow::Result<Vec<String>> {
-            let values = value
-                .as_array()
-                .ok_or_else(|| anyhow::anyhow!("memory search layers must be an array"))?;
-            values
-                .iter()
-                .map(|value| {
-                    let layer = value.as_str().ok_or_else(|| {
-                        anyhow::anyhow!("memory search layers must contain strings")
-                    })?;
-                    anyhow::ensure!(
-                        matches!(
-                            layer,
-                            "core"
-                                | "episodic"
-                                | "procedural"
-                                | "preference"
-                                | "relationship"
-                                | "reflection"
-                                | "project"
-                                | "boundary"
-                        ),
-                        "unsupported memory search layer"
-                    );
-                    Ok(layer.to_string())
-                })
-                .collect()
-        })
-        .transpose()?;
-    Ok((
-        query,
-        crate::modules::memory::RetrievalOpts {
-            max_results: Some(max_results),
-            min_similarity: None,
-            layers,
-        },
-    ))
 }
 
 #[cfg(test)]

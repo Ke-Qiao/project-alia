@@ -29,7 +29,6 @@ use crate::entity::{registry_artifact, registry_dependency, skill_preferred_tool
 use crate::modules::embodiment::sensors::SensorRegistry;
 use crate::modules::memory::policy::{
     detect_sensitive_memory, memory_content_equivalent, memory_merge_key, merge_memory_patch,
-    normalize_memory_layer,
 };
 use crate::modules::platform::lifecycle::{ModuleHealth, ModuleLifecycle};
 use crate::registry::{ArtifactRef, ArtifactRegistry, KIND_TOOL, is_plugin_source};
@@ -838,29 +837,15 @@ pub struct GetCurrentTimeArgs {
     pub format: Option<TimeFormat>,
 }
 
-impl rig_core::tool::Tool for GetCurrentTime {
+#[async_trait::async_trait]
+impl crate::tools::entry::AliaTool for GetCurrentTime {
     const NAME: &'static str = "get_current_time";
     type Args = GetCurrentTimeArgs;
-    type Output = rig_core::tool::ToolOutput;
-    type Error = rig_core::tool::ToolExecutionError;
     fn description(&self) -> String {
         "Get the current date and time. Optionally specify a timezone.".to_string()
     }
-    fn parameters(&self) -> serde_json::Value {
-        crate::tools::entry::parameters::<Self::Args>()
-    }
-    async fn call(
-        &self,
-        context: &mut rig_core::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let invocation = context
-            .require::<ToolContext>()
-            .map_err(crate::tools::entry::tool_error)?;
-        self.execute(args, &invocation)
-            .await
-            .map_err(crate::tools::entry::tool_error)?
-            .publish(context)
+    async fn call(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<ToolResult> {
+        self.execute(args, ctx).await
     }
 }
 
@@ -924,29 +909,15 @@ pub struct CalculateArgs {
     pub expression: String,
 }
 
-impl rig_core::tool::Tool for Calculate {
+#[async_trait::async_trait]
+impl crate::tools::entry::AliaTool for Calculate {
     const NAME: &'static str = "calculate";
     type Args = CalculateArgs;
-    type Output = rig_core::tool::ToolOutput;
-    type Error = rig_core::tool::ToolExecutionError;
     fn description(&self) -> String {
         "Evaluate a basic arithmetic expression using +, -, *, /, ^, and parentheses.".to_string()
     }
-    fn parameters(&self) -> serde_json::Value {
-        crate::tools::entry::parameters::<Self::Args>()
-    }
-    async fn call(
-        &self,
-        context: &mut rig_core::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let invocation = context
-            .require::<ToolContext>()
-            .map_err(crate::tools::entry::tool_error)?;
-        self.execute(args, &invocation)
-            .await
-            .map_err(crate::tools::entry::tool_error)?
-            .publish(context)
+    async fn call(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<ToolResult> {
+        self.execute(args, ctx).await
     }
 }
 
@@ -972,8 +943,8 @@ impl MemorySearch {
         arguments: MemorySearchArgs,
         ctx: &ToolContext,
     ) -> anyhow::Result<ToolResult> {
-        let query = arguments.query.trim();
-        anyhow::ensure!(!query.is_empty(), "query is required");
+        let (query, opts) = arguments.into_search()?;
+        let query = query.trim();
         let Some(memory) = &self.memory else {
             return Ok(ToolResult {
                 presentation: None,
@@ -1002,22 +973,6 @@ impl MemorySearch {
             });
         }
 
-        let max_results = arguments.max_results.unwrap_or(5);
-        anyhow::ensure!(
-            (1..=20).contains(&max_results),
-            "max_results must be between 1 and 20"
-        );
-        let layers = arguments.layers.map(|layers| {
-            layers
-                .iter()
-                .map(|layer| normalize_memory_layer(layer.trim()))
-                .collect()
-        });
-        let opts = RetrievalOpts {
-            max_results: Some(max_results),
-            min_similarity: None,
-            layers,
-        };
         let mut results = memory.retrieve(ctx.user_id, query, opts.clone()).await?;
         if results.is_empty() {
             results = retrieve_memory_by_terms(memory.as_ref(), ctx.user_id, query, &opts).await?;
@@ -1062,38 +1017,46 @@ impl MemorySearch {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MemorySearchArgs {
-    #[schemars(length(min = 1, max = 4096))]
+    #[schemars(length(min = 1, max = 4096), pattern(r"\S"))]
     pub query: String,
     #[schemars(range(min = 1, max = 20))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_results: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(inner(pattern(
+        "^(core|episodic|procedural|preference|relationship|reflection|project|boundary)$"
+    )))]
     pub layers: Option<Vec<String>>,
 }
 
-impl rig_core::tool::Tool for MemorySearch {
+impl MemorySearchArgs {
+    pub(crate) fn into_search(self) -> anyhow::Result<(String, RetrievalOpts)> {
+        anyhow::ensure!(!self.query.trim().is_empty(), "query is required");
+        let max_results = self.max_results.unwrap_or(5);
+        anyhow::ensure!(
+            (1..=20).contains(&max_results),
+            "max_results must be between 1 and 20"
+        );
+        Ok((
+            self.query,
+            RetrievalOpts {
+                max_results: Some(max_results),
+                min_similarity: None,
+                layers: self.layers,
+            },
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::tools::entry::AliaTool for MemorySearch {
     const NAME: &'static str = "memory_search";
     type Args = MemorySearchArgs;
-    type Output = rig_core::tool::ToolOutput;
-    type Error = rig_core::tool::ToolExecutionError;
     fn description(&self) -> String {
         "Search the user's memory for relevant information.".to_string()
     }
-    fn parameters(&self) -> serde_json::Value {
-        crate::tools::entry::parameters::<Self::Args>()
-    }
-    async fn call(
-        &self,
-        context: &mut rig_core::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let invocation = context
-            .require::<ToolContext>()
-            .map_err(crate::tools::entry::tool_error)?;
-        self.execute(args, &invocation)
-            .await
-            .map_err(crate::tools::entry::tool_error)?
-            .publish(context)
+    async fn call(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<ToolResult> {
+        self.execute(args, ctx).await
     }
 }
 
@@ -1214,29 +1177,15 @@ pub struct MemoryStoreArgs {
     pub node_type: Option<String>,
 }
 
-impl rig_core::tool::Tool for MemoryStore {
+#[async_trait::async_trait]
+impl crate::tools::entry::AliaTool for MemoryStore {
     const NAME: &'static str = "memory_store";
     type Args = MemoryStoreArgs;
-    type Output = rig_core::tool::ToolOutput;
-    type Error = rig_core::tool::ToolExecutionError;
     fn description(&self) -> String {
         "Store information only when the user explicitly asks the assistant to remember it. Do not store secrets, identifiers, health details, religious views, or political views from chat; sensitive memories must be added by the user in the memory UI/API.".to_string()
     }
-    fn parameters(&self) -> serde_json::Value {
-        crate::tools::entry::parameters::<Self::Args>()
-    }
-    async fn call(
-        &self,
-        context: &mut rig_core::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let invocation = context
-            .require::<ToolContext>()
-            .map_err(crate::tools::entry::tool_error)?;
-        self.execute(args, &invocation)
-            .await
-            .map_err(crate::tools::entry::tool_error)?
-            .publish(context)
+    async fn call(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<ToolResult> {
+        self.execute(args, ctx).await
     }
 }
 
@@ -1356,29 +1305,15 @@ pub struct MemoryForgetArgs {
     pub max_results: Option<u32>,
 }
 
-impl rig_core::tool::Tool for MemoryForget {
+#[async_trait::async_trait]
+impl crate::tools::entry::AliaTool for MemoryForget {
     const NAME: &'static str = "memory_forget";
     type Args = MemoryForgetArgs;
-    type Output = rig_core::tool::ToolOutput;
-    type Error = rig_core::tool::ToolExecutionError;
     fn description(&self) -> String {
         "Forget/delete saved user memories only when the user explicitly asks to forget something. Provide either an exact memory id, or a text query describing the memory to forget.".to_string()
     }
-    fn parameters(&self) -> serde_json::Value {
-        crate::tools::entry::parameters::<Self::Args>()
-    }
-    async fn call(
-        &self,
-        context: &mut rig_core::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let invocation = context
-            .require::<ToolContext>()
-            .map_err(crate::tools::entry::tool_error)?;
-        self.execute(args, &invocation)
-            .await
-            .map_err(crate::tools::entry::tool_error)?
-            .publish(context)
+    async fn call(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<ToolResult> {
+        self.execute(args, ctx).await
     }
 }
 
@@ -1426,6 +1361,11 @@ async fn upsert_tool_memory(
     Ok("stored")
 }
 
+/// A host-owned refusal with no user or adapter data in its display text.
+#[derive(Debug, thiserror::Error)]
+#[error("memory source privacy epoch changed")]
+pub(crate) struct MemorySourceEpochChanged;
+
 async fn tool_memory_context(
     memory: &MemoryService,
     ctx: &ToolContext,
@@ -1436,7 +1376,7 @@ async fn tool_memory_context(
     let mut context = memory.write_snapshot(ctx.user_id).await?;
     anyhow::ensure!(
         source_epoch >= 0 && context.privacy_epoch == source_epoch,
-        "memory source privacy epoch changed"
+        MemorySourceEpochChanged
     );
     context.source_received_at = ctx.source_received_at;
     context.source_event_ids = ctx.source_event_id.into_iter().collect();
@@ -1552,29 +1492,15 @@ pub struct ScheduleTaskArgs {
     pub max_retries: Option<u32>,
 }
 
-impl rig_core::tool::Tool for ScheduleTask {
+#[async_trait::async_trait]
+impl crate::tools::entry::AliaTool for ScheduleTask {
     const NAME: &'static str = "schedule_task";
     type Args = ScheduleTaskArgs;
-    type Output = rig_core::tool::ToolOutput;
-    type Error = rig_core::tool::ToolExecutionError;
     fn description(&self) -> String {
         "Create a scheduled task to run at a specific time or on a recurring schedule.".to_string()
     }
-    fn parameters(&self) -> serde_json::Value {
-        crate::tools::entry::parameters::<Self::Args>()
-    }
-    async fn call(
-        &self,
-        context: &mut rig_core::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let invocation = context
-            .require::<ToolContext>()
-            .map_err(crate::tools::entry::tool_error)?;
-        self.execute(args, &invocation)
-            .await
-            .map_err(crate::tools::entry::tool_error)?
-            .publish(context)
+    async fn call(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<ToolResult> {
+        self.execute(args, ctx).await
     }
 }
 
@@ -1646,22 +1572,20 @@ mod catalog_tests {
     use super::*;
 
     fn definition() -> ToolDefinition {
-        ToolDefinition {
-            function: rig_core::completion::ToolDefinition::new(
-                rig_core::message::ToolName::new("memory_store".to_string()).unwrap(),
-                "Store information to memory".to_string(),
-                serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "content": {"type": "string"}
-                    }
-                }),
-            ),
-            routing_hints: vec!["favorite".to_string()],
-            source: "builtin".to_string(),
-            require_confirmation: false,
-            required_role: None,
-        }
+        let mut def = ToolDefinition::new(
+            "memory_store",
+            "Store information to memory",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string"}
+                }
+            }),
+            "builtin",
+        )
+        .unwrap();
+        def.routing_hints = vec!["favorite".to_string()];
+        def
     }
 
     fn existing_tool(definition: &ToolDefinition) -> tool::Model {

@@ -6,7 +6,7 @@ use alia_server::{
         memory::{MemoryService, MemoryWriteOrigin, context::*},
         platform::migrations,
     },
-    providers::embedding::NoopEmbedding,
+    providers::embedding::DisabledEmbedding,
 };
 use alia_server::{
     modules::platform::lifecycle::ModuleLifecycle,
@@ -86,7 +86,7 @@ impl Fixture {
         f
     }
     fn service(&self) -> ContextService {
-        ContextService::new(self.db.clone(), Arc::new(NoopEmbedding))
+        ContextService::new(self.db.clone(), Arc::new(DisabledEmbedding))
     }
     async fn memory_backend(&self) -> MemoryService {
         let memory = MemoryService::new();
@@ -97,12 +97,19 @@ impl Fixture {
         memory
     }
     async fn source(&self, text: &str) -> ContextSource {
-        let epoch =
-            alia_server::modules::memory::source::capture_source_epoch(&self.db, self.owner)
+        self.source_at(text, Utc::now()).await
+    }
+    async fn source_at(&self, text: &str, time: chrono::DateTime<Utc>) -> ContextSource {
+        let epochs =
+            alia_server::modules::memory::source::capture_source_epochs(&self.db, self.owner)
                 .await
                 .unwrap();
         let id = Uuid::new_v4();
-        let row=self.db.query_one(stmt("INSERT INTO chat_messages(id,session_id,user_id,role,content,source_received_at,source_privacy_epoch,created_at) VALUES($1,$2,$3,'user',$4,clock_timestamp(),$5,clock_timestamp()) RETURNING source_received_at",vec![id.into(),self.session.into(),self.owner.to_string().into(),text.into(),epoch.into()])).await.unwrap().unwrap();
+        let row = self.db.query_one(stmt(
+            "INSERT INTO chat_messages(id,session_id,user_id,role,content,source_received_at,source_privacy_epoch,created_at,source_relationship_epoch)
+             VALUES($1,$2,$3,'user',$4,$6,$5,$6,$7) RETURNING source_received_at",
+            vec![id.into(),self.session.into(),self.owner.to_string().into(),text.into(),epochs.privacy_epoch.into(),time.into(),epochs.relationship_epoch.into()],
+        )).await.unwrap().unwrap();
         ContextSource {
             owner_id: self.owner,
             request_id: Uuid::new_v4(),
@@ -110,7 +117,7 @@ impl Fixture {
             conversation_id: Some(self.session),
             source_event_id: Some(id),
             source_received_at: row.try_get("", "source_received_at").unwrap(),
-            source_privacy_epoch: epoch,
+            source_privacy_epoch: epochs.privacy_epoch,
         }
     }
     async fn item(&self, text: &str) -> Uuid {
@@ -858,10 +865,7 @@ impl EmbeddingAdapter for GateEmbedding {
                 .collect(),
         }))
     }
-    async fn preview_profile_settings(
-        &self,
-        _: &std::collections::BTreeMap<String, serde_json::Value>,
-    ) -> anyhow::Result<Option<EmbeddingProfile>> {
+    async fn embedding_profile(&self) -> anyhow::Result<Option<EmbeddingProfile>> {
         Ok(Some(self.profile.clone()))
     }
     fn dimension(&self) -> usize {
@@ -1358,4 +1362,226 @@ async fn profiled_embedding_reads_matching_memory_vector_in_the_context_snapshot
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn working_focus_validates_five_complete_recent_turns() {
+    with_db(|f| async move {
+        let service = f.service();
+        for n in 0..5 {
+            let text = format!("猫猫第 {n} 次摇尾巴");
+            let previous = service
+                .materialize(f.source(&text).await, &text)
+                .await
+                .unwrap();
+            f.committed_history(&previous, "它还在摇呢。").await;
+        }
+        let text = "它的毛好软";
+        let source = f.source(text).await;
+        let mut samples = Vec::new();
+        for _ in 0..11 {
+            let began = std::time::Instant::now();
+            let ctx = service
+                .materialize_with_focus(
+                    source.clone(),
+                    text,
+                    FocusMaterializeOpts {
+                        enabled: true,
+                        max_messages: 10,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            samples.push(began.elapsed());
+            assert_eq!(ctx.history().len(), 10);
+        }
+        samples.remove(0);
+        samples.sort();
+        eprintln!(
+            "Working Focus, five recent turns, median materialization: {:?}",
+            samples[5]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn working_focus_idle_hints_exclude_old_roots_and_duplex_can_keep_them() {
+    with_db(|f| async move {
+        let service = f.service();
+        let opts = FocusMaterializeOpts {
+            enabled: true,
+            max_messages: 10,
+            ..Default::default()
+        };
+        let past = Utc::now() - chrono::Duration::minutes(15);
+        let old = f.source_at("昨晚吃了\n螺蛳粉", past).await;
+        let previous = service
+            .materialize(old.clone(), "昨晚吃了\n螺蛳粉")
+            .await
+            .unwrap();
+        f.committed_history(&previous, "那碗粉辣吗？").await;
+        f.db.execute(stmt(
+            "UPDATE chat_messages SET created_at=$1 WHERE session_id=$2 AND role='assistant'",
+            vec![
+                (past + chrono::Duration::seconds(3)).into(),
+                f.session.into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        let source = f.source("你看猫猫尾巴一直在晃").await;
+        let current = service
+            .materialize_with_focus(source.clone(), "你看猫猫尾巴一直在晃", opts)
+            .await
+            .unwrap();
+        assert!(current.history().is_empty());
+        assert!(!format!("{current:?}").contains("螺蛳粉"));
+        assert_eq!(current.lease().dependencies().len(), 1);
+        assert_eq!(f.count("conversation_focus_states").await, 0);
+        let revision = service
+            .materialize_with_focus(
+                ContextSource {
+                    request_id: Uuid::new_v4(),
+                    ..source
+                },
+                "你看猫猫尾巴一直在晃",
+                FocusMaterializeOpts {
+                    skip_idle_reset: true,
+                    ..opts
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(revision.history().len(), 2);
+        assert_eq!(revision.history()[0].id(), old.source_event_id.unwrap());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn working_focus_reset_recall_and_privacy_follow_the_canonical_anchor() {
+    with_db(|f| async move {
+        let service = f.service();
+        let opts = FocusMaterializeOpts {
+            enabled: true,
+            max_messages: 10,
+            ..Default::default()
+        };
+        let meal = f.source("今晚去山野小馆吃酸汤鱼").await;
+        let first = service
+            .materialize_with_focus(meal.clone(), "今晚去山野小馆吃酸汤鱼", opts)
+            .await
+            .unwrap();
+        f.committed_history(&first, "想点什么辣度？").await;
+        let cat = f.source("猫猫跳我腿上了").await;
+        let before = service
+            .materialize_with_focus(cat.clone(), "猫猫跳我腿上了", opts)
+            .await
+            .unwrap();
+        assert_eq!(before.history().len(), 2);
+        let fresh = service.rebind_fresh_focus(&before).await.unwrap();
+        assert!(fresh.history().is_empty());
+        assert_eq!(fresh.lease().dependencies().len(), 1);
+        f.committed_history(&fresh, "它很亲近你。").await;
+        // A late reset from an older turn must not move the anchor backwards.
+        service.rebind_fresh_focus(&first).await.unwrap();
+        let soft = service
+            .materialize_with_focus(f.source("它的毛好软").await, "它的毛好软", opts)
+            .await
+            .unwrap();
+        assert_eq!(soft.history().len(), 2);
+        assert_eq!(soft.history()[0].id(), cat.source_event_id.unwrap());
+        assert!(!format!("{soft:?}").contains("酸汤鱼"));
+        let follow = service
+            .materialize_with_focus(
+                f.source("还是点微辣吧，不然胃疼").await,
+                "还是点微辣吧，不然胃疼",
+                opts,
+            )
+            .await
+            .unwrap();
+        let recalled = service.expand_session_history(&follow).await.unwrap();
+        assert_eq!(recalled.history()[0].id(), meal.source_event_id.unwrap());
+        service
+            .validate(&recalled.lease().binding(), ContextUse::OutputAdmission)
+            .await
+            .unwrap();
+        let anchor =
+            f.db.query_one(stmt(
+                "SELECT anchor_message_id FROM conversation_focus_states WHERE session_id=$1",
+                vec![f.session.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<Uuid>("", "anchor_message_id")
+            .unwrap();
+        assert_eq!(Some(anchor), cat.source_event_id);
+        f.db.execute(stmt(
+            "UPDATE memory_privacy_state SET privacy_epoch=privacy_epoch+1 WHERE user_id=$1",
+            vec![f.owner.into()],
+        ))
+        .await
+        .unwrap();
+        assert_eq!(f.count("conversation_focus_states").await, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn working_focus_intraday_supplement_and_soft_expiry_preserve_past_appraisal_and_reply() {
+    use alia_server::{
+        config::ServerConfig, expression::ExpressionRuntime, modules::memory::MemoryNode,
+    };
+    with_db(|f| async move {
+        let (service, adapter) = gated_service(&f).await;
+        let mut snapshot = service.policy_store().current().await.unwrap();
+        snapshot.policy.retrieval_layers = vec!["preference".into(),"episodic".into()];
+        service.policy_store().replace(snapshot.version,snapshot.policy).await.unwrap();
+        let memory = MemoryService::new();
+        memory.attach_runtime_for_test(f.db.clone(),Some(adapter.clone()),MemorySection::default()).await.unwrap();
+        adapter.release.add_permits(5);
+        let preference = memory.store(f.owner, MemoryNode::new("preference","preference","喜欢乌龙茶",0.8)).await.unwrap();
+        let event = Uuid::new_v4();
+        let text = "今天下午三点去拔智齿";
+        f.db.execute(stmt("INSERT INTO memory_items(id,tenant_id,user_id,kind,scope,memory_layer,node_type,content,metadata)
+            VALUES($1,$2,$3,'episodic','user','episodic','event',$4,$5)",
+            vec![event.into(),Uuid::nil().into(),f.owner.into(),text.into(),json!({"retention":"intraday"}).into()])).await.unwrap();
+        let query = "想到下午拔牙还是有点紧张";
+        let source = f.source(query).await;
+        let generation = service.materialize(source, query).await.unwrap();
+        let trace = &generation.memory().retrieval_trace;
+        assert!(trace.iter().any(|hit| hit.memory_id==preference && hit.retrieval_path=="profiled_vector"));
+        assert!(trace.iter().any(|hit| hit.memory_id==event.to_string() && hit.retrieval_path=="intraday_unembedded_supplement"));
+        assert!(generation.lease().valid_until().is_none());
+        let keyword_store = f.memory_backend().await;
+        let keyword = keyword_store.retrieve(f.owner,query,Default::default()).await.unwrap();
+        assert!(keyword.iter().any(|m|m.content==text && m.metadata["retrieval_path"]=="keyword_metadata"));
+        let runtime = ExpressionRuntime::from_config(&ServerConfig::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/server.example.toml")).unwrap());
+        runtime.attach_db(f.db.clone()).await.unwrap();
+        let thanks = "谢谢你陪我，想到下午拔牙还是有点紧张";
+        let grateful = service.materialize(f.source(thanks).await, thanks).await.unwrap();
+        assert!(grateful.memory_prompt().contains(text));
+        let appraisal = runtime.observe_context_user(&service, &grateful).await.unwrap();
+        assert!(appraisal.event_count > 0);
+        let projected = service.extend_affect(&grateful).await.unwrap();
+        f.committed_history(&projected,"我会陪着你。").await;
+        f.db.execute(stmt("UPDATE memory_items SET created_at=clock_timestamp()-INTERVAL '25 hours' WHERE id=$1",vec![event.into()])).await.unwrap();
+        // Even a matching vector may no longer nominate the old event for a new turn.
+        f.db.execute(stmt("INSERT INTO memory_embeddings(memory_id,profile_id,source_revision,input_digest,policy_version,privacy_epoch,dimensions,embedding)
+            SELECT $1,profile_id,1,$2,policy_version,privacy_epoch,dimensions,embedding FROM memory_embeddings WHERE memory_id=$3",
+            vec![event.into(),embedding_text_digest(text).into(),Uuid::parse_str(&preference).unwrap().into()])).await.unwrap();
+        let next = service.materialize(f.source(query).await,query).await.unwrap();
+        assert!(!next.memory_prompt().contains(text));
+        assert!(next.history().iter().any(|m| m.message().content=="我会陪着你。"));
+        assert!(next.lease().dependencies().iter().any(|r| matches!(r,ContextEvidence::Appraisal{id,..} if *id==appraisal.appraisal_id)));
+        service.validate(&next.lease().binding(), ContextUse::ResponseCommit).await.unwrap();
+        assert!(!keyword_store.retrieve(f.owner,query,Default::default()).await.unwrap().iter().any(|m|m.content==text));
+        let remaining=keyword_store.get(f.owner,&event.to_string()).await.unwrap().unwrap();
+        assert_eq!(remaining.status,"active");
+        assert!(remaining.expires_at.is_none());
+        runtime.shutdown().await.unwrap();
+    }).await;
 }

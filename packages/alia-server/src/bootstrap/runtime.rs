@@ -223,6 +223,7 @@ impl ServerRuntime {
     }
 
     pub async fn run(self) -> Result<()> {
+        let media_db = self.state.db.clone();
         let app = Router::new()
             .merge(api::routes())
             .route("/api/v1/ws", get(ws::ws_handler))
@@ -252,6 +253,25 @@ impl ServerRuntime {
         let mut service_slot = self.wiring.services.task.lock().await;
         let task = tokio::spawn(async move {
             let mut listeners = JoinSet::new();
+            // This service lives as long as the HTTP listener. It is not a
+            // pending client operation and must join before the pool closes.
+            let media_stop = cancel.clone();
+            listeners.spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(30));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let sweep = async {
+                    loop {
+                        tick.tick().await;
+                        if crate::media::store::sweep(&media_db).await.is_err() {
+                            tracing::warn!("could not reclaim expired media");
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = media_stop.cancelled() => Ok(()),
+                    _ = sweep => anyhow::bail!("media expiry exited before shutdown"),
+                }
+            });
             let http_cancel = cancel.clone();
             let http_connections = connections.clone();
             listeners.spawn(async move {
@@ -275,6 +295,7 @@ impl ServerRuntime {
                 let auth = VoiceIngressAuth::new(state.channels.clone());
                 tracing::info!(
                     barge_in_enabled = state.config.policies.duplex.barge_in_enabled,
+                    conversational = state.config.policies.duplex.conversational,
                     "ordinary voice interruption policy ready"
                 );
                 let voice = VoiceSessionService::new(
@@ -287,6 +308,7 @@ impl ServerRuntime {
                     state.runtime_tasks.clone(),
                 )
                 .with_barge_in_enabled(state.config.policies.duplex.barge_in_enabled)
+                .with_conversational(state.config.policies.duplex.conversational)
                 .with_initiatives(
                     state.voice_initiatives.clone(),
                     state.modules.context.clone(),
@@ -303,7 +325,7 @@ impl ServerRuntime {
                     };
                     tonic::transport::Server::builder()
                         .add_service(
-                            VoiceSessionServer::new(voice).max_decoding_message_size(64 * 1024),
+                            VoiceSessionServer::new(voice).max_decoding_message_size(513 * 1024),
                         )
                         .serve_with_incoming_shutdown(incoming, grpc_cancel.cancelled_owned())
                         .await

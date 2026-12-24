@@ -34,6 +34,17 @@ use crate::api;
         api::companion::update_policy,
         api::companion::shadow,
         api::companion::replay,
+        api::settings::get_settings,
+        api::deployment::get_deployment,
+        api::deployment::publish_deployment,
+        api::graphs::get_graphs,
+        api::graphs::save_graph,
+        api::graphs::preview_graph,
+        api::graphs::publish_graph,
+        api::graphs::replace_graph,
+        api::replay::list_graph_turns,
+        api::replay::get_graph_replay,
+        api::settings::update_settings,
         // Auth
         api::auth::login,
         api::auth::register,
@@ -47,12 +58,27 @@ use crate::api;
         api::users::update_user,
         api::users::delete_user,
         // Conversations
+        api::conversations::create_conversation,
+        api::conversations::upload_media,
+        api::conversations::preview_media,
+        api::conversations::revoke_media,
+        api::conversations::send_conversation_message,
         api::conversations::list_conversations,
         api::conversations::get_conversation,
         api::conversations::delete_conversation,
         api::conversations::get_messages,
         api::conversations::get_events,
         api::conversations::get_expression_traces,
+        api::devices::get_device,
+        api::devices::get_device_status,
+        api::devices::get_device_posture,
+        api::devices::unbind_device,
+        api::memories::list_memories,
+        api::memories::update_memory,
+        api::memories::delete_memory,
+        api::memories::export_memories,
+        api::memories::get_memory_privacy,
+        api::memories::update_memory_privacy,
         // Sensors
         api::sensors::list_sensors,
         api::sensors::get_sensor,
@@ -62,6 +88,22 @@ use crate::api;
         api::sensors::ingest_batch,
         api::sensors::get_latest,
         api::sensors::query_readings,
+        api::personas::list_personas,
+        api::personas::get_persona,
+        api::personas::versions::get_persona_catalog,
+        api::personas::versions::list_persona_versions,
+        api::personas::versions::list_persona_drafts,
+        api::personas::versions::save_persona_draft,
+        api::personas::versions::publish_persona_draft,
+        api::personas::get_my_persona,
+        api::personas::update_my_persona,
+        api::tools::list_tools,
+        api::tools::get_tool,
+        api::tools::list_mcp,
+        api::tools::restart_mcp,
+        api::tools::stop_mcp,
+        api::tools::start_mcp_authorization,
+        api::tools::finish_mcp_authorization,
         // Skills
         api::skills::list_skills,
         api::skills::get_skill,
@@ -72,6 +114,13 @@ use crate::api;
         crate::error::ErrorCode,
         crate::error::ErrorReason,
         api::auth::LogoutResult,
+        api::conversations::CreateConversationRequest,
+        api::conversations::SendConversationMessageRequest,
+        api::conversations::UploadedMedia,
+        crate::media::InputPart,
+        crate::media::HistoryPart,
+        api::deployment::PublishDeployment,
+        crate::deployment::DeploymentStatus,
         api::conversations::Conversation,
         api::conversations::Message,
         api::conversations::AgentEvent,
@@ -127,6 +176,23 @@ use crate::api;
         api::sensors::IngestRequest,
         // Skills
         api::skills::SkillResponse,
+        api::personas::PersonaInfo,
+        api::personas::versions::PersonaDraftFields,
+        api::personas::versions::SavePersonaDraft,
+        api::personas::versions::PersonaDraftInfo,
+        api::personas::versions::PersonaVersionInfo,
+        api::personas::versions::PersonaCatalog,
+        api::personas::versions::PersonaVisibility,
+        api::personas::versions::PublishPersonaDraft,
+        api::personas::versions::PersonaPublication,
+        api::personas::EffectivePersona,
+        api::personas::UserOverrideRequest,
+        crate::tools::entry::ToolDefinition,
+        crate::tools::entry::ToolFunctionDefinition,
+        crate::tools::mcp::McpStatus,
+        crate::tools::mcp::McpToolSummary,
+        crate::tools::mcp::oauth::AuthorizationStart,
+        crate::tools::mcp::oauth::AuthorizationFinish,
     )),
     tags(
         (name = "embodiment", description = "Owner-scoped physical operations; control uses Execution"),
@@ -150,9 +216,68 @@ use crate::api;
         (name = "execution", description = "Durable effect proposals, owner approval and observed outcomes"),
         (name = "delivery", description = "Canonical responses and separate accepted, submitted and presented evidence; never an audio replay queue"),
     ),
-    modifiers(&SecurityAddon, &StandardAuthErrors)
+    modifiers(&SecurityAddon, &StandardAuthErrors, &StrictMessageParts)
 )]
 pub struct ApiDoc;
+
+// Utoipa applies serde's deny_unknown_fields to the outer request only.
+// Close each tagged variant too, including history where bytes are forbidden.
+struct StrictMessageParts;
+
+impl utoipa::Modify for StrictMessageParts {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::{RefOr, Schema, schema::AdditionalProperties};
+        let Some(components) = &mut openapi.components else {
+            return;
+        };
+        for name in ["InputPart", "HistoryPart"] {
+            if let Some(RefOr::T(Schema::OneOf(parts))) = components.schemas.get_mut(name) {
+                for variant in &mut parts.items {
+                    if let RefOr::T(Schema::Object(part)) = variant {
+                        part.additional_properties =
+                            Some(Box::new(AdditionalProperties::FreeForm(false)));
+                    }
+                }
+            }
+        }
+        // Use the actual content types, with a binary body in both directions.
+        // The generated browser client must pass a Blob through unchanged.
+        let content = || {
+            use utoipa::openapi::{Content, KnownFormat, ObjectBuilder, SchemaFormat, Type};
+            [
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+                "audio/wav",
+                "audio/mpeg",
+                "video/mp4",
+                "application/pdf",
+            ]
+            .into_iter()
+            .map(|mime| {
+                let binary = ObjectBuilder::new()
+                    .schema_type(Type::String)
+                    .format(Some(SchemaFormat::KnownFormat(KnownFormat::Binary)));
+                (mime.to_owned(), Content::new(Some(binary)))
+            })
+        };
+        let paths = &mut openapi.paths.paths;
+        if let Some(body) = paths
+            .get_mut("/api/v1/conversations/{id}/media")
+            .and_then(|item| item.post.as_mut())
+            .and_then(|post| post.request_body.as_mut())
+        {
+            body.content = content().collect();
+        }
+        if let Some(RefOr::T(response)) = paths
+            .get_mut("/api/v1/conversations/{id}/media/{media_id}")
+            .and_then(|item| item.get.as_mut())
+            .and_then(|get| get.responses.responses.get_mut("200"))
+        {
+            response.content = content().collect();
+        }
+    }
+}
 
 struct SecurityAddon;
 
@@ -244,6 +369,87 @@ impl utoipa::Modify for StandardAuthErrors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_requests_and_history_only_accept_their_own_part_fields() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &spec["components"]["schemas"];
+        let request = &schemas["SendConversationMessageRequest"];
+        assert_eq!(request["additionalProperties"], false);
+        assert_eq!(
+            request["required"],
+            serde_json::json!(["request_id", "parts"])
+        );
+        assert_eq!(request["properties"].as_object().unwrap().len(), 2);
+        assert_eq!(
+            request["properties"]["parts"]["items"]["$ref"],
+            "#/components/schemas/InputPart"
+        );
+        assert!(schemas.get("NativePart").is_none());
+        for name in ["InputPart", "HistoryPart"] {
+            let parts = schemas[name]["oneOf"].as_array().unwrap();
+            assert_eq!(parts.len(), if name == "InputPart" { 2 } else { 5 });
+            for part in parts {
+                assert_eq!(part["additionalProperties"], false);
+                let fields = &part["properties"];
+                let type_name = fields["type"]["enum"][0].as_str().unwrap();
+                assert!(fields.get("data").is_none() && fields.get("url").is_none());
+                if type_name == "text" {
+                    assert_eq!(fields.as_object().unwrap().len(), 2);
+                    continue;
+                }
+                assert_eq!(fields["media_id"]["format"], "uuid");
+                if name == "InputPart" {
+                    assert_eq!(type_name, "media");
+                    for field in ["mime_type", "available", "derived", "role", "source"] {
+                        assert!(fields.get(field).is_none());
+                    }
+                } else {
+                    assert_eq!(fields["available"]["type"], "boolean");
+                    assert_eq!(fields["derived"]["type"], "boolean");
+                    assert_eq!(fields["mime_type"]["type"], "string");
+                }
+            }
+        }
+        let reply = &schemas["Message"]["properties"];
+        assert!(reply.get("content").is_none());
+        assert_eq!(
+            reply["parts"]["items"]["$ref"],
+            "#/components/schemas/HistoryPart"
+        );
+        let post = &spec["paths"]["/api/v1/conversations/{id}/messages"]["post"];
+        for code in ["200", "204", "409", "422"] {
+            assert!(post["responses"][code].is_object());
+        }
+    }
+
+    #[test]
+    fn web_media_uses_authenticated_binary_requests_and_previews() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let upload = &spec["paths"]["/api/v1/conversations/{id}/media"]["post"];
+        let media = &spec["paths"]["/api/v1/conversations/{id}/media/{media_id}"];
+        for operation in [upload, &media["get"], &media["delete"]] {
+            assert_eq!(operation["security"][0]["bearer"], serde_json::json!([]));
+        }
+        assert_eq!(
+            upload["responses"]["201"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/UploadedMedia"
+        );
+        let request = &upload["requestBody"]["content"];
+        assert_eq!(*request, media["get"]["responses"]["200"]["content"]);
+        assert_eq!(request.as_object().unwrap().len(), 7);
+        for mime in [
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "audio/wav",
+            "audio/mpeg",
+            "video/mp4",
+            "application/pdf",
+        ] {
+            assert_eq!(request[mime]["schema"]["format"], "binary");
+        }
+    }
 
     #[test]
     fn operation_ids_are_unique_and_resource_names_are_stable() {

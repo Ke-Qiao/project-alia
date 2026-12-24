@@ -14,6 +14,7 @@ message DeviceFrame {
     CaptureFrame audio = 2;
     CloseSession close = 3;
     RefreshAuth refresh_auth = 4;
+    LiveFrame live = 5;
   }
 }
 
@@ -25,6 +26,8 @@ message OpenSession {
   uint64 max_hold_ms = 5;     // Device engineering limit, not a requested timeout.
   bool initiative_admission = 6; // Explicit support; absent peers cannot receive initiatives.
   uint32 initiative_capture_gate_version = 7; // Exactly 1 proves paired local capture Hold.
+  bool dialogue_tasks = 8;
+  bool live = 9; // Explicit manual-boundary mode. Grants start empty.
 }
 
 message CaptureFrame {
@@ -45,6 +48,7 @@ message SessionEvent {
     SessionReady ready = 4;
     TurnEvidence evidence = 5;
     InitiativeAdmitted initiative_admitted = 6;
+    TaskAdmitted task_admitted = 7;
   }
 }
 
@@ -57,6 +61,14 @@ message SessionReady {
   uint64 max_hold_ms = 6;     // Negotiated engineering upper bound.
   bool initiative_admission = 7;
   uint32 initiative_capture_gate_version = 8;
+  bool dialogue_tasks = 9;
+  bool live = 10;
+}
+
+message TaskAdmitted {
+  string task_id = 1;
+  uint32 revision = 2;
+  uint64 through_sequence = 3;
 }
 
 // An owned proactive output, never a fabricated transcript or model decision.
@@ -76,6 +88,8 @@ message TurnEvidence {
   bool response_enqueued = 5; // Accepted by bounded pipeline, not delivered.
   double inference_ms = 6;
   OutputDecision output_decision = 7; // Semantic request; never an Applied/Held receipt.
+  repeated string accepted_task_ids = 8;
+  string clarification = 9;
 }
 
 // Only the independent registered Playback.Control RPC may change a hold.
@@ -93,4 +107,50 @@ enum TurnState {
   TURN_STATE_INCOMPLETE = 2;
   TURN_STATE_BACKCHANNEL = 3;
   TURN_STATE_WAIT = 4;
+}
+
+// Session-local manual activity protocol. Sequence and turn start at one.
+// Clocks are monotonic microseconds since Ready, never wall time.
+// Audio sample offsets start at zero per turn. All media and control frames
+// name the current consent revision, even a one-shot selected image.
+message LiveFrame {
+  uint64 sequence = 1;
+  uint64 generation = 2; // increased on each local change of consent
+  uint64 turn = 3;       // monotonically increasing Begin identity
+  uint64 captured_us = 4;
+  oneof event {
+    LiveGrant grant = 5;
+    LiveAction action = 6;
+    LiveAudio audio = 7;
+    bytes camera_jpeg = 8;
+    bytes image_jpeg = 9;
+    string text = 10;
+  }
+}
+
+message LiveGrant {
+  bool microphone = 1;
+  bool camera = 2;
+}
+
+message LiveAudio {
+  uint64 sample_offset = 1;
+  bytes pcm_s16le = 2; // mono 16 kHz, 100 ms maximum
+}
+
+message LiveAction {
+  enum Kind {
+    UNSPECIFIED = 0;
+    BEGIN = 1;
+    END = 2;
+    CANDIDATE = 3;
+    HOLD = 4;
+    CONTINUE = 5;
+    STOP = 6;
+    CORRECT = 7;
+    BACKCHANNEL = 8;
+  }
+  Kind kind = 1;
+  uint64 hold_sequence = 2; // required for Continue and Backchannel
+  uint64 through_sequence = 3; // latest observed speech/control evidence
 }

@@ -26,6 +26,16 @@ mod deadline_tests {
             ))
         }
     }
+    fn reviewer(client: Arc<LlmService>) -> Arc<DeploymentManager> {
+        let mut cfg: crate::config::ServerConfig = toml::from_str(include_str!(
+            "../../../../../../../config/server.example.toml"
+        ))
+        .unwrap();
+        let profile = cfg.deployment.conversation.clone();
+        cfg.deployment.cache_review = Some(profile.clone());
+        Arc::new(DeploymentManager::new(&cfg, HashMap::from([(profile, client)])).unwrap())
+    }
+
     fn insight_user() -> MemoryMaintenanceUser {
         let user_id = Uuid::new_v4();
         MemoryMaintenanceUser {
@@ -191,12 +201,13 @@ mod deadline_tests {
                 &worker_semaphore,
                 InsightService::run_phase(
                     &DatabaseConnection::Disconnected,
-                    Some(worker_llm.service()),
+                    Some(reviewer(worker_llm.service())),
                     None,
                     worker_runtime,
                     &InsightPhase::Consolidation,
                     &insight_user(),
                     &InsightsSection::default(),
+                    &mut BackgroundWork::new(Uuid::new_v4(), None),
                 ),
             )
             .await
@@ -217,12 +228,13 @@ mod deadline_tests {
             &semaphore,
             InsightService::run_phase(
                 &DatabaseConnection::Disconnected,
-                Some(llm.service()),
+                Some(reviewer(llm.service())),
                 None,
                 runtime,
                 &InsightPhase::Consolidation,
                 &insight_user(),
                 &InsightsSection::default(),
+                &mut BackgroundWork::new(Uuid::new_v4(), None),
             ),
         )
         .await
@@ -264,7 +276,7 @@ mod lifecycle_tests {
             db: DatabaseConnection::Disconnected,
             event_bus: EventBus::new(8),
             cancel_token: CancellationToken::new(),
-            llm: None,
+            deployment: None,
             memory: None,
             cache: None,
             embedding: None,
@@ -307,7 +319,7 @@ mod availability_tests {
             db: DatabaseConnection::Disconnected,
             event_bus: EventBus::new(8),
             cancel_token: CancellationToken::new(),
-            llm: None,
+            deployment: None,
             memory: None,
             cache: None,
             embedding: None,

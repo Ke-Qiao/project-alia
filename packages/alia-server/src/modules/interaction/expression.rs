@@ -16,11 +16,6 @@ use crate::expression::{
 };
 use crate::modules::delivery::transport::DeliveryTarget;
 
-pub(super) struct PlannedExpression {
-    pub(super) plan: ExpressionPlan,
-    pub(super) input: ExpressionInput,
-}
-
 /// Keep the turn lock through interpretation commit and projection creation.
 /// Cancellation can lose an acknowledgement; it cannot replace the source.
 pub(super) async fn project_turn_affect(
@@ -109,7 +104,7 @@ pub(super) async fn plan_expression_for_response(
     memory_context_used: bool,
     generation: crate::modules::memory::context::GenerationContext,
     debug_output: bool,
-) -> anyhow::Result<PlannedExpression> {
+) -> anyhow::Result<ExpressionPlan> {
     let capabilities = channel.capabilities();
     let expression_capabilities = if capabilities.hardware_control {
         Some(negotiate_expression_capabilities(channel).await)
@@ -171,15 +166,12 @@ pub(super) async fn plan_expression_for_response(
     let plan = Box::pin(modules.expression.plan_with_context(
         &modules.context,
         &generation,
-        expression_input.clone(),
+        expression_input,
     ))
     .await?;
     let _ = (trace, debug_output);
     tracing::debug!(plan_id=%plan.id,context_id=%generation.lease().id(),"expression planned from frozen context");
-    Ok(PlannedExpression {
-        plan,
-        input: expression_input,
-    })
+    Ok(plan)
 }
 
 pub(super) fn expression_user_state_from_affect(

@@ -1,6 +1,0 @@
-[providers.llm.anthropic]
-type = "anthropic"
-api_key = ""
-base_url = "https://api.anthropic.com/v1"
-version = "2023-06-01"
-health_probe_enabled = false

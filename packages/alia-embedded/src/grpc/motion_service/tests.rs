@@ -85,6 +85,7 @@ impl Fixture {
         let device_key = SigningKey::from_bytes(&[31; 32]);
         let issued = current_unix_timestamp().unwrap();
         let public = server_key.verifying_key().to_bytes();
+        binding.authorize_next_binding(&public).await.unwrap();
         let signature = sign_payload(
             &server_key,
             &bind_payload(
@@ -538,6 +539,7 @@ async fn public_status_reachability_and_reconnect_cannot_authorize_unbound_or_fo
                 if foreign_binding {
                     let key = SigningKey::from_bytes(&[47; 32]);
                     let public = key.verifying_key().to_bytes();
+                    node.binding.authorize_next_binding(&public).await.unwrap();
                     let issued_at = current_unix_timestamp().unwrap();
                     let auth_token = sign_payload(
                         &key,

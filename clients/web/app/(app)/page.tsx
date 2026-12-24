@@ -1,11 +1,9 @@
-import { HealthCard } from '@/components/health-card';
-import { PageHeading } from '@/components/page-heading';
+import type { Metadata } from 'next';
 
-export default function OverviewPage() {
-  return (
-    <>
-      <PageHeading description="Alia 服务及其各模块当前是否正常。" title="概览" />
-      <HealthCard />
-    </>
-  );
+import { PresenceView } from '@/components/views/presence-view';
+
+export const metadata: Metadata = { title: '现场 · Alia' };
+
+export default function PresencePage() {
+  return <PresenceView />;
 }

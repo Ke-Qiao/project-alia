@@ -10,8 +10,6 @@ style_prompt = ""
 language = "zh"
 
 [profiles.voice.default.provider_specific]
-gpt_weights_path = ""
-sovits_weights_path = ""
 aux_ref_audio_paths = []
 prompt_language = "zh"
 text_split_method = "cut5"

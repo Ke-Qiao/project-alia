@@ -11,8 +11,66 @@ struct Watermarks {
     through: Option<u64>,
     speech: Option<u64>,
     retired: bool,
+    duck_requested: bool,
+    overlap: Option<Overlap>,
+}
+
+/// The device VAD also stays active through its silence hangover. Count
+/// voiced audio only, on the capture clock, never inside a native callback.
+#[derive(Default)]
+struct Overlap {
+    generation: u64,
+    voiced: usize,
+    quiet: usize,
+}
+impl Overlap {
+    fn observe(&mut self, generation: u64, speech: bool, pcm: &[i16]) -> bool {
+        const SAMPLES_PER_MS: usize = 16;
+        const ATTACK: usize = 560 * SAMPLES_PER_MS;
+        const RELEASE: usize = 100 * SAMPLES_PER_MS;
+        if !speech || self.generation != generation || pcm.is_empty() {
+            *self = Self {
+                generation,
+                ..Default::default()
+            };
+            if !speech || pcm.is_empty() {
+                return false;
+            }
+        }
+        for frame in pcm.chunks(10 * SAMPLES_PER_MS) {
+            let power = frame.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>();
+            if power > 220 * 220 * frame.len() as i64 {
+                self.quiet = 0;
+                self.voiced = (self.voiced + frame.len()).min(ATTACK);
+            } else {
+                self.quiet = (self.quiet + frame.len()).min(RELEASE);
+                if self.quiet == RELEASE {
+                    self.voiced = 0;
+                }
+            }
+        }
+        self.voiced == ATTACK
+    }
 }
 impl CaptureControlBarrier {
+    pub(crate) fn is_current(&self) -> bool {
+        self.0.lock().is_ok_and(|state| !state.retired)
+    }
+    pub(crate) fn new(duck_requested: bool) -> Self {
+        Self(Arc::new(Mutex::new(Watermarks {
+            duck_requested,
+            ..Default::default()
+        })))
+    }
+    pub(crate) fn enable_dialogue(&self) -> Result<()> {
+        let mut clock = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("capture lock poisoned"))?;
+        ensure!(!clock.retired, "capture owner retired");
+        clock.overlap = clock.duck_requested.then(Overlap::default);
+        Ok(())
+    }
     pub(super) fn same_owner(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -29,6 +87,43 @@ impl CaptureControlBarrier {
     }
 }
 impl PlaybackSession {
+    /// Local Live Stop, replacement and revocation close the old gate even if
+    /// the network writer is blocked. Keep the original capture owner alive.
+    /// Include a Begin already handed to gRPC whose Fence is still in flight.
+    pub(crate) fn retire_live_turn(
+        &self,
+        capture: &CaptureControlBarrier,
+        through_epoch: u64,
+    ) -> Result<()> {
+        let mut state = self.lock()?;
+        let active = state
+            .as_mut()
+            .filter(|s| {
+                s.capture
+                    .as_ref()
+                    .is_some_and(|owner| owner.same_owner(capture))
+            })
+            .ok_or_else(|| anyhow::anyhow!("live capture owner changed"))?;
+        ensure!(
+            active.scope.generation_epoch <= through_epoch,
+            "unexpected Live output epoch"
+        );
+        let next = alia_core::delivery::VoiceScope {
+            generation_epoch: through_epoch
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("Live epoch exhausted"))?,
+            ..active.scope
+        };
+        let motion = self
+            .output_fence
+            .as_ref()
+            .map_or(Ok(()), |sink| sink.fence_voice(&next));
+        let audio = self.retire(active, "local Live turn retired");
+        self.remember_retirement_error(active.scope, "motion", &motion);
+        active.scope.generation_epoch = through_epoch;
+        motion.and(audio)
+    }
+
     /// `enqueue` must be a nonblocking local try_send. It runs after the real
     /// capture watermark changes, before releasing the resume admission mutex.
     pub fn accept_capture<T>(
@@ -36,6 +131,16 @@ impl PlaybackSession {
         capture: &CaptureControlBarrier,
         sequence: u64,
         speech: bool,
+        enqueue: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.accept_capture_audio(capture, sequence, speech, &[], enqueue)
+    }
+    pub(crate) fn accept_capture_audio<T>(
+        &self,
+        capture: &CaptureControlBarrier,
+        sequence: u64,
+        speech: bool,
+        pcm: &[i16],
         enqueue: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let mut state = self.lock()?;
@@ -63,11 +168,27 @@ impl PlaybackSession {
             if speech {
                 clock.speech = Some(sequence);
             }
-            if let Some(control) = active.as_ref().and_then(|active| active.control.as_ref()) {
+            if let Some(owner) = active.as_ref()
+                && let Some(control) = owner.control.as_ref()
+            {
+                use alia_core::playback_control::ControlPhase;
                 // An expired output cannot return, but capture may admit a
                 // genuinely new generation under the same continuous session.
-                if control.snapshot().phase != alia_core::playback_control::ControlPhase::Retired {
+                let phase = control.snapshot().phase;
+                if phase != ControlPhase::Retired {
                     control.observe_capture(sequence, speech)?;
+                    if let Some(overlap) = clock.overlap.as_mut() {
+                        let ordinary_reply = phase == ControlPhase::Running
+                            && owner
+                                .registration
+                                .as_ref()
+                                .is_some_and(|r| r.binding.initiative_capture.is_none());
+                        control.set_overlap(overlap.observe(
+                            control.generation,
+                            ordinary_reply && speech,
+                            pcm,
+                        ));
+                    }
                 }
             }
             enqueue()

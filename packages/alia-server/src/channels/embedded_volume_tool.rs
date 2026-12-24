@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use crate::channels::adapter::ChannelAction;
+use crate::channels::adapter::{ChannelAction, ChannelAdapter};
+use crate::channels::posture;
 use crate::channels::registry::ChannelRegistry;
 use crate::providers::adapter::{ToolContext, ToolEntry, ToolResult};
 
@@ -77,29 +78,62 @@ impl EmbeddedVolumeTool {
         })
     }
 
+    /// A device named by the model must belong to the caller even when the
+    /// request came from another channel. Never guess from the global registry.
+    async fn resolve_target(
+        &self,
+        args: &EmbeddedVolumeToolArgs,
+        ctx: &ToolContext,
+    ) -> anyhow::Result<Arc<dyn ChannelAdapter>> {
+        if matches!(args.operation, VolumeOperation::Set) {
+            anyhow::ensure!(
+                args.capture_volume.is_some() || args.playback_volume.is_some(),
+                "set operation requires capture_volume or playback_volume"
+            );
+        }
+        let id = args
+            .channel_id
+            .as_deref()
+            .or(ctx.channel_id.as_deref())
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("an explicit embedded channel is required"))?;
+        let channel =
+            posture::resolve_embedded_channel(&self.channels, ctx.user_id, false, Some(id))
+                .await
+                .map_err(|_| anyhow::anyhow!("embedded volume target unavailable"))?;
+        // The account lookup can suspend while a channel is retired or replaced.
+        anyhow::ensure!(
+            !ctx.user_id.is_nil()
+                && channel
+                    .authenticated_owner()
+                    .await
+                    .is_ok_and(|owner| owner == ctx.user_id)
+                && self
+                    .channels
+                    .get(id)
+                    .await
+                    .is_some_and(|current| Arc::ptr_eq(&current, &channel)),
+            "embedded volume target unavailable"
+        );
+        Ok(channel)
+    }
+
     pub async fn execute(
         &self,
         arguments: EmbeddedVolumeToolArgs,
         ctx: &ToolContext,
     ) -> anyhow::Result<ToolResult> {
         let operation = arguments.operation;
-        let channel =
-            resolve_embedded_channel(&self.channels, arguments.channel_id.as_deref(), ctx).await?;
+        let channel = self.resolve_target(&arguments, ctx).await?;
         let action = match operation {
             VolumeOperation::Get => ChannelAction {
                 name: "get_volume".into(),
                 params: serde_json::json!({}),
             },
-            VolumeOperation::Set => {
-                anyhow::ensure!(
-                    arguments.capture_volume.is_some() || arguments.playback_volume.is_some(),
-                    "set operation requires capture_volume or playback_volume"
-                );
-                ChannelAction {
-                    name: "set_volume".into(),
-                    params: serde_json::json!({"capture_volume":arguments.capture_volume,"playback_volume":arguments.playback_volume}),
-                }
-            }
+            VolumeOperation::Set => ChannelAction {
+                name: "set_volume".into(),
+                params: serde_json::json!({"capture_volume":arguments.capture_volume,"playback_volume":arguments.playback_volume}),
+            },
         };
 
         let output = channel.execute_action(action).await?;
@@ -127,62 +161,18 @@ pub struct EmbeddedVolumeToolArgs {
     pub playback_volume: Option<f64>,
 }
 
-impl rig_core::tool::Tool for EmbeddedVolumeTool {
+#[async_trait::async_trait]
+impl crate::tools::entry::AliaTool for EmbeddedVolumeTool {
     const NAME: &'static str = "embedded_volume_control";
     type Args = EmbeddedVolumeToolArgs;
-    type Output = rig_core::tool::ToolOutput;
-    type Error = rig_core::tool::ToolExecutionError;
     fn description(&self) -> String {
         "Get or set microphone capture volume and speaker playback volume for an alia-embedded channel. Use this when the user asks to make the Pi mic/speaker louder, quieter, or adjust voice/audio volume.".to_string()
     }
-    fn parameters(&self) -> serde_json::Value {
-        crate::tools::entry::parameters::<Self::Args>()
+    async fn check_target(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<()> {
+        self.resolve_target(&args, ctx).await.map(|_| ())
     }
-    async fn call(
-        &self,
-        context: &mut rig_core::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let invocation = context
-            .require::<ToolContext>()
-            .map_err(crate::tools::entry::tool_error)?;
-        self.execute(args, &invocation)
-            .await
-            .map_err(crate::tools::entry::tool_error)?
-            .publish(context)
-    }
-}
-
-async fn resolve_embedded_channel(
-    channels: &ChannelRegistry,
-    channel_id: Option<&str>,
-    ctx: &ToolContext,
-) -> anyhow::Result<Arc<dyn crate::channels::adapter::ChannelAdapter>> {
-    if let Some(channel_id) = channel_id
-        .filter(|value| !value.trim().is_empty())
-        .or(ctx.channel_id.as_deref())
-    {
-        let channel = channels
-            .get(channel_id)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("embedded channel '{channel_id}' not found"))?;
-        if channel.channel_type() != "embedded" {
-            anyhow::bail!("channel '{channel_id}' is not an embedded channel");
-        }
-        return Ok(channel);
-    }
-
-    let embedded = channels
-        .list()
-        .await
-        .into_iter()
-        .filter(|channel| channel.channel_type() == "embedded")
-        .collect::<Vec<_>>();
-
-    match embedded.len() {
-        0 => anyhow::bail!("no embedded channel is connected"),
-        1 => Ok(embedded[0].clone()),
-        _ => anyhow::bail!("multiple embedded channels are connected; provide channel_id"),
+    async fn call(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<ToolResult> {
+        self.execute(args, ctx).await
     }
 }
 
@@ -209,3 +199,6 @@ pub enum VolumeOperation {
     Get,
     Set,
 }
+
+#[cfg(test)]
+mod tests;

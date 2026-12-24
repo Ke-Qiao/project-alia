@@ -1,22 +1,19 @@
-use super::context::validate_generation_context;
 use super::debug::{
     debug_component_llm_call, debug_component_text, debug_component_tool_selection,
 };
-use super::delivery;
 use super::services::InteractionServices;
 use super::streaming::{
-    SentenceSpeechContext, TtsTraceContext, stream_llm_response,
-    stream_llm_response_with_sentence_tts,
+    SentenceSpeechContext, stream_llm_response, stream_llm_response_with_sentence_tts,
 };
-use super::tools::{ToolSelection, run_llm_tool_loop};
+use super::tools::{ToolSelection, run_turn};
 use super::trace::AgentTrace;
-use super::turn::{VoiceTurn, cancellable_stage, turn_is_interrupted};
+use super::turn::{VoiceTurn, turn_is_interrupted};
 use crate::channels::adapter::ChannelAdapter;
 use crate::config::ToolsSection;
+use crate::deployment::ModelBinding;
 use crate::event::EventBus;
 use crate::modules::delivery::transport::DeliveryTarget;
 use crate::providers::adapter::{ChatMessage, ToolDefinition};
-use crate::providers::llm::LlmService;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -38,11 +35,10 @@ pub(super) fn allow_streaming_for_tools(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_llm_response(
     modules: &InteractionServices,
-    llm: &LlmService,
+    llm: &ModelBinding,
     messages: Vec<ChatMessage>,
     tool_selection: ToolSelection,
-    user_uuid: Uuid,
-    session_id: Uuid,
+    _session_id: Uuid,
     channel: &dyn ChannelAdapter,
     target: &DeliveryTarget,
     channel_id: &str,
@@ -57,7 +53,7 @@ pub(super) async fn execute_llm_response(
     turn: Option<&VoiceTurn>,
     sentence_speech_context: Option<SentenceSpeechContext>,
 ) -> anyhow::Result<LlmExecutionOutcome> {
-    validate_generation_context(modules, turn).await?;
+    let admitted_turn = turn.ok_or_else(|| anyhow::anyhow!("model call has no user turn"))?;
     let available_tool_names = tool_selection
         .available_tools
         .iter()
@@ -96,169 +92,21 @@ pub(super) async fn execute_llm_response(
             .await;
     }
 
-    if !tool_selection.selected_tools.is_empty()
-        && llm.llm_capabilities().await.supports_tool_calling
+    let streamed =
+        allow_streaming_for_tools(&tool_selection.selected_tools, allow_streaming, channel);
+    let mode = if admitted_turn
+        .speech
+        .as_ref()
+        .is_some_and(|plan| plan.output.native())
     {
-        trace
-            .record(
-                modules,
-                "llm_call",
-                "llm",
-                Some(route.to_string()),
-                serde_json::json!({
-                    "route": route,
-                    "mode": "tool_loop",
-                    "selected_tools": selected_tool_names.clone(),
-                    "messages": messages.len(),
-                }),
-            )
-            .await;
-        // The multi-round execution/context state is large. Keep it on the
-        // heap instead of embedding it in every buffered/voice route future.
-        let outcome = Box::pin(run_llm_tool_loop(
-            modules,
-            llm,
-            messages,
-            tool_selection.selected_tools,
-            user_uuid,
-            Some(session_id),
-            channel_id,
-            user_id,
-            route,
-            tools_config,
-            debug_output,
-            trace,
-            turn,
-        ))
-        .await?;
-        debug_component_text(
-            debug_output,
-            "llm",
-            "tool_loop_result",
-            &outcome.text,
-            Some((channel_id, user_id)),
-        );
-        trace
-            .record(
-                modules,
-                "llm_result",
-                "llm",
-                Some("Tool loop completed".to_string()),
-                serde_json::json!({
-                    "route": route,
-                    "mode": "tool_loop",
-                    "used_tools": outcome.used_tools,
-                    "response_chars": outcome.text.chars().count(),
-                }),
-            )
-            .await;
-        return Ok(LlmExecutionOutcome {
-            text: outcome.text,
-            streamed: false,
-            audio_streamed: false,
-            used_tools: outcome.used_tools,
-        });
-    }
-
-    if allow_streaming && channel.capabilities().streaming {
-        delivery::prepare_response(
-            modules,
-            turn,
-            channel_id,
-            user_id,
-            Some(session_id),
-            "assistant_response",
-        )
-        .await?;
-        debug_component_llm_call(
-            debug_output,
-            "llm",
-            "stream_call",
-            route,
-            &messages,
-            Some((channel_id, user_id)),
-        );
-        trace
-            .record(
-                modules,
-                "llm_call",
-                "llm",
-                Some(route.to_string()),
-                serde_json::json!({
-                    "route": route,
-                    "mode": "stream",
-                    "messages": messages.len(),
-                    "audio_response": audio_response,
-                }),
-            )
-            .await;
-        let (full, audio_streamed) = cancellable_stage(turn, "response_stream", async {
-            Ok(if audio_response {
-                stream_llm_response_with_sentence_tts(
-                    modules,
-                    llm,
-                    channel,
-                    target,
-                    channel_id,
-                    user_id,
-                    event_bus,
-                    &messages,
-                    sentence_speech_context,
-                    Some(TtsTraceContext::from_agent_trace(modules, trace)),
-                    debug_output,
-                    turn,
-                )
-                .await?
-            } else {
-                (
-                    stream_llm_response(
-                        modules,
-                        llm,
-                        channel,
-                        target,
-                        channel_id,
-                        user_id,
-                        event_bus,
-                        &messages,
-                        debug_output,
-                        turn,
-                    )
-                    .await?,
-                    false,
-                )
-            })
-        })
-        .await?
-        .unwrap_or_default();
-        debug_component_text(
-            debug_output,
-            "llm",
-            "stream_result",
-            &full,
-            Some((channel_id, user_id)),
-        );
-        trace
-            .record(
-                modules,
-                "llm_result",
-                "llm",
-                Some("Streaming response completed".to_string()),
-                serde_json::json!({
-                    "route": route,
-                    "mode": "stream",
-                    "response_chars": full.chars().count(),
-                    "audio_streamed": audio_streamed,
-                }),
-            )
-            .await;
-        return Ok(LlmExecutionOutcome {
-            text: full,
-            streamed: true,
-            audio_streamed,
-            used_tools: false,
-        });
-    }
-
+        "native_audio"
+    } else if streamed {
+        "stream"
+    } else if tool_selection.selected_tools.is_empty() {
+        "chat"
+    } else {
+        "native"
+    };
     debug_component_llm_call(
         debug_output,
         "llm",
@@ -267,60 +115,80 @@ pub(super) async fn execute_llm_response(
         &messages,
         Some((channel_id, user_id)),
     );
-    trace
-        .record(
-            modules,
-            "llm_call",
-            "llm",
-            Some(route.to_string()),
-            serde_json::json!({
-                "route": route,
-                "mode": "chat",
-                "messages": messages.len(),
-            }),
-        )
-        .await;
-    let full = match cancellable_stage(turn, "llm", llm.text(&messages)).await? {
-        Some(full) => full,
-        None => String::new(),
+    trace.record(
+        modules, "llm_call", "llm", Some(route.to_owned()),
+        serde_json::json!({"route":route,"mode":mode,"messages":messages.len(),"audio_response":audio_response}),
+    ).await;
+    let consume: Option<crate::agent_runner::StreamDelivery<'_>> = if streamed {
+        let tts_trace = super::streaming::TtsTraceContext::from_agent_trace(modules, trace);
+        Some(Box::new(move |tokens| {
+            Box::pin(async move {
+                if audio_response {
+                    stream_llm_response_with_sentence_tts(
+                        modules,
+                        channel,
+                        target,
+                        channel_id,
+                        user_id,
+                        event_bus,
+                        tokens,
+                        sentence_speech_context,
+                        debug_output,
+                        turn,
+                        tts_trace,
+                    )
+                    .await
+                } else {
+                    let text = stream_llm_response(
+                        modules,
+                        channel,
+                        target,
+                        channel_id,
+                        user_id,
+                        event_bus,
+                        tokens,
+                        debug_output,
+                        turn,
+                    )
+                    .await?;
+                    Ok((text, false))
+                }
+            })
+        }))
+    } else {
+        None
     };
+
+    let outcome = Box::pin(run_turn(
+        modules,
+        llm,
+        messages,
+        tool_selection,
+        consume,
+        tools_config,
+        debug_output,
+        trace,
+        admitted_turn,
+    ))
+    .await?;
     if !turn_is_interrupted(turn) {
         debug_component_text(
             debug_output,
             "llm",
             "result",
-            &full,
+            &outcome.text,
             Some((channel_id, user_id)),
         );
     }
-    trace
-        .record(
-            modules,
-            "llm_result",
-            "llm",
-            Some("Chat response completed".to_string()),
-            serde_json::json!({
-                "route": route,
-                "mode": "chat",
-                "response_chars": full.chars().count(),
-                "interrupted": turn_is_interrupted(turn),
-            }),
-        )
-        .await;
+    trace.record(
+        modules, "llm_result", "llm", Some(route.to_owned()),
+        serde_json::json!({"route":route,"mode":mode, "response_chars":outcome.text.chars().count(),
+            "used_tools":outcome.used_tools,"audio_streamed":outcome.audio_streamed,"interrupted":turn_is_interrupted(turn)}),
+    ).await;
     Ok(LlmExecutionOutcome {
-        text: full,
-        streamed: false,
-        audio_streamed: false,
-        used_tools: false,
-    })
-}
-
-pub fn escalation_reason(response: &str) -> Option<&str> {
-    let trimmed = response.trim_start();
-    let reason = trimmed.strip_prefix("[ESCALATE]")?.trim();
-    Some(if reason.is_empty() {
-        "minor model requested escalation"
-    } else {
-        reason
+        text: outcome.text,
+        streamed,
+        audio_streamed: outcome.audio_streamed,
+        used_tools: outcome.used_tools,
     })
 }

@@ -4,13 +4,18 @@ use sea_orm::ConnectionTrait;
 
 fn owned_turn(fixture: &Fixture, epoch: i64) -> VoiceTurn {
     let mut turn = VoiceTurn::request(CancellationToken::new());
+    turn.deployment = Some(fixture.modules.deployment.snapshot().unwrap());
     turn.output_channel = Some(fixture.output.clone());
     turn.source_privacy_epoch = Some(epoch);
     turn.source_relationship_epoch = Some(0);
     turn
 }
 
-async fn generate(fixture: &Fixture, turn: &VoiceTurn, text: &str) -> anyhow::Result<TextResult> {
+pub(super) async fn generate(
+    fixture: &Fixture,
+    turn: &VoiceTurn,
+    text: &str,
+) -> anyhow::Result<TextResult> {
     let user = Uuid::from_u128(42).to_string();
     process_text(
         text,
@@ -19,7 +24,7 @@ async fn generate(fixture: &Fixture, turn: &VoiceTurn, text: &str) -> anyhow::Re
         fixture.output.as_ref(),
         &DeliveryTarget {
             user_id: user.clone(),
-            voice: None,
+            voice: turn.voice_scope,
         },
         "test",
         &EventBus::new(8),
@@ -43,9 +48,16 @@ async fn corrected_transcript_keeps_the_single_persisted_raw_source_and_lease() 
         let turn = owned_turn(&fixture, 41);
         let raw = "turn on teh light";
         let user = Uuid::from_u128(42).to_string();
-        let initial = ensure_turn_context(&fixture.modules, &turn, "test", &user, raw)
-            .await
-            .unwrap();
+        let initial = ensure_turn_context(
+            &fixture.modules,
+            &turn,
+            "test",
+            &user,
+            raw,
+            Default::default(),
+        )
+        .await
+        .unwrap();
         let result = generate(&fixture, &turn, "turn on the light")
             .await
             .unwrap();
@@ -115,9 +127,7 @@ async fn clear_or_policy_change_during_model_call_rejects_old_output_and_allows_
                 prompts: Mutex::default(),
             });
             let modules = Arc::get_mut(&mut fixture.modules).unwrap();
-            modules.llm = llm.service();
-            modules.minor_llm = llm.service();
-            modules.major_llm = llm.service();
+            modules.deployment = injected(llm.service());
             let turn = owned_turn(&fixture, 41);
             let generation = generate(&fixture, &turn, "This old source must not be reintroduced.");
             let revoke = async {
@@ -186,4 +196,67 @@ async fn clear_or_policy_change_during_model_call_rejects_old_output_and_allows_
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn working_focus_duplex_revision_keeps_input_even_with_an_explicit_reset() {
+    with_linked_fixture(|mut f| async move {
+        f.policy.conversation.focus_enabled = true;
+        let owner = Uuid::from_u128(42);
+        let old = "上一版说错了时间";
+        let session = f
+            .conversation
+            .get_or_create_active_session("test", &owner.to_string())
+            .await
+            .unwrap();
+        f.conversation
+            .append_sourced_message(
+                owner,
+                session,
+                ChatMessage::new("user", old),
+                chrono::Utc::now() - chrono::Duration::minutes(15),
+                41,
+                0,
+            )
+            .await
+            .unwrap();
+        let mut turn = owned_turn(&f, 41);
+        let scope = VoiceSessionScope {
+            session_id: Uuid::new_v4(),
+            device_boot_id: Uuid::new_v4(),
+            generation_epoch: 1,
+        };
+        turn.voice_scope = Some(scope);
+        let mut producer = f
+            .modules
+            .delivery
+            .begin_voice_output(
+                owner,
+                turn.id,
+                scope,
+                f.output.clone(),
+                turn.token.clone(),
+                None,
+            )
+            .unwrap();
+        Arc::get_mut(&mut producer).unwrap().dialogue_task = Some((Uuid::new_v4(), 2));
+        turn.output = Some(producer);
+        let result = generate(&f, &turn, "换个话题，改成三点").await.unwrap();
+        assert_eq!(result.text, "recognized reply");
+        assert_eq!(
+            turn.generation_context().await.unwrap().history()[0]
+                .message()
+                .content,
+            old
+        );
+        assert!(
+            f.conversation
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.event_type == "turn_started" && e.payload["focus"] == "continue")
+        );
+    })
+    .await;
 }

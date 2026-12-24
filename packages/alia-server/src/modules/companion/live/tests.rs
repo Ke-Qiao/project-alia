@@ -479,3 +479,32 @@ async fn capacity_lock_serializes_distinct_owners_in_the_same_schema() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn p1_06_new_user_input_withdraws_an_idle_invitation_without_refunding_the_charge() {
+    use crate::modules::memory::context::ContextUse;
+    with_fixture(|f| async move {
+        f.enable_live(CompanionPolicy {
+            mode: CompanionMode::Enabled,
+            ..Default::default()
+        })
+        .await;
+        let live = f.live(Uuid::new_v4());
+        let (_, binding, _) = f.fresh(&live).await;
+        let context = f.context();
+        context
+            .validate(&binding, ContextUse::OutputAdmission)
+            .await
+            .unwrap();
+        f.seed().await;
+        assert!(
+            context
+                .validate(&binding, ContextUse::OutputAdmission)
+                .await
+                .is_err()
+        );
+        assert_eq!(f.count("companion_admissions").await, 1);
+        assert_eq!(f.count("deliveries").await, 0);
+    })
+    .await;
+}

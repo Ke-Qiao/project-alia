@@ -10,7 +10,7 @@ use tokio::sync::RwLock;
 // ── Setting value types ────────────────────────────────────────────────
 
 /// A single setting value with metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SettingEntry {
     pub value: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -18,7 +18,7 @@ pub struct SettingEntry {
 }
 
 /// Schema metadata for a setting, used by the frontend to render forms.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SettingSchema {
     /// Human-readable label
     pub label: String,
@@ -48,7 +48,6 @@ pub struct SettingSchema {
 ///
 /// Keys use dot-separated namespaces:
 /// - `core.server.port`           — server settings
-/// - `core.providers.llm.openai.api_key` — provider settings
 /// - `plugin.zigbee.bridge_host`  — plugin settings
 #[derive(Clone)]
 pub struct SettingsRegistry {
@@ -62,6 +61,22 @@ struct RegistryInner {
     entries: BTreeMap<String, SettingEntry>,
     /// Path to persist settings (e.g. config/settings.toml)
     persist_path: Option<PathBuf>,
+}
+
+impl RegistryInner {
+    fn validate_keys<'a>(&self, keys: impl Iterator<Item = &'a String>) -> anyhow::Result<()> {
+        for key in keys {
+            anyhow::ensure!(
+                key.starts_with("plugin.")
+                    || self
+                        .entries
+                        .get(key)
+                        .is_some_and(|entry| entry.schema.is_some()),
+                "unknown setting {key}"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl SettingsRegistry {
@@ -263,6 +278,9 @@ impl SettingsRegistry {
                 })
                 .map(|(key, entry)| (key.clone(), entry.value.clone()))
                 .collect();
+            inner
+                .validate_keys(values.keys())
+                .map_err(super::SettingsSaveError::not_published)?;
             (path, values)
         };
         let content =
@@ -270,17 +288,28 @@ impl SettingsRegistry {
         super::storage::save(&path, &content).map_err(Into::into)
     }
 
+    /// Core settings require a registered schema. Plugins own a separate namespace.
+    pub(crate) async fn validate_keys(
+        &self,
+        updates: &BTreeMap<String, serde_json::Value>,
+    ) -> anyhow::Result<()> {
+        let inner = self.inner.read().await;
+        inner.validate_keys(updates.keys())
+    }
+
     /// Load persisted settings from disk (values only, schemas are preserved).
-    pub async fn load_persisted(&self, path: &Path) -> anyhow::Result<()> {
+    pub async fn load_persisted(&self, path: &Path) -> anyhow::Result<Vec<String>> {
         let _persistence = self.persistence.lock().await;
         let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
         let values: BTreeMap<String, serde_json::Value> = toml::from_str(&content)?;
 
         let mut inner = self.inner.write().await;
+        inner.validate_keys(values.keys())?;
+        let loaded = values.keys().cloned().collect();
         for (key, value) in values {
             if let Some(entry) = inner.entries.get_mut(&key) {
                 entry.value = value;
@@ -296,7 +325,7 @@ impl SettingsRegistry {
         }
 
         inner.persist_path = Some(path.to_path_buf());
-        Ok(())
+        Ok(loaded)
     }
 
     // ── Config reflection ──────────────────────────────────────────
@@ -340,122 +369,7 @@ impl SettingsRegistry {
                 json!(config.database.max_connections),
                 schema("Max Connections", "number", true),
             ),
-            // Providers
-            (
-                "core.providers.whisper_cpp.endpoint",
-                json!(config.providers.whisper_cpp.endpoint),
-                schema("Whisper.cpp Endpoint", "string", false),
-            ),
-            (
-                "core.providers.whisper_cpp.language",
-                json!("auto"),
-                schema("Whisper.cpp Language", "string", false),
-            ),
-            (
-                "core.providers.whisper_cpp.request_timeout_sec",
-                json!(config.providers.whisper_cpp.request_timeout_sec),
-                schema("Whisper.cpp Timeout", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.endpoint",
-                json!(config.providers.gpt_sovits.endpoint),
-                schema("GPT-SoVITS Endpoint", "string", false),
-            ),
-            (
-                "core.providers.gpt_sovits.request_timeout_sec",
-                json!(config.providers.gpt_sovits.request_timeout_sec),
-                schema("GPT-SoVITS Timeout", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.stream_idle_timeout_sec",
-                json!(config.providers.gpt_sovits.stream_idle_timeout_sec),
-                schema("GPT-SoVITS Stream Idle Timeout", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.min_speed_factor",
-                json!(config.providers.gpt_sovits.min_speed_factor),
-                schema("GPT-SoVITS Min Speed Factor", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.max_speed_factor",
-                json!(config.providers.gpt_sovits.max_speed_factor),
-                schema("GPT-SoVITS Max Speed Factor", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.min_temperature",
-                json!(config.providers.gpt_sovits.min_temperature),
-                schema("GPT-SoVITS Min Temperature", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.max_temperature",
-                json!(config.providers.gpt_sovits.max_temperature),
-                schema("GPT-SoVITS Max Temperature", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.min_top_p",
-                json!(config.providers.gpt_sovits.min_top_p),
-                schema("GPT-SoVITS Min Top P", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.max_top_p",
-                json!(config.providers.gpt_sovits.max_top_p),
-                schema("GPT-SoVITS Max Top P", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.min_repetition_penalty",
-                json!(config.providers.gpt_sovits.min_repetition_penalty),
-                schema("GPT-SoVITS Min Repetition Penalty", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.max_repetition_penalty",
-                json!(config.providers.gpt_sovits.max_repetition_penalty),
-                schema("GPT-SoVITS Max Repetition Penalty", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.min_fragment_interval",
-                json!(config.providers.gpt_sovits.min_fragment_interval),
-                schema("GPT-SoVITS Min Fragment Interval", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.max_fragment_interval",
-                json!(config.providers.gpt_sovits.max_fragment_interval),
-                schema("GPT-SoVITS Max Fragment Interval", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.max_pitch_shift_semitones",
-                json!(config.providers.gpt_sovits.max_pitch_shift_semitones),
-                schema("GPT-SoVITS Max Pitch Shift Semitones", "number", false),
-            ),
-            (
-                "core.providers.gpt_sovits.sample_rate_pitch_fallback_enabled",
-                json!(
-                    config
-                        .providers
-                        .gpt_sovits
-                        .sample_rate_pitch_fallback_enabled
-                ),
-                schema(
-                    "Enable GPT-SoVITS Sample-Rate Pitch Fallback",
-                    "bool",
-                    false,
-                ),
-            ),
             // Policies
-            (
-                "core.policies.routing.timeout_sec",
-                json!(config.policies.routing.timeout_sec),
-                schema("Router Timeout", "number", false),
-            ),
-            (
-                "core.policies.routing.minor_llm_enabled",
-                json!(config.policies.routing.minor_llm_enabled),
-                schema("Enable Minor LLM Routing", "bool", true),
-            ),
-            (
-                "core.policies.routing.major_llm_enabled",
-                json!(config.policies.routing.major_llm_enabled),
-                schema("Enable Major LLM Routing", "bool", true),
-            ),
             (
                 "core.policies.affect.enabled",
                 json!(config.policies.affect.enabled),
@@ -672,26 +586,6 @@ impl SettingsRegistry {
                 schema("External Expression Plugin Timeout", "number", true),
             ),
             (
-                "core.policies.expression.sentence_llm.enabled",
-                json!(config.policies.expression.sentence_llm.enabled),
-                schema("Enable Sentence Expression LLM", "bool", true),
-            ),
-            (
-                "core.policies.expression.sentence_llm.timeout_ms",
-                json!(config.policies.expression.sentence_llm.timeout_ms),
-                schema("Sentence Expression LLM Timeout", "number", true),
-            ),
-            (
-                "core.policies.expression.sentence_llm.min_confidence",
-                json!(config.policies.expression.sentence_llm.min_confidence),
-                schema("Sentence Expression LLM Min Confidence", "number", true),
-            ),
-            (
-                "core.policies.expression.sentence_llm.cache_enabled",
-                json!(config.policies.expression.sentence_llm.cache_enabled),
-                schema("Enable Sentence Expression LLM Cache", "bool", true),
-            ),
-            (
                 "core.policies.duplex.barge_in_enabled",
                 json!(config.policies.duplex.barge_in_enabled),
                 schema("Allow Voice Interruption", "bool", true),
@@ -705,6 +599,21 @@ impl SettingsRegistry {
                 "core.policies.conversation.max_context_messages",
                 json!(config.policies.conversation.max_context_messages),
                 schema("Max Context Turns", "number", false),
+            ),
+            (
+                "core.policies.conversation.focus_enabled",
+                json!(config.policies.conversation.focus_enabled),
+                schema("Enable Working Focus", "bool", false),
+            ),
+            (
+                "core.policies.conversation.focus_max_messages",
+                json!(config.policies.conversation.focus_max_messages),
+                schema("Focus Message Limit", "number", false),
+            ),
+            (
+                "core.policies.conversation.focus_idle_reset_seconds",
+                json!(config.policies.conversation.focus_idle_reset_seconds),
+                schema("Focus Idle Reset (Seconds)", "number", false),
             ),
             (
                 "core.policies.cache.enabled",
@@ -851,16 +760,6 @@ impl SettingsRegistry {
                 schema("Tool Candidate Pool", "number", false),
             ),
             (
-                "core.policies.tools.llm_candidate_filter_enabled",
-                json!(config.policies.tools.llm_candidate_filter_enabled),
-                schema("Enable LLM Tool Filter", "bool", false),
-            ),
-            (
-                "core.policies.tools.llm_candidate_filter_threshold",
-                json!(config.policies.tools.llm_candidate_filter_threshold),
-                schema("LLM Tool Filter Threshold", "number", false),
-            ),
-            (
                 "core.policies.tools.allow_plugin_tools",
                 json!(config.policies.tools.allow_plugin_tools),
                 schema("Allow Plugin Tools", "bool", false),
@@ -885,321 +784,16 @@ impl SettingsRegistry {
                 ),
                 schema("Refresh Tool Search Embeddings", "bool", false),
             ),
-            // Profiles
             (
-                "core.profiles.default_voice",
-                json!(config.profiles.default_voice),
-                schema("Default Voice Profile", "string", true),
-            ),
-            (
-                "core.profiles.voice.default.model_name",
-                json!(config.profiles.default_voice_profile().model_name),
-                schema("Voice Model Name", "string", false),
-            ),
-            (
-                "core.profiles.voice.default.reference_voice",
-                json!(config.profiles.default_voice_profile().reference_voice),
-                schema("Reference Voice", "string", false),
-            ),
-            (
-                "core.profiles.voice.default.style_prompt",
-                json!(config.profiles.default_voice_profile().style_prompt),
-                schema("Style Prompt", "string", false),
-            ),
-            (
-                "core.profiles.voice.default.language",
-                json!(config.profiles.default_voice_profile().language),
-                schema("Voice Language", "string", false),
-            ),
-            (
-                "core.profiles.voice.default.provider_specific.gpt_weights_path",
-                json!(
-                    config
-                        .profiles
-                        .default_voice_profile()
-                        .provider_specific
-                        .get("gpt_weights_path")
-                ),
-                schema("GPT Weights Path", "string", false),
-            ),
-            (
-                "core.profiles.voice.default.provider_specific.sovits_weights_path",
-                json!(
-                    config
-                        .profiles
-                        .default_voice_profile()
-                        .provider_specific
-                        .get("sovits_weights_path")
-                ),
-                schema("SoVITS Weights Path", "string", false),
-            ),
-            (
-                "core.profiles.voice.default.provider_specific.prompt_language",
-                json!(
-                    config
-                        .profiles
-                        .default_voice_profile()
-                        .provider_specific
-                        .get("prompt_language")
-                ),
-                schema("Reference Prompt Language", "string", false),
-            ),
-            (
-                "core.profiles.voice.default.provider_specific.speed_factor",
-                json!(
-                    config
-                        .profiles
-                        .default_voice_profile()
-                        .provider_specific
-                        .get("speed_factor")
-                ),
-                schema("Voice Speed", "number", false),
-            ),
-            // Provider selection. Core registries/state machines are fixed
-            // services and expose extension registries instead of backend slots.
-            (
-                "core.llm.roles.routing",
-                json!(config.llm.roles.routing),
-                schema(
-                    "Decision Profile (legacy restores minor classification)",
-                    "string",
-                    true,
-                ),
-            ),
-            (
-                "core.llm.roles.minor",
-                json!(config.llm.roles.minor),
-                schema("Minor LLM Profile", "string", true),
-            ),
-            (
-                "core.llm.roles.major",
-                json!(config.llm.roles.major),
-                schema("Major LLM Profile", "string", true),
-            ),
-            (
-                "core.llm.roles.memory_capture",
-                json!(config.llm.roles.memory_capture),
-                schema("Memory Capture LLM Profile", "string", true),
-            ),
-            (
-                "core.llm.roles.sentence_expression",
-                json!(config.llm.roles.sentence_expression),
-                schema("Sentence Expression LLM Profile", "string", true),
-            ),
-            (
-                "core.llm.roles.default",
-                json!(config.llm.roles.default),
-                schema("Default LLM Profile", "string", true),
-            ),
-            (
-                "core.llm.roles.embedding",
-                json!(config.llm.roles.embedding),
-                schema("Embedding Profile", "string", true),
-            ),
-            (
-                "core.modules.stt",
-                json!(config.modules.stt),
-                schema_select("STT Backend", &["whisper_cpp", "noop"], true),
-            ),
-            (
-                "core.modules.tts",
-                json!(config.modules.tts),
-                schema_select("TTS Backend", &["gpt_sovits", "noop"], true),
+                crate::config::RUNNER_SETTING,
+                json!(config.modules.runner_name()),
+                schema_select("Agent Runner", crate::config::RUNNER_OPTIONS, true),
             ),
         ];
-
-        let mut profile_entries = Vec::new();
-        let mut provider_options = vec![
-            "openai".to_string(),
-            "anthropic".to_string(),
-            "gemini".to_string(),
-            "noop".to_string(),
-        ];
-        provider_options.extend(config.providers.llm.keys().cloned());
-        provider_options.sort();
-        provider_options.dedup();
-        let provider_option_refs = provider_options
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-
-        for (profile_id, profile) in &config.profiles.llm {
-            let prefix = format!("core.profiles.llm.{profile_id}");
-            profile_entries.push((
-                format!("{prefix}.provider"),
-                json!(profile.provider),
-                schema_select("LLM Provider", &provider_option_refs, true),
-            ));
-            profile_entries.push((
-                format!("{prefix}.kind"),
-                json!(match profile.kind {
-                    crate::config::LlmProfileKind::Chat => "chat",
-                    crate::config::LlmProfileKind::Embedding => "embedding",
-                    crate::config::LlmProfileKind::Decision => "decision",
-                }),
-                schema_select("LLM Profile Kind", &["chat", "embedding", "decision"], true),
-            ));
-            profile_entries.push((
-                format!("{prefix}.model"),
-                json!(profile.model),
-                schema(
-                    "LLM Model",
-                    "string",
-                    profile.kind == crate::config::LlmProfileKind::Decision,
-                ),
-            ));
-            if profile.kind == crate::config::LlmProfileKind::Decision {
-                profile_entries.push((
-                    format!("{prefix}.provider_specific.expected_model"),
-                    profile
-                        .provider_specific
-                        .get("expected_model")
-                        .cloned()
-                        .unwrap_or_else(|| json!(profile.model)),
-                    schema("Exact Decision Response Model", "string", true),
-                ));
-            }
-            if profile.kind == crate::config::LlmProfileKind::Embedding {
-                profile_entries.push((
-                    format!("{prefix}.dimensions"),
-                    json!(profile.dimensions.unwrap_or_else(|| {
-                        crate::providers::adapter::embedding_model_dimension(&profile.model)
-                    })),
-                    schema("Embedding Dimensions", "number", false),
-                ));
-            } else if profile.kind == crate::config::LlmProfileKind::Chat {
-                profile_entries.push((
-                    format!("{prefix}.temperature"),
-                    json!(profile.request.temperature),
-                    schema("LLM Temperature", "number", false),
-                ));
-                profile_entries.push((
-                    format!("{prefix}.max_output_tokens"),
-                    json!(profile.request.max_output_tokens),
-                    schema("LLM Max Output Tokens", "number", false),
-                ));
-                profile_entries.push((
-                    format!("{prefix}.top_p"),
-                    json!(profile.request.top_p),
-                    schema("LLM Top P", "number", false),
-                ));
-            }
-        }
-        for (provider_id, provider) in &config.providers.llm {
-            let prefix = format!("core.providers.llm.{provider_id}");
-            match provider {
-                crate::config::LlmProviderProfileSection::OpenAi(provider) => {
-                    profile_entries.push((
-                        format!("{prefix}.type"),
-                        json!("openai"),
-                        schema_select("LLM Provider Type", &["openai"], true),
-                    ));
-                    profile_entries.push((
-                        format!("{prefix}.api_key"),
-                        json!(provider.api_key),
-                        schema_secret("OpenAI-Compatible API Key", false),
-                    ));
-                    profile_entries.push((
-                        format!("{prefix}.base_url"),
-                        json!(provider.base_url),
-                        schema("OpenAI-Compatible Base URL", "string", false),
-                    ));
-                    profile_entries.push((
-                        format!("{prefix}.api_family"),
-                        json!(match provider.api_family {
-                            crate::config::OpenAiApiFamily::ChatCompletions => "chat_completions",
-                            crate::config::OpenAiApiFamily::Responses => "responses",
-                        }),
-                        schema_select(
-                            "OpenAI-Compatible API Family",
-                            &["chat_completions", "responses"],
-                            false,
-                        ),
-                    ));
-                }
-                crate::config::LlmProviderProfileSection::Anthropic(provider) => {
-                    profile_entries.push((
-                        format!("{prefix}.type"),
-                        json!("anthropic"),
-                        schema_select("LLM Provider Type", &["anthropic"], true),
-                    ));
-                    profile_entries.push((
-                        format!("{prefix}.api_key"),
-                        json!(provider.api_key),
-                        schema_secret("Anthropic API Key", false),
-                    ));
-                    profile_entries.push((
-                        format!("{prefix}.base_url"),
-                        json!(provider.base_url),
-                        schema("Anthropic Base URL", "string", false),
-                    ));
-                    profile_entries.push((
-                        format!("{prefix}.version"),
-                        json!(provider.version),
-                        schema("Anthropic API Version", "string", false),
-                    ));
-                }
-                crate::config::LlmProviderProfileSection::Gemini(provider) => {
-                    profile_entries.push((
-                        format!("{prefix}.type"),
-                        json!("gemini"),
-                        schema_select("LLM Provider Type", &["gemini"], true),
-                    ));
-                    profile_entries.push((
-                        format!("{prefix}.api_key"),
-                        json!(provider.api_key),
-                        schema_secret("Gemini API Key", false),
-                    ));
-                    profile_entries.push((
-                        format!("{prefix}.base_url"),
-                        json!(provider.base_url),
-                        schema("Gemini Base URL", "string", false),
-                    ));
-                }
-                crate::config::LlmProviderProfileSection::TypeSafe(provider) => {
-                    profile_entries.push((
-                        format!("{prefix}.type"),
-                        json!("typesafe"),
-                        schema_select("Decision Protocol", &["typesafe"], true),
-                    ));
-                    profile_entries.push((
-                        format!("{prefix}.base_url"),
-                        json!(provider.base_url),
-                        schema("TypeSafe Decision Endpoint", "string", true),
-                    ));
-                    profile_entries.push((
-                        format!("{prefix}.api_key"),
-                        json!(provider.api_key),
-                        schema_secret("TypeSafe Decision API Key", true),
-                    ));
-                    profile_entries.push((
-                        format!("{prefix}.api_key_env"),
-                        json!(provider.api_key_env),
-                        schema("Decision API Key Environment Variable", "string", true),
-                    ));
-                }
-                crate::config::LlmProviderProfileSection::Noop => {
-                    profile_entries.push((
-                        format!("{prefix}.type"),
-                        json!("noop"),
-                        schema_select("LLM Provider Type", &["noop"], true),
-                    ));
-                }
-            }
-        }
 
         for (key, value, s) in entries {
             inner.entries.insert(
                 key.to_string(),
-                SettingEntry {
-                    value,
-                    schema: Some(s),
-                },
-            );
-        }
-        for (key, value, s) in profile_entries {
-            inner.entries.insert(
-                key,
                 SettingEntry {
                     value,
                     schema: Some(s),

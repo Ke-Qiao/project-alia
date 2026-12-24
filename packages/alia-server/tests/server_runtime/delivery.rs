@@ -27,7 +27,14 @@ pub(super) async fn account(state: &AppState, role: &str) -> (Uuid, String) {
     )).await.unwrap();
     let token = state
         .jwt_keys
-        .encode(id, "test@delivery.test", "Delivery test", role, 1)
+        .encode_session(
+            id,
+            "test@delivery.test",
+            "Delivery test",
+            role,
+            1,
+            fixture_session(state, id).await,
+        )
         .unwrap();
     (id, token)
 }

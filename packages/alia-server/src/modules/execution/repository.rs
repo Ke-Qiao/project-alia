@@ -1,6 +1,7 @@
 //! Transactional effect facts and their dispatch intent. No external executor
 //! runs inside these transactions, and dispatched work is never re-enqueued.
 use chrono::{DateTime, Utc};
+use sea_orm::sqlx::postgres::{PgListener, PgPoolOptions};
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, QueryResult,
     Statement, TransactionTrait, Value as SqlValue,
@@ -10,6 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+mod media;
 use super::types::*;
 use crate::modules::memory::context::{ContextBinding, ContextError, ContextService, ContextUse};
 
@@ -27,7 +29,74 @@ impl ExecutionRepository {
         Self { db }
     }
 
+    /// LISTEN must precede the first reconciliation read. A held listener
+    /// must not reserve a connection needed to approve, claim or commit.
+    pub(super) async fn listen(&self, id: Uuid) -> Result<PgListener, sea_orm::sqlx::Error> {
+        let options = self.db.get_postgres_connection_pool().connect_options();
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with((*options).clone());
+        let mut listener = PgListener::connect_with(&pool).await?;
+        listener.listen(&format!("alia_effect_{id}")).await?;
+        Ok(listener)
+    }
+
+    /// Read the same policy fields used by proposal and claim. A definition with
+    /// no current executable row never reaches an AI prompt or a routing index.
+    pub(super) async fn visible_catalog(
+        &self,
+        owner: Uuid,
+        tools: &[crate::providers::adapter::ToolDefinition],
+    ) -> ExecutionResult<std::collections::HashMap<String, (String, bool)>> {
+        let mut visible = std::collections::HashMap::new();
+        if tools.is_empty() {
+            return Ok(visible);
+        }
+        let tx = self.db.begin().await?;
+        let role = active_user(&tx, owner).await?;
+        let definitions: std::collections::HashMap<_, _> = tools
+            .iter()
+            .map(|tool| (tool.name.as_str(), tool))
+            .collect();
+        let names: Vec<_> = tools.iter().map(|tool| tool.name.clone()).collect();
+        let rows = tx
+            .query_all(stmt(
+                &format!("{CATALOG_POLICY} WHERE enabled AND name = ANY($1) FOR SHARE"),
+                vec![names.into()],
+            ))
+            .await?;
+        for row in rows {
+            let catalog: Value = row.try_get("", "policy")?;
+            let Some(definition) = catalog["name"]
+                .as_str()
+                .and_then(|name| definitions.get(name))
+            else {
+                continue;
+            };
+            if catalog["source"] == definition.source
+                && catalog["parameters"] == definition.parameters
+                && permits_role(&role, definition.required_role.as_deref(), &catalog)
+            {
+                visible.insert(
+                    definition.name.clone(),
+                    (digest(&catalog)?, catalog["require_confirmation"] == true),
+                );
+            }
+        }
+        tx.commit().await?;
+        Ok(visible)
+    }
+
     pub async fn propose(&self, input: NewEffect) -> ExecutionResult<EffectRecord> {
+        self.propose_tracked(input, None, &mut None).await
+    }
+
+    pub(super) async fn propose_tracked(
+        &self,
+        input: NewEffect,
+        expected_catalog: Option<&str>,
+        submitted: &mut Option<SubmissionIdentity>,
+    ) -> ExecutionResult<EffectRecord> {
         validate_input(&input)?;
         let tx = self.db.begin().await?;
         validate_context(
@@ -58,6 +127,9 @@ impl ExecutionRepository {
         )
         .await?;
         let catalog_digest = digest(&catalog)?;
+        if expected_catalog.is_some_and(|expected| expected != catalog_digest) {
+            return Err(ExecutionError::VersionChanged);
+        }
         // Retransmission can observe the same invocation later or carry a new
         // model label. Neither changes intent, nor replaces its first source time.
         let mut intent = serde_json::to_value(&input)?;
@@ -80,6 +152,10 @@ impl ExecutionRepository {
             if existing.intent_digest != intent_digest {
                 return Err(ExecutionError::IdempotencyConflict);
             }
+            *submitted = Some(SubmissionIdentity {
+                intent_digest,
+                effect_id: existing.effect_id,
+            });
             tx.commit().await?;
             return Ok(existing);
         }
@@ -99,6 +175,10 @@ impl ExecutionRepository {
         )
         .await?;
         let record = required(&tx, effect_id).await?;
+        *submitted = Some(SubmissionIdentity {
+            intent_digest: record.intent_digest.clone(),
+            effect_id: record.effect_id,
+        });
         tx.commit().await?;
         Ok(record)
     }
@@ -242,7 +322,6 @@ impl ExecutionRepository {
                 "approved effect has no outbox intent".into(),
             ));
         }
-        let now = db_time(&tx).await?;
         let preflight = async {
             source_valid?;
             validate_catalog(&tx, &record).await?;
@@ -250,12 +329,6 @@ impl ExecutionRepository {
                 || record.policy_digest != request.expected_policy_digest
             {
                 return Err(ExecutionError::VersionChanged);
-            }
-            if record
-                .approval_expires_at
-                .is_none_or(|expiry| expiry <= now)
-            {
-                return Err(ExecutionError::Unauthorized("approval expired".into()));
             }
             Ok(())
         }
@@ -276,7 +349,23 @@ impl ExecutionRepository {
         let millis = i64::try_from(request.execution_timeout.as_millis())
             .map_err(|_| ExecutionError::InvalidInput("execution duration overflow".into()))?
             .max(1);
-        tx.execute(stmt("UPDATE execution_effects SET status='dispatched',claim_id=$2,worker_id=$3,deadline_at=clock_timestamp()+($4::bigint*interval '1 millisecond'),updated_at=clock_timestamp() WHERE effect_id=$1", vec![record.effect_id.into(), claim_id.into(), request.worker_id.into(), millis.into()])).await?;
+        // Lock waits during authorization may have consumed the remaining
+        // approval lifetime. Check the database clock in the dispatch write.
+        let claimed = tx
+            .execute(stmt(
+                "UPDATE execution_effects SET status='dispatched',claim_id=$2,worker_id=$3,
+                    deadline_at=clock_timestamp()+($4::bigint*interval '1 millisecond'),
+                    updated_at=clock_timestamp()
+                 WHERE effect_id=$1 AND status='approved' AND approval_expires_at>clock_timestamp()",
+                vec![record.effect_id.into(), claim_id.into(), request.worker_id.into(), millis.into()],
+            ))
+            .await?;
+        if claimed.rows_affected() != 1 {
+            let error = ExecutionError::Unauthorized("approval expired".into());
+            reject_in_transaction(&tx, &record, &error.to_string()).await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
         tx.execute(stmt(
             "DELETE FROM execution_outbox WHERE effect_id=$1",
             vec![record.effect_id.into()],
@@ -307,8 +396,23 @@ impl ExecutionRepository {
         claim_id: Uuid,
         outcome: Completion,
     ) -> ExecutionResult<EffectRecord> {
-        let encoded = serde_json::to_value(&outcome)?;
-        if serde_json::to_vec(&encoded)?.len() > MAX_RECEIPT_BYTES {
+        // A generic completion cannot mint a host-native presentation.
+        if matches!(&outcome, Completion::Succeeded { receipt } if receipt.get("presentation").is_some())
+        {
+            return Err(ExecutionError::InvalidInput(
+                "native receipt requires worker validation".into(),
+            ));
+        }
+        self.complete_with_media(claim_id, outcome, &[]).await
+    }
+
+    pub(super) async fn complete_with_media(
+        &self,
+        claim_id: Uuid,
+        mut outcome: Completion,
+        images: &[super::receipt::Image],
+    ) -> ExecutionResult<EffectRecord> {
+        if serde_json::to_vec(&outcome)?.len() > MAX_RECEIPT_BYTES {
             return Err(ExecutionError::InvalidInput(
                 "execution receipt exceeds 64 KiB".into(),
             ));
@@ -322,12 +426,32 @@ impl ExecutionRepository {
         .await?
         .ok_or(ExecutionError::NotFound)?;
         if record.status != EffectStatus::Dispatched {
-            if record.completion.as_ref() == Some(&outcome) {
+            if record.completion.as_ref() == Some(&outcome)
+                || (!images.is_empty()
+                    && record.completion
+                        == Some(super::receipt::unavailable(
+                            &record.model_call_id,
+                            "media_storage_unavailable",
+                        )))
+            {
                 tx.commit().await?;
                 return Ok(record);
             }
             return Err(ExecutionError::CompletionConflict);
         }
+        if !images.is_empty() {
+            // Savepoint keeps a failed media insert from changing a known
+            // execution fact or leaving partial objects behind.
+            let media_tx = tx.begin().await?;
+            if media::insert(&media_tx, &record, images).await.is_ok() {
+                media_tx.commit().await?;
+            } else {
+                media_tx.rollback().await?;
+                outcome =
+                    super::receipt::unavailable(&record.model_call_id, "media_storage_unavailable");
+            }
+        }
+        let encoded = serde_json::to_value(&outcome)?;
         let status = match outcome {
             Completion::Succeeded { .. } => "succeeded",
             Completion::Failed { .. } => "failed",
@@ -404,6 +528,13 @@ impl ExecutionRepository {
 
     pub async fn recover_expired(&self, limit: u32) -> ExecutionResult<u64> {
         let tx = self.db.begin().await?;
+        tx.execute(stmt(
+            "DELETE FROM execution_media WHERE media_id IN (
+                SELECT media_id FROM execution_media WHERE expires_at <= clock_timestamp()
+                ORDER BY expires_at LIMIT 256 FOR UPDATE SKIP LOCKED)",
+            vec![],
+        ))
+        .await?;
         let expired = load_many(&tx, "WHERE e.status='dispatched' AND e.deadline_at < clock_timestamp()-($1::bigint*interval '1 second') ORDER BY e.deadline_at LIMIT $2 FOR UPDATE OF e SKIP LOCKED", vec![RECOVERY_GRACE_SECONDS.into(), (limit.clamp(1, MAX_PENDING as u32) as i64).into()]).await?;
         for effect in &expired {
             let completion = serde_json::to_value(Completion::Unknown {
@@ -430,6 +561,22 @@ impl ExecutionRepository {
             &self.db,
             "WHERE e.user_id=$1 AND e.effect_id=$2",
             vec![owner.into(), id.into()],
+        )
+        .await
+    }
+
+    pub(super) async fn get_by_key(
+        &self,
+        key: &EffectKey,
+    ) -> ExecutionResult<Option<EffectRecord>> {
+        load(
+            &self.db,
+            "WHERE e.user_id=$1 AND e.request_id=$2 AND e.invocation_key=$3",
+            vec![
+                key.user_id.into(),
+                key.request_id.into(),
+                key.invocation_key.clone().into(),
+            ],
         )
         .await
     }
@@ -512,14 +659,6 @@ async fn count(tx: &DatabaseTransaction, sql: &str, values: Vec<SqlValue>) -> Ex
         .try_get("", "count")?;
     Ok(value as u64)
 }
-async fn db_time(tx: &DatabaseTransaction) -> ExecutionResult<DateTime<Utc>> {
-    Ok(tx
-        .query_one(stmt("SELECT clock_timestamp() AS now", vec![]))
-        .await?
-        .ok_or_else(|| ExecutionError::InvalidTransition("database clock unavailable".into()))?
-        .try_get("", "now")?)
-}
-
 pub fn digest(value: &impl Serialize) -> ExecutionResult<String> {
     let mut value = serde_json::to_value(value)?;
     value.sort_all_objects();
@@ -615,6 +754,15 @@ async fn validate_context(
     Ok(())
 }
 
+const CATALOG_POLICY: &str = "SELECT jsonb_build_object('name',name,'source',source,'parameters',parameters,'enabled',enabled,'require_confirmation',require_confirmation,'required_role',required_role) AS policy FROM tools";
+
+fn permits_role(role: &str, required_role: Option<&str>, catalog: &Value) -> bool {
+    [required_role, catalog["required_role"].as_str()]
+        .into_iter()
+        .flatten()
+        .all(|required| required == "user" || (required == "admin" && role == "admin"))
+}
+
 async fn authorize(
     tx: &DatabaseTransaction,
     owner: Uuid,
@@ -622,20 +770,21 @@ async fn authorize(
     required_role: Option<&str>,
 ) -> ExecutionResult<Value> {
     let role = active_user(tx, owner).await?;
-    let row = tx.query_one(stmt("SELECT jsonb_build_object('name',name,'source',source,'parameters',parameters,'enabled',enabled,'require_confirmation',require_confirmation,'required_role',required_role) AS policy FROM tools WHERE name=$1 FOR SHARE", vec![tool.into()])).await?.ok_or_else(|| ExecutionError::Unauthorized("tool is not registered".into()))?;
+    let row = tx
+        .query_one(stmt(
+            &format!("{CATALOG_POLICY} WHERE name=$1 FOR SHARE"),
+            vec![tool.into()],
+        ))
+        .await?
+        .ok_or_else(|| ExecutionError::Unauthorized("tool is not registered".into()))?;
     let catalog: Value = row.try_get("", "policy")?;
     if catalog["enabled"] != true {
         return Err(ExecutionError::Unauthorized("tool is disabled".into()));
     }
-    for required in [required_role, catalog["required_role"].as_str()]
-        .into_iter()
-        .flatten()
-    {
-        if (required != "user" && required != "admin") || (required == "admin" && role != "admin") {
-            return Err(ExecutionError::Unauthorized(
-                "current role cannot execute this tool".into(),
-            ));
-        }
+    if !permits_role(&role, required_role, &catalog) {
+        return Err(ExecutionError::Unauthorized(
+            "current role cannot execute this tool".into(),
+        ));
     }
     Ok(catalog)
 }
@@ -661,7 +810,20 @@ async fn audit(
     actor: Option<Uuid>,
     evidence: Value,
 ) -> ExecutionResult<()> {
-    tx.execute(stmt("INSERT INTO execution_events(event_id,effect_id,event_type,actor_id,evidence) VALUES($1,$2,$3,$4,$5)", vec![Uuid::new_v4().into(), id.into(), event.into(), actor.into(), evidence.into()])).await?;
+    // PostgreSQL publishes only on COMMIT. The notification carries no
+    // outcome or authority. Every observer reads the original owned row.
+    tx.execute(stmt(
+        "INSERT INTO execution_events(event_id,effect_id,event_type,actor_id,evidence)
+         VALUES($1,$2,$3,$4,$5) RETURNING pg_notify('alia_effect_' || effect_id::text, '')",
+        vec![
+            Uuid::new_v4().into(),
+            id.into(),
+            event.into(),
+            actor.into(),
+            evidence.into(),
+        ],
+    ))
+    .await?;
     Ok(())
 }
 

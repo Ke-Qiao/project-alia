@@ -314,7 +314,7 @@ impl Runtime {
         let boot_id = self.boot_id.clone();
         let channel_id = self.config.channel_id.clone();
         let playback = self.playback_session.clone();
-        let capture = CaptureControlBarrier::default();
+        let capture = CaptureControlBarrier::new(self.config.duck_during_overlap);
         let task_capture = capture.clone();
         let task_cancel = cancel.clone();
         let (cue_ready, cue_scope) = oneshot::channel();
@@ -401,7 +401,7 @@ impl Session {
             .context("capture sample clock overflow")?;
         let frame_samples = frame.pcm.len();
         self.playback
-            .accept_capture(&self.capture, self.sequence, frame.speech_active, || {
+            .accept_capture_audio(&self.capture, self.sequence, frame.speech_active, &frame.pcm, || {
                 self.tx
                     .try_send(CaptureFrame {
                         sequence: self.sequence,
@@ -543,14 +543,14 @@ impl PreRoll {
 }
 
 #[derive(Default)]
-struct CaptureClock {
+pub(super) struct CaptureClock {
     origin_us: Option<u64>,
     samples: u64,
     timing: Option<CaptureTiming>,
 }
 
 impl CaptureClock {
-    fn accept(&mut self, frame: &AudioFrame) -> Result<()> {
+    pub(super) fn accept(&mut self, frame: &AudioFrame) -> Result<()> {
         ensure!(
             frame.sample_rate == SAMPLE_RATE && !frame.pcm.is_empty(),
             "capture format changed or frame is empty; expected 16 kHz mono"
@@ -634,6 +634,8 @@ fn capture_stream(
             protocol_version: VOICE_CONTRACT_VERSION, device_boot_id: boot_id, channel_id,
             software_hold: true, max_hold_ms: MAX_HOLD_MS,
             initiative_admission: true,
+            dialogue_tasks: true,
+            live: false,
             initiative_capture_gate_version: alia_core::output_control::INITIATIVE_CAPTURE_GATE_VERSION,
         })) };
         // Local playback admission must be activated before audio can cause a
@@ -746,6 +748,7 @@ struct SessionGuard {
     epoch: u64,
     through_sequence: Option<u64>,
     initiative_admission: bool,
+    dialogue_tasks: bool,
     initiative_capture_gate_version: u32,
     initiatives: std::collections::HashSet<Uuid>,
     initiative_requests: std::collections::HashSet<Uuid>,
@@ -769,6 +772,7 @@ impl SessionGuard {
             epoch: 0,
             through_sequence: None,
             initiative_admission: false,
+            dialogue_tasks: false,
             initiative_capture_gate_version: 0,
             initiatives: Default::default(),
             initiative_requests: Default::default(),
@@ -806,6 +810,16 @@ impl SessionGuard {
                 "voice event session identity changed"
             );
             let (through_sequence, advances, initiative) = match event.payload {
+                Some(session_event::Payload::TaskAdmitted(task)) => {
+                    ensure!(
+                        self.dialogue_tasks
+                            && self.epoch.checked_add(1) == Some(event.generation_epoch)
+                            && !Uuid::parse_str(&task.task_id)?.is_nil()
+                            && task.revision > 0,
+                        "invalid voice task admission"
+                    );
+                    (task.through_sequence, true, None)
+                }
                 Some(session_event::Payload::InitiativeAdmitted(admission)) => {
                     ensure!(
                         self.initiative_admission
@@ -850,6 +864,10 @@ impl SessionGuard {
                     let decision = OutputDecision::try_from(evidence.output_decision)
                         .context("unknown output decision")?;
                     let advances = event.generation_epoch > self.epoch;
+                    if !evidence.clarification.is_empty() || !evidence.accepted_task_ids.is_empty()
+                    {
+                        debug!(accepted = ?evidence.accepted_task_ids, clarification = %evidence.clarification, "voice intake updated independently of playback");
+                    }
                     if evidence.response_enqueued {
                         ensure!(
                             state == TurnState::Complete
@@ -920,7 +938,8 @@ impl SessionGuard {
                 bail!("first voice event must be Ready")
             };
             ensure!(
-                ready.protocol_version == VOICE_CONTRACT_VERSION
+                !ready.live
+                    && ready.protocol_version == VOICE_CONTRACT_VERSION
                     && ready.software_hold
                     && (1..=MAX_HOLD_MS).contains(&ready.max_hold_ms)
                     && ready.sample_rate_hz == SAMPLE_RATE
@@ -941,6 +960,10 @@ impl SessionGuard {
                 .context("activating local voice playback session")?;
             self.session_id = Some(event.session_id.clone());
             self.initiative_admission = ready.initiative_admission;
+            self.dialogue_tasks = ready.dialogue_tasks;
+            if ready.dialogue_tasks {
+                self.capture.enable_dialogue()?;
+            }
             self.initiative_capture_gate_version = ready.initiative_capture_gate_version;
             info!(session_id = %event.session_id, boot_id = %self.boot_id, "continuous voice session ready");
         }

@@ -654,10 +654,7 @@ impl EmbeddingAdapter for DeterministicEmbedding1536 {
         }))
     }
 
-    async fn preview_profile_settings(
-        &self,
-        _: &std::collections::BTreeMap<String, serde_json::Value>,
-    ) -> anyhow::Result<Option<EmbeddingProfile>> {
+    async fn embedding_profile(&self) -> anyhow::Result<Option<EmbeddingProfile>> {
         Ok(Some(deterministic_profile()))
     }
 

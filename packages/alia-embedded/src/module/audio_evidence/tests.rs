@@ -69,6 +69,8 @@ fn encoded(evidence: &AudioEvidence) -> Vec<u8> {
 #[test]
 fn native_dual_stream_round_trip_preserves_bits_clocks_boundaries_and_markers() {
     let original = fixture();
+    assert!(!format!("{original:?}").contains("samples_f64_bits"));
+    assert!(!format!("{original:?}").contains(&0.25f64.to_bits().to_string()));
     let bytes = encoded(&original);
     let decoded = AudioEvidence::read_json(
         bytes.as_slice(),
@@ -142,8 +144,15 @@ fn observer_cancel_finish_and_drop_release_claim_without_closing_native_owner() 
     assert!(bus.snapshot(AudioDirection::Capture).unwrap().running);
     let mut again =
         EvidenceSession::start(&bus, EvidenceLimits::default(), CancellationToken::new()).unwrap();
-    again.pump(4).unwrap();
-    assert_eq!(again.finish().unwrap().records.len(), 2);
+    assert_eq!(again.pump(4).unwrap(), PumpStatus::Empty);
+    publish(&mut clock, &[0.125, 0.125], ReferenceContent::Media);
+    assert_eq!(again.pump(4).unwrap(), PumpStatus::Pumped(1));
+    let observed = again.finish().unwrap();
+    assert_eq!(observed.records.len(), 1);
+    assert_eq!(
+        observed.records[0].samples().collect::<Vec<_>>(),
+        [0.125; 2]
+    );
     assert!(bus.try_claim_reader().is_some());
     clock.probe.close();
 }

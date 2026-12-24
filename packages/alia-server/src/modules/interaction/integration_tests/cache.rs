@@ -185,13 +185,13 @@ async fn exact_and_semantic_hits_share_one_response_exit_and_keep_revocable_sour
             let (cached, original_source) = seed_cache(&mut f, semantic).await;
             let owner = Uuid::from_u128(42);
             let query = if semantic { "How does binary search halve its interval?" } else { QUERY };
-            let received_at = chrono::DateTime::from_timestamp_micros(chrono::Utc::now().timestamp_micros()).unwrap() - chrono::Duration::hours(1);
+            let received_at = chrono::DateTime::from_timestamp_micros(chrono::Utc::now().timestamp_micros()).unwrap() - chrono::Duration::seconds(20);
             process_event(
                 ChannelEvent::TextMessage {
                     channel_id: "test".into(), user_id: owner.to_string(), text: query.into(),
                     source_received_at: received_at, source_privacy_epoch: 41, source_relationship_epoch: 0,
                 },
-                &f.modules, &f.channels, &f.sensors, &EventBus::new(32), CancellationToken::new(), false,
+                Some(f.modules.deployment.snapshot().unwrap()), &f.modules, &f.channels, &f.sensors, &EventBus::new(32), CancellationToken::new(), false,
                 &f.policy.conversation, &f.policy.tools, &f.policy.cache, &f.policy.cache_policy, &f.policy.memory,
             ).await.unwrap();
             assert!(f.started.try_recv().is_err(), "a safe cache hit called the response LLM");
@@ -235,6 +235,17 @@ async fn exact_and_semantic_hits_share_one_response_exit_and_keep_revocable_sour
             assert_eq!(f.modules.cache.get(owner, DEFAULT_CACHE_SCOPE, QUERY).await.unwrap().unwrap().version, cached.version,
                 "cache reuse rewrote the source cache entry");
 
+            // The same safe entry must yield to the active conversation on the next turn.
+            process_event(
+                ChannelEvent::TextMessage {
+                    channel_id: "test".into(), user_id: owner.to_string(), text: query.into(),
+                    source_received_at: received_at + chrono::Duration::seconds(5), source_privacy_epoch: 41, source_relationship_epoch: 0,
+                },
+                Some(f.modules.deployment.snapshot().unwrap()), &f.modules, &f.channels, &f.sensors, &EventBus::new(32), CancellationToken::new(), false,
+                &f.policy.conversation, &f.policy.tools, &f.policy.cache, &f.policy.cache_policy, &f.policy.memory,
+            ).await.unwrap();
+            assert_eq!(f.started.try_recv().unwrap(), query);
+            assert!(f.conversation.events.lock().unwrap().iter().any(|e| e.event_type=="cache_miss" && e.payload["reason"]=="active_focus_context"));
             // Retire only the cache origin. A new request's otherwise valid
             // context must not launder the erased source into reusable output.
             db.execute(sql("DELETE FROM chat_messages WHERE id=$1", vec![original_source.into()])).await.unwrap();
@@ -332,6 +343,7 @@ async fn cancelled_cache_lookup_preserves_user_source_and_terminal_audit() {
             });
             services.embedding = Arc::new(FixedEmbedding);
             let mut turn = VoiceTurn::request(CancellationToken::new());
+            turn.deployment = Some(f.modules.deployment.snapshot().unwrap());
             turn.output_channel = Some(f.output.clone());
             turn.source_privacy_epoch = Some(41);
             turn.source_relationship_epoch = Some(0);
@@ -462,14 +474,12 @@ async fn changed_skill_catalog_rejects_approved_exact_and_semantic_cache_context
             let (cached, _) = seed_cache(&mut f, semantic).await;
             let previous_catalog = skills.catalog().await.unwrap();
             assert_eq!(cached.metadata["skill_catalog"], previous_catalog.fingerprint);
-            db.execute(sql("INSERT INTO skills(id,name,display_name,category,intent_patterns,prompt_template,source) VALUES($1,'new_catalog_skill','New skill','test','[\"binary search\"]','New skill context','api')", vec![Uuid::new_v4().into()])).await.unwrap();
+            db.execute(sql("INSERT INTO skills(id,name,display_name,category,intent_patterns,prompt_template,source,cacheable) VALUES($1,'new_catalog_skill','New skill','test','[\"binary search\"]','New skill context','api',true)", vec![Uuid::new_v4().into()])).await.unwrap();
             skills.reload().await.unwrap();
             assert!(!skills.is_current(&previous_catalog).await.unwrap());
             let answer = Arc::new(RecordingAnswer(Mutex::new(Vec::new())));
             let services = Arc::get_mut(&mut f.modules).unwrap();
-            services.llm = answer.service();
-            services.minor_llm = answer.service();
-            services.major_llm = answer.service();
+            services.deployment = injected(answer.service());
             f.policy.conversation.streaming_enabled = false;
             let query = if semantic { "How does binary search halve its interval?" } else { QUERY };
             process_event(
@@ -477,18 +487,20 @@ async fn changed_skill_catalog_rejects_approved_exact_and_semantic_cache_context
                     channel_id: "test".into(), user_id: Uuid::from_u128(42).to_string(), text: query.into(),
                     source_received_at: chrono::Utc::now(), source_privacy_epoch: 41, source_relationship_epoch: 0,
                 },
-                &f.modules, &f.channels, &f.sensors, &EventBus::new(32), CancellationToken::new(), false,
+                Some(f.modules.deployment.snapshot().unwrap()), &f.modules, &f.channels, &f.sensors, &EventBus::new(32), CancellationToken::new(), false,
                 &f.policy.conversation, &f.policy.tools, &f.policy.cache, &f.policy.cache_policy, &f.policy.memory,
             ).await.unwrap();
             assert_eq!(*f.output.texts.lock().unwrap(), vec!["Fresh answer after the skill catalog changed.".to_string()]);
             let prompts = answer.0.lock().unwrap();
             assert_eq!(prompts.len(), 1);
+            assert!(prompts[0].iter().any(|message| message.content == "New skill context"));
             assert!(prompts[0].iter().all(|message| !message.content.contains(ANSWER)), "stale semantic context reached the model");
             drop(prompts);
             let events = f.conversation.events.lock().unwrap();
             assert!(!events.iter().any(|event| event.event_type == "cache_hit" || event.event_type == "semantic_cache_candidates"));
             let write = events.iter().find(|event| event.event_type == "cache_write_scheduled").expect("fresh eligible answer must remain pending review");
             assert_eq!(write.payload["metadata"]["status"], "pending_insights_review");
+            assert_eq!(write.payload["metadata"]["route"],"skill");
             let catalog = write.payload["metadata"]["skill_catalog"].as_str().unwrap().to_string();
             drop(events);
             assert_eq!(catalog, skills.catalog().await.unwrap().fingerprint);
@@ -537,14 +549,13 @@ async fn cancelled_generation_leaves_blocked_catalog_finish_without_persistence(
         });
         let services = Arc::get_mut(&mut f.modules).unwrap();
         services.skills = skills.clone();
-        services.llm = answer.service();
-        services.minor_llm = answer.service();
-        services.major_llm = answer.service();
+        services.deployment = injected(answer.service());
         f.policy.conversation.streaming_enabled = false;
         let user = Uuid::from_u128(42).to_string();
         let target = DeliveryTarget { user_id: user.clone(), voice: None };
         let bus = EventBus::new(8);
         let mut turn = VoiceTurn::request(CancellationToken::new());
+        turn.deployment = Some(f.modules.deployment.snapshot().unwrap());
         turn.source_privacy_epoch = Some(41);
         turn.source_relationship_epoch = Some(0);
         let mut request = process_text(
@@ -588,8 +599,18 @@ async fn cancelled_generation_leaves_blocked_catalog_finish_without_persistence(
                 }
             }).await.expect("skill COMMIT never held the index write lock");
             answer.release.add_permits(1);
-            assert!(poll!(request.as_mut()).is_pending());
-            // The fixture records this synchronously; the next await is finish's catalog read.
+            // Result validation can yield on PostgreSQL before finish waits for the catalog.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    assert!(poll!(request.as_mut()).is_pending(), "generation passed the held catalog");
+                    if f.conversation.events.lock().unwrap().iter().any(|event|
+                        event.turn_id == turn.id && event.event_type == "llm_result"
+                    ) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }).await.expect("model result never reached catalog finish");
             assert!(f.conversation.events.lock().unwrap().iter().any(|event|
                 event.turn_id == turn.id && event.event_type == "llm_result"
             ));
@@ -625,4 +646,133 @@ async fn cancelled_generation_leaves_blocked_catalog_finish_without_persistence(
             std::panic::resume_unwind(error);
         }
     }).await;
+}
+
+#[tokio::test]
+async fn p1_05_persona_switch_and_override_revoke_cache_memory_and_existing_lease() {
+    with_linked_fixture(|mut f| async move {
+        let owner = Uuid::from_u128(42);
+        let store = f.modules.context.policy_store();
+        let mut policy = store.current().await.unwrap();
+        policy.policy.memory_enabled = true;
+        policy.policy.retrieval_layers = vec!["core".into()];
+        policy.policy.similarity_threshold = 0.0;
+        store.replace(policy.version, policy.policy).await.unwrap();
+        let (cached, _) = seed_cache(&mut f, true).await;
+        let db = f.conversation.db.as_ref().unwrap();
+        let read = || async {
+            let exact = f.modules.cache.get(owner,DEFAULT_CACHE_SCOPE,QUERY).await.unwrap();
+            let semantic = f.modules.cache.get_semantic_candidates(owner,DEFAULT_CACHE_SCOPE,
+                &FixedEmbedding::profile(),&FixedEmbedding::vector(QUERY),3).await.unwrap();
+            let valid = ContextService::validate_lease_in_transaction(&db.begin().await.unwrap(),
+                owner,cached.version.context_id,ContextUse::ResponseCommit).await.is_ok();
+            (exact.is_some(), semantic.len(), valid)
+        };
+        assert_eq!(read().await,(true,1,true));
+        let memory = Uuid::new_v4();
+        db.execute(sql("INSERT INTO memory_items(id,tenant_id,user_id,kind,scope,memory_layer,node_type,content)
+            VALUES($1,$2,$3,'semantic','user','core','fact','synthetic private scope')",
+            vec![memory.into(),Uuid::nil().into(),owner.into()])).await.unwrap();
+        let visible = || async {
+            let mut turn = VoiceTurn::request(CancellationToken::new());
+            turn.source_privacy_epoch = Some(41);
+            turn.source_relationship_epoch = Some(0);
+            let generation = ensure_turn_context(&f.modules, &turn, "test", &owner.to_string(),
+                "synthetic private scope", Default::default()).await.unwrap();
+            generation.memory().recall_events.iter().any(|entry| entry.memory_id==memory.to_string())
+        };
+        assert!(visible().await);
+        db.execute(sql("INSERT INTO user_persona_overrides(user_id,persona_id,behavior_guidelines)
+                SELECT $1,persona_id,'local override' FROM active_persona_version($1)",vec![owner.into()])).await.unwrap();
+        assert_eq!(read().await,(false,0,false));
+        assert!(!visible().await);
+        db.execute(sql("DELETE FROM user_persona_overrides WHERE user_id=$1",vec![owner.into()])).await.unwrap();
+        assert_eq!(read().await,(true,1,true));
+        assert!(visible().await);
+        db.execute(sql("WITH next AS (INSERT INTO personas(name,display_name,system_prompt_template)
+            VALUES('second','Second','Second') RETURNING *), version AS (
+            INSERT INTO persona_versions(persona_id,version,visibility,snapshot)
+            SELECT id,1,'all',to_jsonb(next) FROM next RETURNING persona_id,id)
+            INSERT INTO user_active_persona(user_id,persona_id,version_id)
+            SELECT $1,persona_id,id FROM version",vec![owner.into()])).await.unwrap();
+        assert_eq!(read().await,(false,0,false));
+        assert!(!visible().await);
+    }).await;
+}
+
+#[tokio::test]
+async fn p1_06_hanging_semantic_profile_yields_to_one_direct_answer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct UnavailableProfile(AtomicUsize);
+    impl ModuleLifecycle for UnavailableProfile {
+        fn name(&self) -> &'static str {
+            "held-semantic-profile"
+        }
+    }
+    #[async_trait]
+    impl EmbeddingAdapter for UnavailableProfile {
+        async fn embed(&self, _: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+            panic!("unprofiled fallback is forbidden")
+        }
+        async fn embed_profiled(&self, _: &[String]) -> anyhow::Result<Option<ProfiledEmbeddings>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+        fn dimension(&self) -> usize {
+            1536
+        }
+    }
+    with_linked_fixture(|mut f| async move {
+        seed_cache(&mut f, true).await;
+        let held = Arc::new(UnavailableProfile(AtomicUsize::new(0)));
+        let services = Arc::get_mut(&mut f.modules).unwrap();
+        services.embedding = held.clone();
+        services.deployment = injected(Arc::new(LlmService::test_text("fresh", |messages| {
+            assert!(messages.iter().all(|m| !m.content.contains(ANSWER)));
+            async { Ok("fresh answer".into()) }
+        })));
+        f.policy.conversation.streaming_enabled = false;
+        f.policy.tools.max_tools_per_turn = 0;
+        let event = ChannelEvent::TextMessage {
+            channel_id: "test".into(),
+            user_id: Uuid::from_u128(42).to_string(),
+            text: "How does binary search halve its interval?".into(),
+            source_received_at: chrono::Utc::now(),
+            source_privacy_epoch: 41,
+            source_relationship_epoch: 0,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            process_event(
+                event,
+                Some(f.modules.deployment.snapshot().unwrap()),
+                &f.modules,
+                &f.channels,
+                &f.sensors,
+                &EventBus::new(32),
+                CancellationToken::new(),
+                false,
+                &f.policy.conversation,
+                &f.policy.tools,
+                &f.policy.cache,
+                &f.policy.cache_policy,
+                &f.policy.memory,
+            ),
+        )
+        .await
+        .expect("optional profile held the turn")
+        .unwrap();
+        assert_eq!(held.0.load(Ordering::SeqCst), 1);
+        assert_eq!(*f.output.texts.lock().unwrap(), vec!["fresh answer"]);
+        let events = f.conversation.events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.event_type == "model_step")
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(|e| e.event_type == "cache_hit"));
+    })
+    .await;
 }

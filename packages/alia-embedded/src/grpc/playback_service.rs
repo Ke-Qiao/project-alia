@@ -1,6 +1,7 @@
 use super::auth::{extract_bearer_token, require_auth_token};
 use crate::binding::BindingManager;
 use crate::module::playback_session::{OutputControlError, PlaybackLease, PlaybackSession};
+use crate::module::volume::AudioVolumeState;
 use alia_core::delivery::{
     ObservationEnd, PLAYBACK_CONTRACT_VERSION, PlaybackIdentity, PlaybackProgress,
     SubmissionBoundary, VoiceScope,
@@ -21,10 +22,19 @@ use uuid::Uuid;
 pub struct PlaybackService {
     session: Arc<PlaybackSession>,
     binding: Arc<BindingManager>,
+    volume: AudioVolumeState,
 }
 impl PlaybackService {
-    pub fn new(session: Arc<PlaybackSession>, binding: Arc<BindingManager>) -> Self {
-        Self { session, binding }
+    pub fn new(
+        session: Arc<PlaybackSession>,
+        binding: Arc<BindingManager>,
+        volume: AudioVolumeState,
+    ) -> Self {
+        Self {
+            session,
+            binding,
+            volume,
+        }
     }
     async fn admitted<T>(
         &self,
@@ -154,6 +164,7 @@ impl Playback for PlaybackService {
         require_auth_token(&self.binding, &token).await?;
         let session = self.session.clone();
         let binding = self.binding.clone();
+        let volume = self.volume.clone();
         let cancel = CancellationToken::new();
         let worker_cancel = cancel.clone();
         let (tx, rx) = mpsc::channel(8);
@@ -162,6 +173,7 @@ impl Playback for PlaybackService {
                 let result = run_push(
                     session,
                     binding,
+                    volume,
                     token,
                     request.into_inner(),
                     &tx,
@@ -239,6 +251,7 @@ impl Playback for PlaybackService {
 async fn run_push(
     session: Arc<PlaybackSession>,
     binding: Arc<BindingManager>,
+    volume: AudioVolumeState,
     token: String,
     mut incoming: tonic::Streaming<proto::PlaybackFrame>,
     tx: &mpsc::Sender<Result<proto::PlaybackReceipt, Status>>,
@@ -278,10 +291,15 @@ async fn run_push(
             .await;
         return Ok(());
     };
-    if start.channels != 1 || start.contract_version != PLAYBACK_CONTRACT_VERSION {
+    let valid_source = match proto::PlaybackSource::try_from(start.source) {
+        Ok(proto::PlaybackSource::Tts) => (8_000..=192_000).contains(&start.sample_rate_hz),
+        Ok(proto::PlaybackSource::Native) => start.sample_rate_hz == 16_000,
+        _ => false,
+    };
+    if !valid_source || start.channels != 1 || start.contract_version != PLAYBACK_CONTRACT_VERSION {
         let _ = tx
             .send(Err(Status::failed_precondition(
-                "requires mono PCM16 and playback contract v3",
+                "invalid playback source, mono PCM16 format or contract version",
             )))
             .await;
         return Ok(());
@@ -300,24 +318,50 @@ async fn run_push(
     let begin_session = session.clone();
     let begin_binding = binding.clone();
     let begin_token = token.clone();
+    let begin_volume = volume.clone();
+    let begin_cancel = cancel.clone();
     let runtime = tokio::runtime::Handle::current();
+    enum Admission {
+        Open(PlaybackLease),
+        Muted(PlaybackProgress),
+    }
     let begin = tokio::task::spawn_blocking(move || {
         runtime.block_on(begin_binding.with_verified_grpc_auth(
             &begin_token,
             alia_transport::EMBEDDED_CONTROL_SCOPE,
             || {
-                begin_session.begin_bound(
-                    &output_binding,
-                    &first.playback_id,
-                    first.playback_sequence,
-                    start.sample_rate_hz,
-                )
+                anyhow::ensure!(
+                    !begin_cancel.is_cancelled(),
+                    "playback cancelled before Start"
+                );
+                if begin_volume.playback_volume() == 0.0 {
+                    let identity = PlaybackIdentity {
+                        scope,
+                        playback_id: Uuid::parse_str(&first.playback_id)?,
+                        playback_sequence: first.playback_sequence,
+                    };
+                    return begin_session
+                        .reject_muted(&output_binding, identity)
+                        .map(Admission::Muted);
+                }
+                begin_session
+                    .begin_bound(
+                        &output_binding,
+                        &first.playback_id,
+                        first.playback_sequence,
+                        start.sample_rate_hz,
+                    )
+                    .map(Admission::Open)
             },
         ))
     });
     // This worker owns the native admission wait even if its response is dropped.
     let lease = match begin.await? {
-        Ok(lease) => lease,
+        Ok(Admission::Open(lease)) => lease,
+        Ok(Admission::Muted(progress)) => {
+            let _ = tx.send(Ok(receipt(&progress))).await;
+            return Ok(());
+        }
         Err(error) => {
             let _ = tx
                 .send(Err(Status::failed_precondition(error.to_string())))
@@ -342,6 +386,11 @@ async fn run_push(
     let mut progress_tick = tokio::time::interval(Duration::from_millis(20));
     let mut auth_tick = tokio::time::interval(Duration::from_millis(250));
     let outcome = loop {
+        if volume.playback_volume() == 0.0 {
+            break Some(ObservationEnd::Cancelled {
+                reason: "local playback muted".into(),
+            });
+        }
         let held = session
             .observe_control(&scope)
             .is_ok_and(|snapshot| snapshot.phase == ControlPhase::Held);
@@ -446,15 +495,20 @@ async fn run_push(
                     Some(playback_frame::Payload::Audio(audio)) => {
                         if audio.sequence != next_sequence || audio.sample_offset != lease.submission.accepted()
                             || audio.pcm_s16le.is_empty() || audio.pcm_s16le.len() % 2 != 0
-                            || audio.pcm_s16le.len() > lease.sample_rate as usize / 10 * 2 {
+                            || audio.pcm_s16le.len() > lease.sample_rate as usize / 10 * 2
+                            || audio.sample_offset.saturating_add((audio.pcm_s16le.len()/2) as u64) > u64::from(lease.sample_rate)*120 {
                             break Some(ObservationEnd::Failed { reason: "invalid playback sequence, offset or PCM size".into() });
+                        }
+                        if !matches!(tokio::time::timeout(Duration::from_secs(1), require_auth_token(&binding, &token)).await, Ok(Ok(())))
+                            || volume.playback_volume() == 0.0 || cancel.is_cancelled() {
+                            break Some(ObservationEnd::Cancelled { reason: "playback no longer authorized".into() });
                         }
                         let pcm: Vec<i16> = audio.pcm_s16le.chunks_exact(2).map(|p| i16::from_le_bytes([p[0],p[1]])).collect();
                         let session = session.clone(); let lease = lease.clone();
                         pending = Some(tokio::task::spawn_blocking(move || session.enqueue(&lease, &pcm)));
                         next_sequence += 1;
                     },
-                    Some(playback_frame::Payload::End(end)) if end.total_samples == lease.submission.accepted() => end_seen = true,
+                    Some(playback_frame::Payload::End(end)) if end.total_samples > 0 && end.total_samples == lease.submission.accepted() => end_seen = true,
                     _ => break Some(ObservationEnd::Failed { reason: "unexpected playback payload or End count".into() }),
                 }
             }

@@ -18,7 +18,10 @@ declare global {
   }
 }
 
+let browserHost: MockHost | undefined;
+
 export function createBrowserMockHost(): MockHost {
+  if (browserHost) return browserHost;
   const host = createMockHost(mockDataset, {
     origin: new URL(aliaApiUrl).origin,
     persistence: {
@@ -38,6 +41,10 @@ export function createBrowserMockHost(): MockHost {
         }
       }
     }
+  });
+  browserHost = host;
+  window.addEventListener('storage', event => {
+    if (event.key === STATE_KEY) host.reload();
   });
   window.aliaMock = host.controls;
   return host;

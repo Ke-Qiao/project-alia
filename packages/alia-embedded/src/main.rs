@@ -1,9 +1,10 @@
-use std::path::PathBuf;
+mod live_console;
+
+use std::{io::IsTerminal, path::PathBuf};
 
 use alia_embedded::module::EmbeddedBuilder;
 use alia_embedded::{config, identity};
 use anyhow::{Context, Result};
-use base64::Engine;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -15,13 +16,22 @@ use alia_embedded::module::traits::WakeWordEngine;
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut console = None;
     let initialization = match args.as_slice() {
         [] => None,
         [help] if help == "--help" || help == "-h" => {
             println!(
-                "Usage: alia-embedded [--check-config <path> | --initialize-r1 <path> <cold-boot-id>]\n\nNo arguments: start the device runtime without sending R1 manual_wakeup.\n--check-config: inspect an existing configuration and motion files without starting devices, models or services.\n--initialize-r1: after an operator-confirmed R1 power cycle, start native capture, send one beam-0 manual_wakeup, then keep the runtime and the same capture stream running. Requires system trigger mode and a new non-nil UUID for that real cold boot. A durable claim forbids retrying the same ID, even after a timeout. Beam 0 is directional."
+                "Usage: alia-embedded [--live-console <path> | --check-config <path> | --initialize-r1 <path> <cold-boot-id>]\n\nNo arguments: start the device runtime without sending R1 manual_wakeup.\n--live-console: local interactive controls for speech.trigger = live_manual. Both media grants start off.\n--check-config: inspect an existing configuration and motion files without starting devices, models or services.\n--initialize-r1: after an operator-confirmed R1 power cycle, start native capture, send one beam-0 manual_wakeup, then keep the runtime and the same capture stream running. Requires system trigger mode and a new non-nil UUID for that real cold boot. A durable claim forbids retrying the same ID, even after a timeout. Beam 0 is directional."
             );
             return Ok(());
+        }
+        [live, path] if live == "--live-console" => {
+            anyhow::ensure!(
+                std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+                "Live requires a local interactive terminal"
+            );
+            console = Some(config::normalize_config_path(PathBuf::from(path)));
+            None
         }
         [check, path] if check == "--check-config" => {
             let report = alia_embedded::preflight::check_config(&PathBuf::from(path))?;
@@ -40,14 +50,14 @@ fn main() -> Result<()> {
             Some((path, id))
         }
         _ => anyhow::bail!(
-            "expected no arguments, --help, --check-config <path>, or --initialize-r1 <path> <cold-boot-id>"
+            "expected no arguments, --help, --live-console <path>, --check-config <path>, or --initialize-r1 <path> <cold-boot-id>"
         ),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("creating embedded runtime")?;
-    let result = runtime.block_on(async_main(initialization));
+    let result = runtime.block_on(async_main(initialization, console));
     // Normal node shutdown already joined workers. If native cleanup exceeded its
     // deadline, preserve that error and bound this final runtime reclamation step.
     // This timeout does not prove the remaining hardware workers stopped safely.
@@ -55,7 +65,10 @@ fn main() -> Result<()> {
     result
 }
 
-async fn async_main(initialization: Option<(PathBuf, uuid::Uuid)>) -> Result<()> {
+async fn async_main(
+    initialization: Option<(PathBuf, uuid::Uuid)>,
+    console: Option<PathBuf>,
+) -> Result<()> {
     // Initialize tracing
     tracing_subscriber::fmt()
         .with_env_filter(default_env_filter())
@@ -64,9 +77,9 @@ async fn async_main(initialization: Option<(PathBuf, uuid::Uuid)>) -> Result<()>
     info!("alia-embedded starting");
 
     // Load configuration
-    let config_path = initialization
-        .as_ref()
-        .map(|(path, _)| path.clone())
+    let manual = console.is_some();
+    let config_path = console
+        .or_else(|| initialization.as_ref().map(|(path, _)| path.clone()))
         .unwrap_or_else(|| {
             std::env::var("ALIA_EMBEDDED_CONFIG_PATH")
                 .map(PathBuf::from)
@@ -76,8 +89,13 @@ async fn async_main(initialization: Option<(PathBuf, uuid::Uuid)>) -> Result<()>
     let mut config = config::load_config(&config_path)
         .with_context(|| format!("loading config from {}", config_path.display()))?;
 
+    anyhow::ensure!(
+        !manual || config.speech.trigger == config::SpeechTrigger::LiveManual,
+        "Live console requires speech.trigger = live_manual"
+    );
     #[cfg(feature = "sherpa-onnx")]
-    if initialization.is_none()
+    if !manual
+        && initialization.is_none()
         && let Some(path) = std::env::var_os("ALIA_EMBEDDED_CHECK_KWS_WAV")
     {
         return check_sherpa_kws(config.wakeword.clone(), PathBuf::from(path));
@@ -111,7 +129,6 @@ async fn async_main(initialization: Option<(PathBuf, uuid::Uuid)>) -> Result<()>
     info!(
         keypair_path = %config.identity.keypair_path.display(),
         public_key_len = keypair.public_key_bytes().len(),
-        expected_device_public_key = %base64::engine::general_purpose::STANDARD.encode(keypair.public_key_bytes()),
         "device keypair ready"
     );
 
@@ -128,7 +145,11 @@ async fn async_main(initialization: Option<(PathBuf, uuid::Uuid)>) -> Result<()>
             builder = builder.with_r1_initialization(cold_boot_id)?;
         }
         let node = builder.build().await?;
-        node.run().await
+        if manual {
+            live_console::run(node).await
+        } else {
+            node.run().await
+        }
     };
     tokio::pin!(run);
     let result = tokio::select! {

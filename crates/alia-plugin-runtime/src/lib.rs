@@ -15,6 +15,15 @@ pub mod package;
 pub const MAX_MODULE_BYTES: usize = 16 * 1024 * 1024;
 const RUNTIME_ID: &str = "alia-wasm-v1/extism-1.41.0-error-cap1/wasmtime-49";
 
+fn runtime_config() -> wasmtime::Config {
+    let mut config = wasmtime::Config::new();
+    // Local media parsers use fork + exec to apply per-child resource limits.
+    // Use Wasmtime's fork-compatible Unix trap handler on macOS. All engines
+    // in the process must agree on the signal handling strategy.
+    config.macos_use_mach_ports(!cfg!(target_os = "macos"));
+    config
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Admission {
     Installed,
@@ -209,7 +218,7 @@ async fn own_call(
         let manifest = extism::Manifest::new([extism::Wasm::data(module.to_vec())])
             .with_memory_max(limits.memory_pages)
             .with_timeout(Duration::from_millis(limits.timeout_ms));
-        let mut config = wasmtime::Config::new();
+        let mut config = runtime_config();
         config
             .wasm_backtrace_max_frames(None)
             .parallel_compilation(false);

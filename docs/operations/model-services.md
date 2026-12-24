@@ -9,11 +9,9 @@ component checks and actual deployment evidence. The dated sections below retain
 their original scope; the latest validation status is recorded first. Example
 URLs and model names alone are not evidence of deployment or acceptance.
 
-## Jev 独立意图分类（2026-11-04）
+## 当前模型配置
 
-用户已明确本轮只将意图分类从 minor 分离到 Jev，并选择 OpenRouter。实现、独立 profile、失败降级、逐条比较与启用／恢复方式集中记录在 [Jev 对话决策接入](decision-routing.md)。当前仍使用已部署的 Mac `d7126a9`／Pi `588c434`；本轮不切换生产路由、不启动采播。minor 的回答、工具候选筛选和记忆提取继续保留，新的分类结果不能代表后续请求都已省掉。
-
-用户补充上一窗口的事实：“无尽冬日是你开始后我就听到的，当时我还没注意到你已经开始测试了，我也不知道我当时有没有说话”。原话保存在 [现场补充](../../run/jev-routing-20261104/human-clarification.json)。因此不能把第一条回答记为对预定测试句的回应，也不能确定当时声源。已有 SQL 查询只排除了列出的精确词命中；话题来源和超过 30 秒片段导致会话结束的问题仍保留，不能用 Jev 接入替代这两项修复。
+[统一部署与发布](../../packages/alia-server/docs/configuration.md#model-deployment)是当前操作入口。下方带日期的现场记录只代表当时的版本。
 
 ## 默认不打断现场复验与待改回答流程（2026-11-04）
 
@@ -32,7 +30,7 @@ URLs and model names alone are not evidence of deployment or acceptance.
 
 30秒来自Server `CaptureWindow::push`的PCM累计上限，不是Easy-Turn请求超时。最后一个未完成片段在同一代次反复累计到29.80秒，随后下一块越界；长静默停止追加，但不清空未完成片段。25.70秒那次模型返回Complete却未产生第三条消息，具体是文本为空还是结果过期未由本窗记录区分。关闭打断期间的分支会持续清空片段，不能把超限直接归因于这次开关；断开出现在恢复接收后。详见[上限定位](../../run/voice-preferences-20261104/next-window/live-01/utterance-limit-review.md)。下一轮须处理“一个未完成片段达到上限就断整场”的行为，保留原30秒与原失败，不靠延长上限掩盖。
 
-该窗口结束时未安排重复讲话；随后用户已给出独立 Jev 路由要求，进展见上节。默认不打断的现场结果保留；回答内容来源／上下文可追溯，以及未完成片段超限后的会话处理仍待完成。按实际改动集中安排后续真人验收。正常换气长句、恢复／取消与下一轮、应用级升级恢复、24小时混合负载、AEC及具体生产插件仍分别开放；本窗不改变V01—V07或Companion shadow。
+该窗口结束时未安排重复讲话；默认不打断的现场结果保留；回答内容来源／上下文可追溯，以及未完成片段超限后的会话处理仍待完成。按实际改动集中安排后续真人验收。正常换气长句、恢复／取消与下一轮、应用级升级恢复、24小时混合负载、AEC及具体生产插件仍分别开放；本窗不改变V01—V07或Companion shadow。
 
 ## 连续对话与主动打断现场结果（2026-11-04）
 
@@ -200,7 +198,7 @@ wrapper 在 Start 前计时约 0.703 秒进入清理，Inspect 已显示同 boot
 
 本轮真实 `/health` 又发现独立的探测缺陷：原GPT-SoVITS检查GET `/tts`却不提供语言参数，引发上游500（`None.lower`）。这不是此前TTS合成样本失败。最小修复只补当前voice语言参数，仍用空text且不发送reference／prompt，在参数校验返回400，不启动合成；原5秒期限、权重身份门槛和500拒绝保持。双平台定向验证、发布构建及Mac实际重启通过，最终TTS／embedding为healthy、没有unhealthy模块；本人账号、SQL双pin和shadow保持。首错与正常退出记录保留，见[发布记录](software-release.md#mac-正式启用与健康检查修复2026-10-28)。整体degraded仅为3项LLM在线probe按配置关闭，不将它解释成云端失败或为健康全绿自动开启付费请求。
 
-当前 `channels=[]` 没有完整纯文本HTTP会话入口；`/api/v1/voice/chat` 即使只输入文字也会调用TTS，且不经过Interaction／路由／Execution或canonical memory。它不能代替无音频的本人会话验收，本轮不为这个检查扩展功能。下一步先准备Pi的无音频配置／身份核对，再通知用户进入真人整链窗口；换气长句、系统Start／Stop、生产初始化后真人讲话、取消下一轮、升级恢复与24小时故障负载仍未验。AEC及首版实际MCP／第三方插件保持独立门槛。
+本人 Web 会话通过 `POST /api/v1/conversations/{id}/messages` 发送消息。请求字段见[当前会话输入格式](#native-conversation-input)。
 
 ## 当前决定与 adapter 核查（2026-10-28）
 
@@ -322,10 +320,10 @@ Embedded audio/model behavior is described in
 Easy-Turn runs only on the Server host in the current macOS Server + Pi 5
 Embedded deployment. Embedded keeps wake word, VAD, continuous capture and
 playback; it does not host this model. Enable it in
-`config/server.d/providers/easy_turn.toml`:
+`config/server.toml`
 
 ```toml
-[providers.easy_turn]
+[deployment.easy_turn]
 enabled = true
 endpoint = "http://127.0.0.1:8091"
 timeout_ms = 5000
@@ -366,7 +364,7 @@ Server STT currently uses a whisper.cpp-compatible HTTP service. The server
 provider is configured under:
 
 ```text
-config/server.d/providers/whisper_cpp.toml
+config/server.toml   [deployment.whisper_cpp]
 ```
 
 The authenticated HTTP voice/transcription APIs can use this provider for
@@ -382,55 +380,66 @@ Chat providers use the pinned Rig fork through `LlmService`; native tool calls
 enter the shared Execution ledger. The former text-based tool protocol and
 standalone provider parsers have been removed.
 
-Chat roles select a model profile in `profiles.llm.<id>`, which selects a named
-adapter in `providers.llm.<id>`. Major and minor are the main chat roles:
+Use the [deployment contract](../../packages/alia-server/docs/configuration.md#model-deployment). The OpenAI v1 adapter has separate chat/completions and responses modes. Anthropic messages uses version 2023-06-01. Gemini uses v1beta generateContent or streamGenerateContent. All three produce text. Text streams and tools require separate declarations. Each request has a 60-second model deadline and the declared output token limit.
 
-- minor LLM is usually a smaller/cheaper model and can be used for routing or lighter work
-- major LLM is usually OpenAI-compatible and can also point at LM Studio if it
-  exposes an OpenAI-compatible API
+The [turn plan](../../packages/alia-server/src/modules/interaction/plan.rs) counts queue time toward the 120-second deadline. A direct answer has one step. A tool run has at most the configured depth plus one step, capped at 16. The serialized request budget is 4 MiB per step and 16 MiB for the work. After the provider reports a cumulative cost of USD 1, the host refuses additional steps. A missing cost or token count stays unknown. This limit cannot cap unreported cost or predict the charge for the current step.
 
-Record the actual provider ID, model ID/version, complete base URL, API family
-and credential source for each selected role. OpenAI adapters support
-`chat_completions` or `responses`; the chosen service must support that exact
-family and the required streaming, tool and JSON behavior. Anthropic and Gemini
-use their own adapters. An OpenAI-compatible label alone does not establish
-these capabilities.
+A 429 blocks new calls on the affected model client and lane. Online requests and optional work have separate cooldowns. They start at one second, double up to 30 seconds and reset after a successful reply. An idle minute after the cooldown ends resets the next penalty. There is no automatic retry. Semantic cache search and semantic tool ranking each have a 500 ms allowance. If unavailable, the host skips semantic reuse or ranks only authorized tools using local metadata.
 
-`default` reuses minor or major when their profile IDs match; a distinct profile
-creates an independent chat model. All five roles participate in startup,
-health and settings updates, with shared instances processed only once. An omitted
-`memory_capture` role uses the minor fallback. An omitted `sentence_expression`
-role uses deterministic expression rules. Dedicated optional roles must be
-included in the deployment inventory: a local major model does not make other
-roles local. Do not change capture policy or execution approval to simplify a
-model test.
+Each `model_step` records work, turn, revision, attempt, immutable model generation, request size, first event, usage and terminal state. Memory capture records its own steps against the committed response. Scheduled model work records its steps in `insight_logs.model_steps`. The [loopback checks](../../packages/alia-server/tests/server_runtime/turn_plan.rs) align Web requests with turn events, delivery and assistant history.
 
-Configure these under:
+### Reading the conversation ledger
 
-```text
-config/server.d/providers/openai.toml
-config/server.d/providers/gemini.toml
-config/server.d/providers/anthropic.toml
-config/server.d/policies/routing.toml
-```
+Filter the [accounting views](../../packages/alia-server/migrations/m20261222_000004_turn_accounting.sql) by the authenticated owner and session. The views are internal reporting queries. They do not authorize access on their own.
 
-Model profiles are in `config/server.d/profiles/llm.toml`. The repository example
-includes remote providers for some roles; it is not an approved deployment.
+- `conversation_turn_accounting` joins one attempt to its model steps, tool effects, delivery receipts and visible assistant message. The host writes a separate expected step count. A broken sequence makes `audit_complete` false and model totals unknown. A verified local answer can have zero requests. A provider may omit cost or cache usage even when every step is present.
+- `conversation_work_accounting` combines attempts for the same work. Each attempt must be present once, starting at 1. It counts receipt attempts separately from repeated entries with the same source and revision and no receipt. A completed HTTP retry only reads the original answer.
+- All elapsed times start at the recorded source time. `generation_ms` ends at generation completion. `first_output_ms` requires the first recorded accepted audio frames or written text bytes. `history_ms` requires a commit receipt. Web replies can have a known commit time and unknown presentation. Only observed audio progress provides presented frame counts.
+- Review optional work separately in `memory_capture` events and `insight_logs.model_steps`. Shadow operations use `companion_operations`. For live invitations, link `companion_admissions` to `delivery_responses` by owner, initiative request and output key. Count the original charge once even when delivery is interrupted.
 
-## Server Embedding
+### Native conversation input
 
-The embedding role is independent of chat roles. The current real adapter uses
-an OpenAI-compatible `/embeddings` endpoint. Confirm its provider, model ID,
-actual vector dimensions, service/weight version and credential source. Only
-`text-embedding-3*` requests send a dimensions parameter; other models must
-already return the configured dimension. Response identity, ordering and vector
-shape are checked, but the request descriptor's `request-config.v1` revision is
-not proof of remote weight identity.
+The [Web composer](../../clients/README.md#web-messages) sends each original as a binary body to `POST /api/v1/conversations/{id}/media`. The authenticated owner supplies the content type and length. The server verifies the container, reserves capacity and publishes an immutable UUID after validation. A file grants preview and model input only in that owner's Web conversation. Set `preview_only=true` to disable model input or `history=true` to allow subsequent generations to reuse it in that conversation. Neither permission authorizes a tool or an external attachment. The authenticated owner may preview or withdraw an object with GET or DELETE on `/api/v1/conversations/{id}/media/{media_id}`.
 
-Memory and cache bind semantic use to the active profile in SQL policy. A
-configuration mismatch does not authorize rewriting that policy; canonical
-keyword retrieval can remain available while mismatched semantic use is
-unavailable. Keep model identity confirmation separate from policy changes.
+Submit one nonzero `request_id` UUID and 1–16 ordered `parts` to `POST /api/v1/conversations/{id}/messages`. Use `{"type":"text","text":"..."}` or `{"type":"media","media_id":"<UUID>"}` with optional selectors. A file alone is enough. A changed file, position, text boundary, track or range requires a new request ID. An in-flight or mismatched retry returns 409. A completed retry returns the currently authorized committed answer (200) or silent completion (204). The server checks the original deployment, account, thread, privacy and relationship epochs, and required grants before reading the payload. Revocation or expiry prevents a fresh read. History keeps the position, original reference and selected range even after the payload expires.
+
+| Input | Native Gemini encoding | Enforced limits |
+| --- | --- | --- |
+| Text | Separate text parts with original spacing | 16,000 characters including one separator per adjacent pair in the text projection |
+| Image | Original JPEG, PNG or WebP | One still image, 8,192 pixels per side, 16,777,216 pixels total |
+| Video | MP4 with one H.264 picture track and one AAC or ALAC track | 60 s, 1,920 × 1,080 in either orientation, 1,800 frames and 300 million decoded pixels. The only valid audio track is 0 |
+| Audio | PCM WAV or complete MP3, including speech and ambient sound | 60 s, 8–48 kHz, 1–2 channels, at most 2,880,000 sample frames |
+| Document | Whole passive PDF or locally rebuilt PDF from selected pages | 64 pages, 4,096 points per side, nesting depth 32, 16 MiB expanded streams. |
+| Text documents | Whole DOCX and ODT under `multimodal` and `office_documents` | 256 entries, 12 MiB expanded package. No worksheet or page selectors |
+
+For MP4 and PCM WAV, `start_ms` is inclusive and `end_ms` is exclusive. MP4 selections need a constant frame rate, equal zero-based track spans and endpoints aligned on both clocks. The server decodes and cuts locally, encodes only the permitted frames and samples as H.264 and ALAC, then verifies both tracks. WAV selection preserves the sample rate and channel order. PDF pages use one-based inclusive `start_page` and `end_page`. An omitted endpoint extends to that end of the file. Selections that cannot be represented safely fail before dispatch. There is no remote trimming, transcription, OCR or frame substitution.
+
+The [upload handler](../../packages/alia-server/src/api/conversations/upload.rs) accepts a single complete file with a 30-second timeout. The file and all original media in a generation each have a 2,359,296-byte ceiling. Selected inline data including padding has a combined 3 MiB budget. The model request budget is 4 MiB. This binding has no provider file service, remote objects or chunk protocol. Over-limit requests fail as a unit.
+
+[Storage](../../packages/alia-server/src/media/store.rs) reserves the declared size before reading. Limits are two simultaneous uploads, 64 objects and 24 MiB per account, with eight uploads and 256 MiB shared. Reservations expire after 45 seconds and ready files after 15 minutes. Cleanup runs at startup and every 30 seconds. Session deletion releases the files through database ownership. Tool images use a [separate receipt store](../../packages/alia-server/docs/runtime-systems.md).
+
+Use a Unix host with FFmpeg and FFprobe supporting `fd:`, libx264 and ALAC, plus Poppler `pdfinfo` and `pdftocairo` in `/usr/bin`, `/usr/local/bin` or `/opt/homebrew/bin`. Two parser slots are shared. Validation allows 15 seconds and selection allows 30 seconds per ordered input. [Synthetic tests](../../packages/alia-server/tests/server_runtime/deployment/media.rs) also use `pdftotext` and libmp3lame. Missing local support rejects the affected input.
+
+For an endpoint verified for mixed inputs, add `multimodal` to its Gemini profile. Streaming and tool continuations require `multimodal_stream` and `multimodal_tools` respectively. Original tool-result images additionally require `tool_images` and a declared tool mode. Gemini, Anthropic and OpenAI Responses can preserve the tool identity with the image. Chat Completions rejects that combination. These modes describe the tested adapter encoding. Validate each remote model and version independently. Per-turn generation returns text. Explicit TTS handles spoken output. The [graph editor](graph-workbench.md) exposes a separate Live entry with its own media grants and native audio responses. Fixed invitations use their approved wording.
+
+### Checking a model declaration
+
+Use an exact provider URL, protocol mode, model ID and a credential reference for the service you intend to call. A profile grants only its listed combinations. The adapter can still reject a combination that would lose a part or its tool identity. A deployment version identifies the complete configuration. The generation ID identifies a particular in-memory client and changes on restart. Profiles reused by multiple tasks share one client within the same snapshot.
+
+| Required behavior | Declaration | Local transport evidence |
+| --- | --- | --- |
+| Plain text response | `text` | [Web admission and restart](../../packages/alia-server/tests/server_runtime/deployment.rs) |
+| Stream of text events | `text_stream` | [Unicode and terminal-event checks](../../packages/alia-server/src/providers/llm/service/http_tests.rs) |
+| Native tool calls and correlated results | `text_tools` | [Tool continuation during publication](../../packages/alia-server/src/modules/interaction/integration_tests/receipt_publication.rs) |
+| Ordered text with images, video with sound, audio and documents | `multimodal` | [Separate and mixed attachment requests](../../packages/alia-server/tests/server_runtime/deployment.rs) |
+| Mixed input with text events or tool rounds | `multimodal_stream` or `multimodal_tools` for the required operation | [Stream admission](../../packages/alia-server/src/providers/llm/service/http_tests.rs) and [original parts on the second call](../../packages/alia-server/src/modules/interaction/integration_tests/receipt_publication.rs) |
+| Tool result carrying an image | `tool_images` in addition to a tool mode | [Tool image identity checks](../../packages/alia-server/src/providers/llm/service/http_tests.rs) |
+
+The Web client receives a committed response or a silent completion. Text events belong to streaming transports. An unresolved device action gets a local clarification without a model request, even with an attachment. The service caps output at 256 KiB of text and enforces the profile's token budget. Loopback tests exercise the production encoders with synthetic data. They establish neither remote model availability nor its ability to interpret the content.
+
+### Server Embedding
+
+Declare an OpenAI-compatible embedding profile with explicit dimensions, a fixed endpoint, model ID and `combinations = []`. Its request descriptor names the vector space. On a drained restart, descriptor registration and both SQL policy pins change together. Missing embeddings disable semantic work. Memory can continue using its canonical keyword path.
 
 ## Server TTS
 
@@ -438,7 +447,7 @@ Server TTS currently targets the GPT-SoVITS WebAPI. Provider endpoint and timeou
 settings live under:
 
 ```text
-config/server.d/providers/gpt_sovits.toml
+config/server.toml   [deployment.gpt_sovits]
 ```
 
 Voice profile and reference-audio parameters live under:
@@ -456,22 +465,7 @@ SoVITS weights. `reference_voice` maps to the remote `ref_audio_path`, and
 `style_prompt` maps to `prompt_text`. Record a trusted asset/version identity,
 not just a display model name.
 
-When the default voice has nonempty weight paths, Server initialization calls
-the service's `set_gpt_weights` / `set_sovits_weights` endpoints. Every configured
-switch must succeed. Failure is returned, and synthesis remains blocked while
-the remote state is unconfirmed, including a GPT success followed by a SoVITS
-failure or cancellation. Reapplying the weight settings retries the complete
-configured pair. Desired settings are retained on failure; they do not certify
-the remote state. Weight changes wait for the original audio streams to finish
-or be dropped, and new synthesis waits for the switch owner.
-
-With no weight paths, Alia uses a preloaded instance and reports Degraded with
-an unverified model identity. A successful switch acknowledges the requested
-paths; neither this acknowledgement nor HTTP health attests the remote model
-bytes or proves Juno acceptance. Use a dedicated instance when Alia owns weight
-switching, since another client can otherwise change its state independently.
-Initial software validation can save synthesized audio privately without
-playing it.
+Use a dedicated, preloaded GPT-SoVITS service. Alia does not switch its remote weights. Drain clients and stop the server before replacing that service. Check the remote weight identity independently.
 
 Easy-Turn, whisper.cpp and GPT-SoVITS adapters currently have no configurable
 API-key or arbitrary authorization-header support. Confirm any gateway's
@@ -485,28 +479,14 @@ Review the full effective configuration before any later model run:
 
 1. The selected base file and recursively sorted same-name `.d` fragments are
    merged first. See [Server loading order](../../packages/alia-server/docs/configuration.md#loading-order).
-2. `DATABASE_URL` and `ALIA_JWT_SECRET` override their fields. Provider API-key
-   variables only fill empty keys in the matching default provider IDs
-   `openai`, `anthropic` and `gemini`; they do not automatically fill custom IDs.
-3. Persisted `settings.toml` overrides registered settings, with module-specific
-   application timing. A provider can initialize from base configuration before
-   later runtime settings apply, including TTS weight-switch side effects.
-4. Committed SQL Context policy takes precedence over its old TOML projection;
-   embedding profile admission remains enforced. Settings are not a universal
-   replacement for startup configuration or policy authority.
+2. `DATABASE_URL` and `ALIA_JWT_SECRET` override their own fields. Model secrets are resolved only from named credential references.
+3. Persisted ordinary settings and SQL privacy policy operate independently from model publication. A settings patch cannot change the selected models.
 
 Do not archive raw API keys, full settings responses or private settings files.
 Record the configuration identity and credential source name/path without its
 value. Unconfirmed deployment values stay marked pending in the release record.
 
-Keep LLM `health_probe_enabled=false`. With a configured key, a disabled probe
-reports Degraded; an empty key reports Unhealthy. This is not an inference test,
-and the noop staging assertion that all modules are Healthy must not be copied
-into a real-model acceptance. GPT-SoVITS health also accepts HTTP 400 from
-`GET /tts`; it does not synthesize speech. Easy-Turn readiness/capabilities,
-Whisper health and remote model names likewise need separate real-output and
-loaded-model evidence. Preserve original request deadlines, concurrency and
-cleanup ownership instead of changing them to obtain a passing result.
+A health check does not establish model quality, vector provenance, audio content or tool compatibility. Use an isolated provider probe for each required combination.
 
 The two existing ignored targets `easy_turn_live` and `voice_stream_live` call
 real Easy-Turn. The latter constructs its response/output in a fixture; neither
@@ -527,7 +507,7 @@ config/server.d/policies/memory.toml
 ```
 
 Automatic memory capture is agent-policy driven by default. `capture_mode =
-"llm_selected"` asks the assistant-side LLM to extract only durable user facts,
+"llm_selected"` asks the explicitly bound memory capture model to extract only durable user facts,
 preferences, stable relationship context, goals, or habits before storing
 Alia `MemoryNode`s. External services do not decide what should be remembered.
 

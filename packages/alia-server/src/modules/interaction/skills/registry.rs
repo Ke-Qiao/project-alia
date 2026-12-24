@@ -552,8 +552,11 @@ impl SkillRegistry {
             let score = Self::calculate_match_score(intent, skill);
             if score >= self.min_confidence {
                 let dominated = match best {
-                    Some((_, best_score, best_prio)) => {
-                        score > best_score || (score == best_score && skill.priority > best_prio)
+                    Some((best_name, best_score, best_prio)) => {
+                        score > best_score
+                            || (score == best_score
+                                && (skill.priority > best_prio
+                                    || (skill.priority == best_prio && name.as_str() < best_name)))
                     }
                     None => true,
                 };
@@ -565,14 +568,14 @@ impl SkillRegistry {
 
         match best {
             Some((name, confidence, _)) => {
-                tracing::debug!(skill = %name, confidence, intent = %intent, "matched skill");
+                tracing::debug!(skill = %name, confidence, "matched skill");
                 Ok(Some(SkillMatch {
                     name: name.to_string(),
                     confidence,
                 }))
             }
             None => {
-                tracing::debug!(intent = %intent, "no skill matched");
+                tracing::debug!("no skill matched");
                 Ok(None)
             }
         }
@@ -734,6 +737,12 @@ pub fn builtin_skill_preferred_tools() -> &'static [(&'static str, &'static [&'s
     &[
         ("timer_alarm", &["schedule_task"]),
         ("weather_query", &["sensor_read"]),
+        #[cfg(feature = "channel-embedded")]
+        (
+            "device_status",
+            &["device_posture_read", "sensor_read", "sensor_list"],
+        ),
+        #[cfg(not(feature = "channel-embedded"))]
         ("device_status", &["sensor_read", "sensor_list"]),
         (
             "home_assistant_lights",
@@ -874,7 +883,7 @@ pub fn builtin_skill_seeds() -> Vec<skill::ActiveModel> {
             ])),
             source: Set("builtin".to_string()),
             prompt_template: Set(Some(
-                "You are in the Home Assistant lights skill context. Use home_assistant_list_lights to inspect available Home Assistant light entities and home_assistant_light_control to turn lights on or off. If the user says this light, that light, 这盏灯, or 刚才那盏灯 and recent context names exactly one light entity, use that entity; otherwise list lights or ask a short clarification. Do not claim a light state changed unless it came from a tool result.".into(),
+                "You are in the Home Assistant lights skill context. Use home_assistant_list_lights to inspect available Home Assistant light entities and home_assistant_light_control to turn lights on or off. Ask one short question if the target is unclear. Never list or control a device to guess which target the user meant. Do not claim a light state changed unless it came from a tool result.".into(),
             )),
             cacheable: Set(false),
             enabled: Set(true),

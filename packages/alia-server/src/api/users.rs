@@ -64,6 +64,7 @@ fn validate_role(role: &str) -> Result<String> {
     match role.trim() {
         ROLE_ADMIN => Ok(ROLE_ADMIN.to_string()),
         ROLE_USER => Ok(ROLE_USER.to_string()),
+        "maintainer" => Ok("maintainer".to_string()),
         _ => Err(AppError::Validation("invalid user role".into())),
     }
 }

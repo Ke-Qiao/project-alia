@@ -63,6 +63,43 @@ references.
 
 ## Adding a Sensor Module
 
+### Measured head posture
+
+The Device and Presence pages and Alia's `device_posture_read` capability use
+the same account-scoped query. The server resolves an embedded channel owned by
+the caller (administrators can select any channel), then calls the paired
+`EmbeddedSensor.ReadSensor` RPC for the device-local ID `head_posture`.
+The HTTP endpoint is `GET /api/v1/device/posture`. An optional `channel_id`
+selects between several accessible devices. The runtime can run with an empty
+registry. A future physical orientation driver can register a read-only provider.
+
+Its `SensorReading.value` carries one simultaneous measurement. For example,
+the following illustrative sample is in degrees.
+
+```json
+{"kind":"measured","pitch_deg":-4.5,"yaw_deg":11.0,"roll_deg":0.0}
+```
+
+Report calibrated head orientation relative to the neutral mount, with body axes
+forward, right and down. Use yaw–pitch–roll (Z–Y–X) order. Positive pitch raises
+the nose, positive yaw turns it to the device's right, and positive roll lowers
+the device's right side. Pitch spans −90° to +90°, yaw and roll −180° to +180°.
+Convert mounting and sensor-native coordinates in the provider. Send the
+physical acquisition time as Unix microseconds in `SensorReading.timestamp_us`
+and a quality value greater than zero and at most one. A driver returning its
+last known sample preserves that sample's original timestamp.
+
+The API labels samples over ten seconds old `stale`. A missing provider yields
+`sensor_missing`, a registered provider without a reading yields `no_sample`,
+and malformed angles, zero quality or a device clock over one second ahead yield
+`invalid_sample`. None of those three responses contains angles. Connection or
+pairing failure returns HTTP 503. This private measurement bypasses the shared
+environmental sensor history. Only physically measured data belongs in this
+provider. Plans, commanded servo angles and simulated neutral poses cannot
+establish a physical orientation.
+
+### General registration steps
+
 1. Implement `SensorProvider` in a module that owns the concrete sensor logic.
 2. Create a stable local sensor id.
 3. Register the provider with `ctx.sensors`.

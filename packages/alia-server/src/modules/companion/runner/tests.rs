@@ -17,27 +17,27 @@ use crate::{
         },
         platform::lifecycle::ModuleLifecycle,
     },
-    providers::{adapter::TtsAudioStream, tts::NoopTts},
+    providers::{adapter::TtsAudioStream, tts::DisabledTts},
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-struct CountedNoopTts(Arc<AtomicUsize>);
+struct CountedDisabledTts(Arc<AtomicUsize>);
 #[async_trait::async_trait]
-impl ModuleLifecycle for CountedNoopTts {
+impl ModuleLifecycle for CountedDisabledTts {
     fn name(&self) -> &'static str {
         "companion-unreached-tts"
     }
 }
 #[async_trait::async_trait]
-impl TtsAdapter for CountedNoopTts {
+impl TtsAdapter for CountedDisabledTts {
     async fn synthesize_request(
         &self,
         request: &TtsRequest,
         budget: ResponseAudioBudget,
     ) -> anyhow::Result<EncodedAudio> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        NoopTts.synthesize_request(request, budget).await
+        DisabledTts.synthesize_request(request, budget).await
     }
     async fn synthesize_stream_request(
         &self,
@@ -45,7 +45,7 @@ impl TtsAdapter for CountedNoopTts {
         budget: ResponseAudioBudget,
     ) -> anyhow::Result<TtsAudioStream> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        NoopTts.synthesize_stream_request(request, budget).await
+        DisabledTts.synthesize_stream_request(request, budget).await
     }
 }
 
@@ -68,7 +68,7 @@ fn runner(
         responses: Arc::new(ResponseCommitter::new(
             sea_orm::DatabaseConnection::Disconnected,
         )),
-        tts: Arc::new(CountedNoopTts(calls.clone())),
+        tts: Arc::new(CountedDisabledTts(calls.clone())),
     };
     (LiveRunner::new(live, voice, outputs, stop), calls)
 }

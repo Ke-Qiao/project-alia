@@ -1,7 +1,7 @@
 //! One managed attempt retains its immutable intent and original voice producer.
 //! Nothing in this runner reconstructs permission from an Existing receipt.
 use crate::modules::delivery::transport::{
-    AudioFormat, AudioPayload, AudioPayloadStream, DeliveryTarget,
+    AudioFormat, AudioPayload, AudioPayloadStream, AudioSource, DeliveryTarget,
 };
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -200,7 +200,11 @@ impl LiveRunner {
                                 },
                             )
                             .await;
-                            return RunOutcome::Failed("original_output");
+                            return if matches!(result, Ok(DeliveryStatus::Unknown)) {
+                                RunOutcome::Observed(DeliveryStatus::Unknown)
+                            } else {
+                                RunOutcome::Failed("original_output")
+                            };
                         }
                     }
                 }
@@ -304,6 +308,7 @@ impl LiveRunner {
                 .await?;
             Box::pin(stream.map(|chunk| {
                 chunk.map(|audio| AudioPayload {
+                    source: AudioSource::Tts,
                     data: audio.into_buffer(),
                     sample_rate: 24000,
                     channels: 1,
@@ -317,6 +322,7 @@ impl LiveRunner {
                 .synthesize_request(&request, budget)
                 .await?;
             Box::pin(futures::stream::iter([Ok(AudioPayload {
+                source: AudioSource::Tts,
                 data: audio.into_buffer(),
                 sample_rate: 24000,
                 channels: 1,
@@ -332,7 +338,7 @@ impl LiveRunner {
             .deliver_audio(AudioDelivery {
                 response_id: response.response_id,
                 output_key: INVITATION_MEDIA_KEY.into(),
-                content: json!({"text": literal}),
+                content: json!({"source":AudioSource::Tts, "text": literal}),
                 channel,
                 target: DeliveryTarget {
                     user_id: context.owner_id.to_string(),
@@ -342,6 +348,13 @@ impl LiveRunner {
                 cancel,
             })
             .await?;
+        tracing::debug!(
+            purpose="live_invitation", request_id=%context.request_id,
+            response_id=%response.response_id, delivery_id=%record.delivery_id,
+            original_generation=expected.generation_epoch, status=?record.status,
+            submitted_frames=?record.submitted_frames, presented_frames=?record.presented_frames,
+            "Companion invitation delivery"
+        );
         Ok(record.status)
     }
 

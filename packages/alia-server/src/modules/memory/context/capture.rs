@@ -82,7 +82,7 @@ impl ContextService {
         ids.dedup();
         let mut messages = Vec::new();
         for id in ids {
-            let row=tx.query_one(stmt("SELECT m.session_id,m.content,m.source_received_at,m.created_at FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE m.id=$1 AND m.user_id=$2 AND s.creator_id=$2 AND m.role='user' AND m.source_privacy_epoch=$3 AND m.source_received_at IS NOT NULL FOR SHARE OF m",vec![id.into(),snapshot.user_id.to_string().into(),snapshot.privacy_epoch.into()])).await?.ok_or_else(||ContextError::Revoked("capture user source is unavailable".into()))?;
+            let row=tx.query_one(stmt("SELECT m.session_id,m.content,m.has_media,m.source_received_at,m.created_at FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE m.id=$1 AND m.user_id=$2 AND s.creator_id=$2 AND m.persona_scope=conversation_persona_scope($2::text::uuid) AND m.role='user' AND m.source_privacy_epoch=$3 AND m.source_received_at IS NOT NULL FOR SHARE OF m",vec![id.into(),snapshot.user_id.to_string().into(),snapshot.privacy_epoch.into()])).await?.ok_or_else(||ContextError::Revoked("capture user source is unavailable".into()))?;
             let received =
                 row.try_get::<chrono::DateTime<chrono::Utc>>("", "source_received_at")?;
             // Ingress and DB timestamps may come from different clocks. The
@@ -112,6 +112,7 @@ impl ContextService {
                 row.try_get::<chrono::DateTime<chrono::Utc>>("", "created_at")?,
                 ContextHistoryMessage {
                     id,
+                    has_media: row.try_get("", "has_media")?,
                     message: ChatMessage::new("user", &content),
                 },
             ));

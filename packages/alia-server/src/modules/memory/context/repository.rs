@@ -4,6 +4,7 @@ use sea_orm::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 use super::*;
@@ -42,14 +43,7 @@ pub(crate) async fn lock_authority(
     source: &ContextSource,
     expected_policy: i64,
 ) -> ContextResult<PolicySnapshot> {
-    anyhow::ensure!(
-        !source.owner_id.is_nil()
-            && !source.request_id.is_nil()
-            && !source.channel_id.is_empty()
-            && source.channel_id.len() <= 256
-            && source.source_privacy_epoch >= 0,
-        "invalid context source"
-    );
+    validate_source_identity(source)?;
     let policy = policy::read(tx, "FOR SHARE").await?;
     let now = tx
         .query_one(stmt("SELECT clock_timestamp() AS now", vec![]))
@@ -87,8 +81,28 @@ pub(crate) async fn lock_authority(
             return Err(revoked("source conversation is unavailable for owner/channel"));
         }
     }
+    validate_source_stamp(tx, source).await?;
+    Ok(policy)
+}
+
+fn validate_source_identity(source: &ContextSource) -> ContextResult<()> {
+    anyhow::ensure!(
+        !source.owner_id.is_nil()
+            && !source.request_id.is_nil()
+            && !source.channel_id.is_empty()
+            && source.channel_id.len() <= 256
+            && source.source_privacy_epoch >= 0,
+        "invalid context source"
+    );
+    Ok(())
+}
+
+async fn validate_source_stamp(
+    tx: &DatabaseTransaction,
+    source: &ContextSource,
+) -> ContextResult<()> {
     if let Some(id) = source.source_event_id {
-        let row = tx.query_one(stmt("SELECT session_id,source_received_at,source_privacy_epoch FROM chat_messages WHERE id=$1 AND user_id=$2 AND role='user' FOR SHARE",vec![id.into(),source.owner_id.to_string().into()])).await?.ok_or_else(||revoked("original user source is missing"))?;
+        let row = tx.query_one(stmt("SELECT session_id,source_received_at,source_privacy_epoch FROM chat_messages WHERE id=$1 AND user_id=$2 AND role='user' AND persona_scope=conversation_persona_scope($2::text::uuid) FOR SHARE",vec![id.into(),source.owner_id.to_string().into()])).await?.ok_or_else(||revoked("original user source is missing"))?;
         if Some(row.try_get::<Uuid>("", "session_id")?) != source.conversation_id
             || row.try_get::<Option<i64>>("", "source_privacy_epoch")?
                 != Some(source.source_privacy_epoch)
@@ -100,7 +114,7 @@ pub(crate) async fn lock_authority(
             return Err(revoked("source stamp differs from the original message"));
         }
     }
-    Ok(policy)
+    Ok(())
 }
 
 pub(crate) async fn load(
@@ -187,6 +201,9 @@ pub(crate) async fn ensure_live(
     tx: &DatabaseTransaction,
     expiry: Option<DateTime<Utc>>,
 ) -> ContextResult<()> {
+    if expiry.is_none() {
+        return Ok(());
+    }
     let live = tx
         .query_one(stmt(
             "SELECT ($1::timestamptz IS NULL OR $1>clock_timestamp()) AS live",
@@ -244,6 +261,9 @@ fn evidence_key(value: &ContextEvidence) -> (u8, Uuid) {
     }
 }
 
+// Epoch equality is checked on every header. Channel is part of the session authority.
+pub(super) type LockedAuthorities = HashSet<(Uuid, Option<Uuid>, i64, String)>;
+
 pub(crate) async fn validate_evidence(
     tx: &DatabaseTransaction,
     lease: &ContextLease,
@@ -258,6 +278,7 @@ pub(crate) async fn validate_evidence(
             "companion evidence requires its dedicated invitation purpose",
         ));
     }
+    let mut authorities = LockedAuthorities::new();
     let mut refs = lease.dependencies.clone();
     refs.sort_by_key(evidence_key);
     for reference in &refs {
@@ -304,6 +325,7 @@ pub(crate) async fn validate_evidence(
                     *id,
                     *revision,
                     result_digest,
+                    &mut authorities,
                 ))
                 .await?;
             }
@@ -313,6 +335,7 @@ pub(crate) async fn validate_evidence(
                     lease,
                     *id,
                     content_digest,
+                    &mut authorities,
                 ))
                 .await?;
             }
@@ -329,7 +352,7 @@ pub(crate) async fn validate_evidence(
                 source_privacy_epoch,
                 content_digest,
             } => {
-                let row=tx.query_one(stmt("SELECT m.content FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE m.id=$1 AND s.creator_id=$2 AND m.user_id=$2 AND m.role='user' AND m.source_privacy_epoch=$3 AND m.source_received_at IS NOT NULL FOR SHARE OF m",vec![(*id).into(),owner.to_string().into(),(*source_privacy_epoch).into()])).await?.ok_or_else(||revoked("committed memory source fact changed"))?;
+                let row=tx.query_one(stmt("SELECT m.content FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE m.id=$1 AND s.creator_id=$2 AND m.user_id=$2 AND m.persona_scope=conversation_persona_scope($2::text::uuid) AND m.role='user' AND m.source_privacy_epoch=$3 AND m.source_received_at IS NOT NULL FOR SHARE OF m",vec![(*id).into(),owner.to_string().into(),(*source_privacy_epoch).into()])).await?.ok_or_else(||revoked("committed memory source fact changed"))?;
                 if digest(&json!(row.try_get::<String>("", "content")?))? != *content_digest {
                     return Err(revoked("committed memory source content changed"));
                 }
@@ -340,7 +363,7 @@ pub(crate) async fn validate_evidence(
                 source_privacy_epoch,
                 content_digest,
             } => {
-                let row=tx.query_one(stmt("SELECT m.content FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE m.id=$1 AND m.session_id=$2 AND s.creator_id=$3 AND m.user_id=$3 AND m.role='user' AND m.source_privacy_epoch=$4 AND m.source_received_at IS NOT NULL FOR SHARE OF m",vec![(*id).into(),(*session_id).into(),owner.to_string().into(),(*source_privacy_epoch).into()])).await?.ok_or_else(||revoked("user history source is missing"))?;
+                let row=tx.query_one(stmt("SELECT m.content FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE m.id=$1 AND m.session_id=$2 AND s.creator_id=$3 AND m.user_id=$3 AND m.persona_scope=conversation_persona_scope($3::text::uuid) AND m.role='user' AND m.source_privacy_epoch=$4 AND m.source_received_at IS NOT NULL FOR SHARE OF m",vec![(*id).into(),(*session_id).into(),owner.to_string().into(),(*source_privacy_epoch).into()])).await?.ok_or_else(||revoked("user history source is missing"))?;
                 if *source_privacy_epoch != lease.source.source_privacy_epoch
                     || digest(&json!(row.try_get::<String>("", "content")?))? != *content_digest
                 {
@@ -353,7 +376,7 @@ pub(crate) async fn validate_evidence(
                 context_id,
                 content_digest,
             } => {
-                let row=tx.query_one(stmt("SELECT m.content,r.final_content FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id JOIN delivery_responses r ON r.assistant_message_id=m.id WHERE m.id=$1 AND r.response_id=$2 AND r.context_id=$3 AND r.user_id=$4 AND s.creator_id=$5 AND r.conversation_id=m.session_id AND r.status='committed' AND m.role='assistant' FOR SHARE OF m",vec![(*id).into(),(*response_id).into(),(*context_id).into(),owner.into(),owner.to_string().into()])).await?.ok_or_else(||revoked("derived history source is unavailable"))?;
+                let row=tx.query_one(stmt("SELECT m.content,r.final_content FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id JOIN delivery_responses r ON r.assistant_message_id=m.id WHERE m.id=$1 AND r.response_id=$2 AND r.context_id=$3 AND r.user_id=$4 AND m.persona_scope=conversation_persona_scope($4) AND s.creator_id=$5 AND r.conversation_id=m.session_id AND r.status='committed' AND m.role='assistant' FOR SHARE OF m",vec![(*id).into(),(*response_id).into(),(*context_id).into(),owner.into(),owner.to_string().into()])).await?.ok_or_else(||revoked("derived history source is unavailable"))?;
                 let content: String = row.try_get("", "content")?;
                 if digest(&json!(content))? != *content_digest
                     || row
@@ -364,7 +387,8 @@ pub(crate) async fn validate_evidence(
                 {
                     return Err(revoked("derived history content changed"));
                 }
-                validate_parent_header(tx, lease, *context_id).await?;
+                validate_parent_header_inner(tx, lease, *context_id, false, &mut authorities)
+                    .await?;
             }
             ContextEvidence::Graph {
                 edge_id,
@@ -396,7 +420,8 @@ pub(crate) async fn validate_evidence(
                 {
                     return Err(revoked("cache version changed"));
                 }
-                validate_parent_header(tx, lease, *context_id).await?;
+                validate_parent_header_inner(tx, lease, *context_id, false, &mut authorities)
+                    .await?;
             }
             ContextEvidence::Execution {
                 effect_id,
@@ -415,32 +440,19 @@ pub(crate) async fn validate_evidence(
                     .as_str()
                     .and_then(|value| Uuid::parse_str(value).ok())
                     .ok_or_else(|| revoked("execution source context missing"))?;
-                validate_parent_header(tx, lease, parent).await?;
+                validate_parent_header_inner(tx, lease, parent, false, &mut authorities).await?;
             }
         }
     }
     Ok(())
 }
-pub(crate) async fn validate_parent_header(
-    tx: &DatabaseTransaction,
-    current: &ContextLease,
-    id: Uuid,
-) -> ContextResult<()> {
-    validate_parent_header_inner(tx, current, id, false).await
-}
-pub(crate) async fn validate_appraisal_parent_header(
-    tx: &DatabaseTransaction,
-    current: &ContextLease,
-    id: Uuid,
-) -> ContextResult<()> {
-    validate_parent_header_inner(tx, current, id, true).await
-}
-async fn validate_parent_header_inner(
+pub(super) async fn validate_parent_header_inner(
     tx: &DatabaseTransaction,
     current: &ContextLease,
     id: Uuid,
     appraisal: bool,
-) -> ContextResult<()> {
+    authorities: &mut LockedAuthorities,
+) -> ContextResult<ContextLease> {
     let parent = load(tx, current.source.owner_id, id).await?;
     if parent.policy_version != current.policy_version
         || parent.source.source_privacy_epoch != current.source.source_privacy_epoch
@@ -449,7 +461,20 @@ async fn validate_parent_header_inner(
     {
         return Err(revoked("derived context policy or epoch changed"));
     }
-    lock_authority(tx, &parent.source, parent.policy_version).await?;
+    let source = &parent.source;
+    let key = (
+        source.owner_id,
+        source.conversation_id,
+        parent.policy_version,
+        source.channel_id.clone(),
+    );
+    if authorities.insert(key) {
+        lock_authority(tx, source, parent.policy_version).await?;
+    } else {
+        // The locks cover the session, but each parent still has its own source stamp.
+        validate_source_identity(source)?;
+        validate_source_stamp(tx, source).await?;
+    }
     ensure_live(tx, parent.valid_until).await?;
     // Flattening is checked again, so a stored reference cannot lose its roots.
     if !parent
@@ -459,7 +484,7 @@ async fn validate_parent_header_inner(
     {
         return Err(revoked("derived context is missing canonical roots"));
     }
-    Ok(())
+    Ok(parent)
 }
 pub(crate) async fn persist(
     tx: &DatabaseTransaction,
@@ -517,7 +542,17 @@ pub(crate) async fn graph_projection(
     owner: Uuid,
     edge: Uuid,
 ) -> ContextResult<Option<(Value, Vec<ContextEvidence>, Option<DateTime<Utc>>)>> {
-    let row=tx.query_one(stmt("SELECT e.id,e.evidence_memory_id,e.source_revision,e.valid_to,src.id AS src_id,src.label AS source,src.node_type AS source_type,src.properties AS src_properties,dst.id AS dst_id,dst.label AS target,dst.node_type AS target_type,dst.properties AS dst_properties,e.relation,e.weight,e.confidence,m.expires_at FROM memory_live_edges e JOIN memory_nodes src ON src.id=e.src_node_id AND src.user_id=e.user_id AND src.tenant_id=e.tenant_id JOIN memory_nodes dst ON dst.id=e.dst_node_id AND dst.user_id=e.user_id AND dst.tenant_id=e.tenant_id JOIN memory_items m ON m.id=e.evidence_memory_id WHERE e.id=$1 AND e.user_id=$2 AND e.tenant_id=$3",vec![edge.into(),owner.into(),Uuid::nil().into()])).await?;
+    graph_projection_inner(tx, owner, edge, false).await
+}
+
+pub(super) async fn graph_projection_inner(
+    tx: &DatabaseTransaction,
+    owner: Uuid,
+    edge: Uuid,
+    for_recall: bool,
+) -> ContextResult<Option<(Value, Vec<ContextEvidence>, Option<DateTime<Utc>>)>> {
+    use crate::modules::memory::service::IN_RECALL_WINDOW;
+    let row=tx.query_one(stmt(&format!("SELECT e.id,e.evidence_memory_id,e.source_revision,e.valid_to,src.id AS src_id,src.label AS source,src.node_type AS source_type,src.properties AS src_properties,dst.id AS dst_id,dst.label AS target,dst.node_type AS target_type,dst.properties AS dst_properties,e.relation,e.weight,e.confidence,m.expires_at FROM memory_live_edges e JOIN memory_nodes src ON src.id=e.src_node_id AND src.user_id=e.user_id AND src.tenant_id=e.tenant_id JOIN memory_nodes dst ON dst.id=e.dst_node_id AND dst.user_id=e.user_id AND dst.tenant_id=e.tenant_id JOIN memory_items m ON m.id=e.evidence_memory_id WHERE e.id=$1 AND e.user_id=$2 AND m.persona_scope=conversation_persona_scope($2) AND e.tenant_id=$3 AND (NOT $4 OR {IN_RECALL_WINDOW})"),vec![edge.into(),owner.into(),Uuid::nil().into(),for_recall.into()])).await?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -531,7 +566,7 @@ pub(crate) async fn graph_projection(
     for properties in [&src, &dst] {
         if let Some(id) = properties.get("memory_id").and_then(Value::as_str) {
             let id = Uuid::parse_str(id)?;
-            let memory=tx.query_one(stmt("SELECT revision,expires_at FROM memory_items WHERE id=$1 AND user_id=$2 AND tenant_id=$3 AND status='active' AND NOT sensitive AND visibility<>'private_runtime' AND (expires_at IS NULL OR expires_at>clock_timestamp())",vec![id.into(),owner.into(),Uuid::nil().into()])).await?.ok_or_else(||revoked("graph endpoint memory is not live"))?;
+            let memory=tx.query_one(stmt(&format!("SELECT revision,expires_at FROM memory_items m WHERE id=$1 AND user_id=$2 AND m.persona_scope=conversation_persona_scope($2) AND tenant_id=$3 AND status='active' AND NOT sensitive AND visibility<>'private_runtime' AND (expires_at IS NULL OR expires_at>clock_timestamp()) AND (NOT $4 OR {IN_RECALL_WINDOW})"),vec![id.into(),owner.into(),Uuid::nil().into(),for_recall.into()])).await?.ok_or_else(||revoked("graph endpoint memory is not live"))?;
             merge(
                 &mut roots,
                 &[ContextEvidence::Memory {
@@ -624,7 +659,7 @@ pub(crate) async fn cache_projection(
     owner: Uuid,
     id: Uuid,
 ) -> ContextResult<Option<CacheProjection>> {
-    let row=tx.query_one(stmt("SELECT revision,context_id,scope,query_hash,query_text,response_text,content_digest,expires_at FROM llm_cache WHERE id=$1 AND user_id=$2 AND context_id IS NOT NULL AND expires_at>clock_timestamp() AND status='active' FOR SHARE",vec![id.into(),owner.into()])).await?;
+    let row=tx.query_one(stmt("SELECT revision,context_id,scope,query_hash,query_text,response_text,content_digest,expires_at FROM llm_cache WHERE id=$1 AND user_id=$2 AND persona_scope=conversation_persona_scope($2) AND context_id IS NOT NULL AND expires_at>clock_timestamp() AND status='active' FOR SHARE",vec![id.into(),owner.into()])).await?;
     row.map(|r| {
         let text: String = r.try_get("", "response_text")?;
         let content_digest = digest(&json!({"response_text":text}))?;

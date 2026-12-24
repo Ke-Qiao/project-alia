@@ -12,7 +12,7 @@ use crate::error::AppError;
 use crate::error::Result;
 use crate::state::AppState;
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct DeviceInfo {
     pub device_id: Option<String>,
     pub device_name: Option<String>,
@@ -22,7 +22,7 @@ pub struct DeviceInfo {
     pub bind_required: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct DeviceStatus {
     pub device_id: String,
     pub online: bool,
@@ -30,6 +30,8 @@ pub struct DeviceStatus {
     pub memory_percent: Option<f32>,
     pub temperature_c: Option<f32>,
 }
+
+use crate::channels::posture::{self, DevicePosture, read_posture};
 
 #[derive(Deserialize, Default)]
 struct DeviceQuery {
@@ -51,7 +53,7 @@ struct BindDeviceRequest {
     require_confirmation: bool,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 struct UnbindDeviceRequest {
     #[serde(default)]
     channel_id: Option<String>,
@@ -63,6 +65,12 @@ fn default_true() -> bool {
     true
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/device", tag = "device", operation_id = "get_bound_device",
+    security(("bearer" = [])),
+    params(("channel_id" = Option<String>, Query, description = "Select an accessible embedded channel")),
+    responses((status = 200, description = "Successful response", body = Option<DeviceInfo>))
+)]
 async fn get_device(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -111,6 +119,12 @@ async fn get_device(
     })))
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/device/status", tag = "device", operation_id = "get_bound_device_status",
+    security(("bearer" = [])),
+    params(("channel_id" = Option<String>, Query, description = "Select an accessible embedded channel")),
+    responses((status = 200, description = "Successful response", body = DeviceStatus))
+)]
 async fn get_device_status(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -143,6 +157,28 @@ async fn get_device_status(
         memory_percent: None,
         temperature_c: None,
     }))
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/device/posture", tag = "device", operation_id = "get_bound_device_posture",
+    security(("bearer" = [])),
+    params(("channel_id" = Option<String>, Query, description = "Select an accessible embedded channel")),
+    responses(
+        (status = 200, description = "Measured head pitch, yaw and roll in degrees with device sample time. Stale samples are labeled.", body = DevicePosture),
+        (status = 400, description = "Channel selection is ambiguous or invalid"),
+        (status = 401, description = "Login required"),
+        (status = 403, description = "Channel is owned by another account"),
+        (status = 404, description = "No accessible embedded channel"),
+        (status = 503, description = "Device posture cannot be read")
+    )
+)]
+async fn get_device_posture(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<DeviceQuery>,
+) -> Result<Json<DevicePosture>> {
+    let channel = resolve_embedded_channel(&state, &auth, query.channel_id.as_deref()).await?;
+    read_posture(channel.as_ref()).await.map(Json)
 }
 
 async fn bind_device(
@@ -187,6 +223,12 @@ async fn bind_device(
     }))
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/device/unbind", tag = "device", operation_id = "unbind_device",
+    security(("bearer" = [])),
+    request_body = UnbindDeviceRequest,
+    responses((status = 200, description = "Successful response", body = serde_json::Value))
+)]
 async fn unbind_device(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -287,48 +329,14 @@ async fn resolve_embedded_channel(
     auth: &AuthUser,
     channel_id: Option<&str>,
 ) -> Result<Arc<dyn ChannelAdapter>> {
-    let permitted = |channel: &Arc<dyn ChannelAdapter>| {
-        auth.is_admin() || channel.owner_user_id() == Some(auth.id)
-    };
-    if let Some(channel_id) = channel_id {
-        let channel = state
-            .channels
-            .get(channel_id)
-            .await
-            .ok_or_else(|| AppError::NotFound(format!("channel '{channel_id}' not found")))?;
-        if channel.channel_type() != "embedded" {
-            return Err(AppError::Validation(format!(
-                "channel '{channel_id}' is not an embedded channel"
-            )));
-        }
-        if !permitted(&channel) {
-            return Err(AppError::Forbidden);
-        }
-        return Ok(channel);
-    }
-
-    let channels = state
-        .channels
-        .list()
-        .await
-        .into_iter()
-        .filter(|channel| channel.channel_type() == "embedded" && permitted(channel))
-        .collect::<Vec<_>>();
-    match channels.as_slice() {
-        [] => Err(AppError::NotFound(
-            "no accessible embedded channel registered".into(),
-        )),
-        [channel] => Ok(channel.clone()),
-        _ => Err(AppError::Validation(
-            "multiple accessible embedded channels; specify channel_id".into(),
-        )),
-    }
+    posture::resolve_embedded_channel(&state.channels, auth.id, auth.is_admin(), channel_id).await
 }
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/device", get(get_device))
         .route("/device/status", get(get_device_status))
+        .route("/device/posture", get(get_device_posture))
         .route("/device/bind", post(bind_device))
         .route("/device/unbind", post(unbind_device))
         .route(

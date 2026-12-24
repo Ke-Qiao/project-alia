@@ -469,6 +469,43 @@ impl PlaybackSession {
             Some(binding),
         )
     }
+    /// Consume the exact muted Start without opening a native submission.
+    /// A delayed retry after unmute cannot resurrect the refused playback.
+    pub(crate) fn reject_muted(
+        &self,
+        binding: &alia_core::output_control::OutputBinding,
+        identity: PlaybackIdentity,
+    ) -> Result<PlaybackProgress> {
+        let mut state = self.lock()?;
+        let active = state
+            .as_mut()
+            .context("no locally activated voice session")?;
+        ensure!(
+            !self.shutdown.is_cancelled()
+                && !active.retired
+                && identity.is_valid()
+                && active.scope == identity.scope
+                && identity.playback_sequence > active.highest_sequence
+                && active
+                    .registration
+                    .as_ref()
+                    .is_some_and(|r| r.binding == *binding),
+            "stale muted playback"
+        );
+        active.highest_sequence = identity.playback_sequence;
+        Ok(PlaybackProgress {
+            identity,
+            receipt_sequence: 1,
+            accepted_source_frames: 0,
+            submitted_source_frames: None,
+            presented_source_frames: None,
+            end_accepted: false,
+            backend: None,
+            observation_end: Some(ObservationEnd::Rejected {
+                reason: "local playback muted".into(),
+            }),
+        })
+    }
     fn begin_local(
         &self,
         scope: &VoiceScope,

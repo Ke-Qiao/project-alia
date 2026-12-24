@@ -152,6 +152,13 @@ pub(crate) async fn extract_memories_from_recent_conversation(
         });
     };
 
+    let Some(llm) = llm else {
+        return Ok(MemoryMaintenanceStats {
+            summary: "Extraction skipped: LLM is unavailable.".to_string(),
+            model_used: memory.name().to_string(),
+            ..MemoryMaintenanceStats::default()
+        });
+    };
     let mut context = memory.write_snapshot(user.user_id).await?;
     context.origin = MemoryWriteOrigin::Automatic;
     if !validate_insight_read_policy(db, &context).await? {
@@ -170,13 +177,6 @@ pub(crate) async fn extract_memories_from_recent_conversation(
         });
     }
 
-    let Some(llm) = llm else {
-        return Ok(MemoryMaintenanceStats {
-            summary: "Extraction skipped: LLM is unavailable.".to_string(),
-            model_used: memory.name().to_string(),
-            ..MemoryMaintenanceStats::default()
-        });
-    };
     let mut stats = MemoryMaintenanceStats {
         model_used: join_model_labels(&[memory.name().to_string(), llm.name().to_string()]),
         ..MemoryMaintenanceStats::default()
@@ -688,7 +688,7 @@ async fn load_recent_messages(
         return Ok(Vec::new());
     };
     let mut rows = db.query_all(Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres,
-        "SELECT m.id,m.content,m.user_id FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE s.id=$1 AND s.creator_id=$2 AND m.user_id=$2 AND m.role='user' AND m.source_received_at IS NOT NULL AND m.source_privacy_epoch=$3 ORDER BY m.created_at DESC,m.id DESC LIMIT $4",
+        "SELECT m.id,m.content,m.user_id FROM chat_messages m JOIN chat_sessions s ON s.id=m.session_id WHERE s.id=$1 AND s.creator_id=$2 AND m.user_id=$2 AND m.role='user' AND m.persona_scope=conversation_persona_scope($2::text::uuid) AND m.source_received_at IS NOT NULL AND m.source_privacy_epoch=$3 ORDER BY m.created_at DESC,m.id DESC LIMIT $4",
         vec![session_id.into(),user.user_id.to_string().into(),context.privacy_epoch.into(),(limit.clamp(1,100) as i64).into()])).await?;
     rows.reverse();
     let mut messages = Vec::with_capacity(rows.len());

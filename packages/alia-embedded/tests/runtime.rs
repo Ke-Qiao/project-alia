@@ -200,6 +200,37 @@ fn config(dir: &tempfile::TempDir) -> EmbeddedConfig {
 }
 
 #[tokio::test]
+async fn p4_06_live_startup_defers_microphone_and_never_arms_remote_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Observed::default());
+    let mut cfg = config(&dir);
+    cfg.speech.trigger = alia_embedded::config::SpeechTrigger::LiveManual;
+    cfg.modules.vad = "silero".into();
+    cfg.modules.wakeword = "sherpa_onnx".into();
+    let mut microphone = Probe::new("mic", &seen);
+    // Opening the microphone would fail startup. The continuous positive
+    // control is microphone_start_and_service_setup_errors_are_not_degraded_success.
+    microphone.fail_capture = true;
+    let node = EmbeddedBuilder::from_config(cfg)
+        .await
+        .unwrap()
+        .with_audio_capture(microphone)
+        .build()
+        .await
+        .unwrap();
+    let speech = &node.registry.speech_pipeline;
+    assert_eq!(node.registry.vad.name(), "noop_vad");
+    assert_eq!(node.registry.wakeword.name(), "noop_wakeword");
+    assert!(!speech.capture_control().inspect().unwrap().available);
+    assert!(
+        speech.open_live().await.is_err(),
+        "unbound devices cannot open Live"
+    );
+    node.shutdown().await.unwrap();
+    assert!(!seen.worker_running.load(Ordering::Acquire));
+}
+
+#[tokio::test]
 async fn r1_initialization_rejects_implicit_or_incompatible_startup_before_devices() {
     let dir = tempfile::tempdir().unwrap();
     let seen = Arc::new(Observed::default());

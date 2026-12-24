@@ -31,6 +31,19 @@ export type AuthResponse = {
     user: UserInfo;
 };
 
+export type AuthorizationFinish = {
+    browser_key: string;
+    receipt: string;
+};
+
+export type AuthorizationStart = {
+    authorization_url: string;
+    /**
+     * Proof held by the tab that initiated this flow.
+     */
+    browser_key: string;
+};
+
 export type BudgetSnapshot = {
     admitted_today: number;
     as_of: string;
@@ -116,6 +129,20 @@ export type CompanionPolicy = {
     require_response_before_next: boolean;
 };
 
+export type CompiledGraph = {
+    budget: number;
+    digest: string;
+    mode: string;
+    profile: string;
+    scope: Array<string>;
+    /**
+     * Host operation -> stable path within the graph, including nested groups.
+     */
+    steps: {
+        [key: string]: string;
+    };
+};
+
 export type Completion = {
     receipt: unknown;
     status: 'succeeded';
@@ -141,6 +168,10 @@ export type Conversation = {
     id: string;
     title: string;
     updated_at: string;
+};
+
+export type CreateConversationRequest = {
+    title?: string | null;
 };
 
 export type DecisionInput = {
@@ -227,6 +258,82 @@ export type DeliveryRecord = {
 
 export type DeliveryStatus = 'pending' | 'sending' | 'observing' | 'submitted' | 'completed' | 'cancelled' | 'failed' | 'unknown';
 
+export type DeploymentConfig = {
+    cache_review?: string | null;
+    conversation: string;
+    easy_turn?: EasyTurnSection;
+    embedding?: string | null;
+    gpt_sovits?: GptSovitsProviderSection;
+    insights?: string | null;
+    live?: null | LiveConfig;
+    maintenance?: string | null;
+    memory_capture?: string | null;
+    profiles: {
+        [key: string]: LlmProfileSection;
+    };
+    providers: {
+        [key: string]: LlmProviderProfileSection;
+    };
+    stt?: string | null;
+    tts?: string | null;
+    version: number;
+    whisper_cpp?: WhisperCppProviderSection;
+};
+
+export type DeploymentStatus = {
+    active_version?: number | null;
+    committed_version?: number | null;
+    deployment?: null | DeploymentConfig;
+    generation?: string | null;
+    last_failure?: string | null;
+};
+
+export type DeviceInfo = {
+    bind_required?: boolean | null;
+    device_id?: string | null;
+    device_name?: string | null;
+    endpoint?: string | null;
+    provisioning_mode?: boolean | null;
+    status: string;
+};
+
+export type DevicePosture = {
+    sample?: null | PostureSample;
+    status: PostureStatus;
+};
+
+export type DeviceStatus = {
+    cpu_percent?: number | null;
+    device_id: string;
+    memory_percent?: number | null;
+    online: boolean;
+    temperature_c?: number | null;
+};
+
+export type Diagnostic = {
+    actual: string;
+    code: string;
+    expected: string;
+    fix: string;
+    path: string;
+    port: string;
+};
+
+export type EasyTurnSection = {
+    enabled?: boolean;
+    endpoint?: string;
+    max_concurrency?: number;
+    timeout_ms?: number;
+};
+
+export type Edge = {
+    from: string;
+    id: string;
+    input: string;
+    out: string;
+    to: string;
+};
+
 export type EffectKey = {
     invocation_key: string;
     request_id: string;
@@ -276,6 +383,21 @@ export type EffectRecord = {
 
 export type EffectStatus = 'proposed' | 'approved' | 'dispatched' | 'succeeded' | 'failed' | 'unknown' | 'cancelled';
 
+export type EffectivePersona = {
+    behavior_guidelines?: string | null;
+    display_name: string;
+    fallback: boolean;
+    follows_latest: boolean;
+    greeting?: string | null;
+    has_overrides: boolean;
+    name: string;
+    persona_id: string;
+    personality_traits: unknown;
+    version: number;
+    version_id: string;
+    voice_config: unknown;
+};
+
 export type ErrorCode = 'AUTH_INVALID_CREDENTIALS' | 'AUTH_FORBIDDEN' | 'NOT_FOUND' | 'VALIDATION_ERROR' | 'VERSION_CONFLICT' | 'ALREADY_EXISTS' | 'SERVICE_UNAVAILABLE' | 'RATE_LIMITED' | 'INTERNAL_DB_ERROR' | 'INTERNAL_GRPC_ERROR' | 'AI_SERVICE_ERROR' | 'INTERNAL_ERROR';
 
 export type ErrorDetail = {
@@ -320,7 +442,6 @@ export type ExecutionErrorResponse = {
 };
 
 export type ExpressionTrace = {
-    sentence_expression_llm?: Array<unknown>;
     session_id?: string | null;
     source_events?: Array<ExpressionTraceEventSummary>;
     tts_provider_adjustments?: Array<unknown>;
@@ -336,6 +457,108 @@ export type ExpressionTraceEventSummary = {
     summary?: string | null;
 };
 
+export type GptSovitsProviderSection = {
+    endpoint?: string;
+    max_fragment_interval?: number;
+    max_pitch_shift_semitones?: number;
+    max_repetition_penalty?: number;
+    max_speed_factor?: number;
+    max_temperature?: number;
+    max_top_p?: number;
+    min_fragment_interval?: number;
+    min_repetition_penalty?: number;
+    min_speed_factor?: number;
+    min_temperature?: number;
+    min_top_p?: number;
+    request_timeout_sec?: number;
+    sample_rate_pitch_fallback_enabled?: boolean;
+    stream_idle_timeout_sec?: number;
+};
+
+export type GraphDefinition = {
+    budget: number;
+    confirmed: boolean;
+    edges: Array<Edge>;
+    entry: string;
+    groups: Array<Group>;
+    nodes: Array<Node>;
+    result: string;
+};
+
+export type GraphEvent = {
+    at: string;
+    edges: Array<string>;
+    elapsed_ms?: number | null;
+    input_tokens?: number | null;
+    output_tokens?: number | null;
+    path?: string | null;
+    phase: string;
+    reason?: string | null;
+    sequence: number;
+    source_ordinal?: number | null;
+};
+
+export type GraphReplay = {
+    completed?: number | null;
+    dispatched?: number | null;
+    events: Array<GraphEvent>;
+    generation: string;
+    graph: TraceGraph;
+    model_requests?: number | null;
+    presented_frames?: number | null;
+    submitted_frames?: number | null;
+    version: number;
+};
+
+export type GraphTurn = {
+    at: string;
+    session_id: string;
+    turn_id: string;
+    version: number;
+};
+
+/**
+ * Everything needed to reopen one published graph without consulting the current catalog.
+ * On admission the plan is independently compiled and checked, never trusted from storage.
+ */
+export type GraphVersion = {
+    /**
+     * Confirmation of lossy conversion is specific to its destination.
+     */
+    conversion_destination?: string | null;
+    graph: GraphDefinition;
+    layout: Layout;
+    plan: CompiledGraph;
+    version: number;
+};
+
+export type GraphWorkspace = {
+    active: GraphVersion;
+    catalog: Array<NodeSpec>;
+    diagnostics: Array<Diagnostic>;
+    graph: GraphDefinition;
+    history: Array<GraphVersion>;
+    layout: Layout;
+    live?: null | GraphVersion;
+    plan?: null | CompiledGraph;
+    preview_digest?: string | null;
+    profiles: Array<string>;
+    revision: number;
+    templates: {
+        [key: string]: GraphDefinition;
+    };
+    version: number;
+};
+
+/**
+ * A subgraph is a region in the same graph, never a callable copy. Edges
+ * crossing its boundary define its interface with the same IDs on both sides.
+ */
+export type Group = {
+    id: string;
+    members: Array<string>;
+};
+
 export type HealthResponse = {
     modules: {
         [key: string]: ModuleStatus;
@@ -344,10 +567,133 @@ export type HealthResponse = {
     version: string;
 };
 
+export type HistoryPart = {
+    text: string;
+    type: 'text';
+} | {
+    available: boolean;
+    derived: boolean;
+    media_id: string;
+    mime_type: string;
+    type: 'image';
+} | {
+    audio_track: number;
+    available: boolean;
+    derived: boolean;
+    end_ms?: number | null;
+    media_id: string;
+    mime_type: string;
+    start_ms?: number | null;
+    type: 'video';
+} | {
+    available: boolean;
+    derived: boolean;
+    end_ms?: number | null;
+    media_id: string;
+    mime_type: string;
+    start_ms?: number | null;
+    type: 'audio';
+} | {
+    available: boolean;
+    derived: boolean;
+    end_page?: number | null;
+    media_id: string;
+    mime_type: string;
+    start_page?: number | null;
+    type: 'document';
+};
+
+export type Impact = {
+    detail: string;
+    item: string;
+    status: string;
+};
+
 export type IngestRequest = {
     quality?: number;
     sensor_id: string;
     value: unknown;
+};
+
+export type InputPart = {
+    text: string;
+    type: 'text';
+} | {
+    audio_track?: number | null;
+    end_ms?: number | null;
+    end_page?: number | null;
+    media_id: string;
+    sheet?: string | null;
+    start_ms?: number | null;
+    start_page?: number | null;
+    type: 'media';
+};
+
+export type Layout = {
+    collapsed: Array<string>;
+    notes: {
+        [key: string]: string;
+    };
+    positions: {
+        [key: string]: Position;
+    };
+    zoom: number;
+};
+
+export type LiveConfig = {
+    /**
+     * Verified on this endpoint and model together. No translation or automatic VAD.
+     */
+    combination: string;
+    model: string;
+    provider: string;
+    tools?: boolean;
+};
+
+export type LlmProfileKind = 'chat' | 'embedding';
+
+export type LlmProfileSection = {
+    combinations?: Array<string>;
+    dimensions?: number | null;
+    kind?: LlmProfileKind;
+    model: string;
+    provider: string;
+    provider_specific?: {
+        [key: string]: unknown;
+    };
+    request?: LlmRequestOptionsSection;
+};
+
+export type LlmProviderProfileSection = {
+    api_family?: 'chat_completions' | 'responses';
+    base_url: string;
+    credential_env: string;
+    health_probe_enabled?: boolean;
+    type: 'openai';
+} | {
+    base_url: string;
+    credential_env: string;
+    health_probe_enabled?: boolean;
+    type: 'anthropic';
+    version?: string;
+} | {
+    base_url: string;
+    credential_env: string;
+    health_probe_enabled?: boolean;
+    type: 'gemini';
+};
+
+export type LlmRequestOptionsSection = {
+    frequency_penalty?: number | null;
+    json_mode?: boolean;
+    json_schema?: unknown;
+    json_schema_name?: string | null;
+    max_output_tokens?: number;
+    presence_penalty?: number | null;
+    stop_sequences?: Array<string>;
+    temperature?: number;
+    tool_choice?: string | null;
+    top_p?: number | null;
 };
 
 export type LoginRequest = {
@@ -359,12 +705,122 @@ export type LogoutResult = {
     success: boolean;
 };
 
-export type Message = {
+export type McpStatus = {
+    can_manage: boolean;
+    can_reauthorize: boolean;
+    catalog: Array<McpToolSummary>;
+    description?: string | null;
+    display_name: string;
+    epoch?: string | null;
+    error?: string | null;
+    id: string;
+    require_confirmation: boolean;
+    required_role?: string | null;
+    state: string;
+    state_since: string;
+    tools: number;
+    usable_tools: number;
+};
+
+export type McpToolSummary = {
+    description: string;
+    name: string;
+    title: string;
+};
+
+export type MemoryCaptureMode = 'none' | 'explicit_tool_only' | 'llm_selected';
+
+export type MemoryExport = {
+    memories: Array<MemoryNode>;
+    suppressed: Array<SuppressedMemory>;
+};
+
+export type MemoryInfo = {
+    affect_tags: Array<string>;
+    confidence: number;
     content: string;
+    evidence_summary?: string | null;
+    id: string;
+    importance: number;
+    kind: string;
+    memory_layer: string;
+    metadata: unknown;
+    node_type: string;
+    salience: number;
+    scope: string;
+    sensitive: boolean;
+    status: string;
+    topic_tags: Array<string>;
+    visibility: string;
+};
+
+export type MemoryNode = {
+    affect_tags?: Array<string>;
+    confidence?: number;
+    content: string;
+    evidence?: unknown;
+    expires_at?: string | null;
+    id?: string | null;
+    importance: number;
+    kind?: string;
+    memory_layer: string;
+    metadata: unknown;
+    node_type: string;
+    revision?: number;
+    salience?: number;
+    scope?: string;
+    sensitive?: boolean;
+    source_event_ids?: Array<string>;
+    status?: string;
+    summary?: string | null;
+    superseded_by?: string | null;
+    topic_tags?: Array<string>;
+    visibility?: string;
+};
+
+export type MemoryPrivacyResponse = {
+    automatic_capture_enabled: boolean;
+    capture_mode: MemoryCaptureMode;
+    enabled: boolean;
+    explicit_memory_enabled: boolean;
+    paused_until?: string | null;
+    sensitive_auto_capture_allowed: boolean;
+    sensitive_direct_entry_allowed: boolean;
+    supported_capture_modes: Array<MemoryCaptureMode>;
+};
+
+export type MemoryPrivacyUpdateRequest = {
+    automatic_capture_enabled?: boolean | null;
+    capture_mode?: null | MemoryCaptureMode;
+    clear_pause?: boolean | null;
+    enabled?: boolean | null;
+    pause_days?: number | null;
+};
+
+export type Message = {
     created_at: string;
     id: string;
+    parts: Array<HistoryPart>;
+    /**
+     * The Web client intent, scoped to owner and conversation.
+     */
+    request_id?: string | null;
     role: string;
+    /**
+     * The persisted user message that caused the assistant reply.
+     */
+    source_event_id?: string | null;
+    /**
+     * The server turn used to correlate events and effects.
+     */
+    turn_id?: string | null;
     user_id?: string | null;
+};
+
+export type ModuleSettingsApplyReport = {
+    applied: Array<string>;
+    error?: string | null;
+    module: string;
 };
 
 export type ModuleStatus = {
@@ -385,6 +841,24 @@ export type MotionDeliveryRecord = {
     response_id: string;
     status: string;
     unknown_reason?: string | null;
+};
+
+export type Node = {
+    id: string;
+    kind: string;
+    /**
+     * A deployment reference. Absent on a request model means conversation.
+     */
+    profile?: string | null;
+    scope: Array<string>;
+};
+
+export type NodeSpec = {
+    accepts_profile: boolean;
+    kind: string;
+    label: string;
+    ports: Array<PortSpec>;
+    scope_options: Array<string>;
 };
 
 export type OpportunitySnapshot = {
@@ -414,6 +888,61 @@ export type OutputCapability = 'unavailable' | 'follow_up_voice';
 
 export type OwnerAssurance = 'unknown' | 'bound_owner';
 
+export type PersonaCatalog = {
+    example_question: string;
+    versions: Array<PersonaVersionInfo>;
+};
+
+export type PersonaDraftFields = {
+    example?: string;
+    greeting?: string;
+    guidance?: string;
+    name: string;
+    summary?: string;
+    voice?: string;
+};
+
+export type PersonaDraftInfo = {
+    base_version_id?: string | null;
+    fields: PersonaDraftFields;
+    id: string;
+};
+
+export type PersonaInfo = {
+    behavior_guidelines?: string | null;
+    created_at: string;
+    description?: string | null;
+    display_name: string;
+    greeting?: string | null;
+    id: string;
+    is_system: boolean;
+    latest_version: number;
+    name: string;
+    personality_traits: unknown;
+    sort_order: number;
+    updated_at: string;
+    voice_config: unknown;
+};
+
+export type PersonaPublication = {
+    current?: null | PersonaVersionInfo;
+    published: PersonaVersionInfo;
+};
+
+export type PersonaVersionInfo = {
+    change_note?: string | null;
+    example?: string | null;
+    fields: PersonaDraftFields;
+    id: string;
+    persona_id: string;
+    published_at: string;
+    published_by?: string | null;
+    version: number;
+    visibility: string;
+};
+
+export type PersonaVisibility = 'all' | 'staff';
+
 export type PolicyRequest = {
     /**
      * Positive revision returned by GET; retries retain this original revision and policy.
@@ -428,6 +957,62 @@ export type PolicyRequest = {
 export type PolicySnapshot = {
     policy: CompanionPolicy;
     revision: number;
+};
+
+export type PortSpec = {
+    data_type: string;
+    direction: string;
+    id: string;
+    kind: string;
+    limits: string;
+    many: boolean;
+    required: boolean;
+};
+
+export type Position = {
+    x: number;
+    y: number;
+};
+
+/**
+ * Angles from one physical head sensor sample in degrees.
+ */
+export type PostureSample = {
+    age_ms: number;
+    pitch: number;
+    quality: number;
+    roll: number;
+    sampled_at: string;
+    sensor_id: string;
+    yaw: number;
+};
+
+export type PostureStatus = 'fresh' | 'stale' | 'no_sample' | 'sensor_missing' | 'invalid_sample';
+
+export type PreviewGraph = {
+    expected_revision: number;
+    expected_version: number;
+    rollback_version?: number | null;
+};
+
+export type PublishDeployment = {
+    /**
+     * The complete deployment object from the base configuration, with version incremented by one.
+     */
+    deployment: DeploymentConfig;
+    expected_version: number;
+};
+
+export type PublishGraph = {
+    expected_revision: number;
+    expected_version: number;
+    preview_digest: string;
+    rollback_version?: number | null;
+};
+
+export type PublishPersonaDraft = {
+    change_note?: string | null;
+    visibility: PersonaVisibility;
 };
 
 export type RefreshRequest = {
@@ -447,6 +1032,23 @@ export type RegisterSensorRequest = {
     source: string;
     unit?: string;
     value_type?: string;
+};
+
+export type ReplaceGraph = {
+    expected_version: number;
+    graph: GraphDefinition;
+    selected: Array<string>;
+    target: string;
+};
+
+export type Replacement = {
+    diagnostics: Array<Diagnostic>;
+    graph?: null | GraphDefinition;
+    impacts: Array<Impact>;
+    /**
+     * The proposed boundary edges. Match to the source graph by edge ID.
+     */
+    mapping: Array<Edge>;
 };
 
 export type ResponseKey = {
@@ -475,6 +1077,30 @@ export type ResponseRecord = {
 };
 
 export type ResponseStatus = 'pending' | 'committed' | 'interrupted' | 'discarded';
+
+export type SaveGraph = {
+    expected_revision: number;
+    expected_version: number;
+    graph: GraphDefinition;
+    layout: Layout;
+};
+
+export type SavePersonaDraft = {
+    base_version_id?: string | null;
+    fields: PersonaDraftFields;
+};
+
+export type SendConversationMessageRequest = {
+    /**
+     * Ordered, nonempty input. Attachments alone are valid. Text totals at most
+     * 16,000 characters, including newlines between parts.
+     */
+    parts: Array<InputPart>;
+    /**
+     * Reuse this UUID only when retrying the same intent in the same conversation.
+     */
+    request_id: string;
+};
 
 /**
  * Metadata describing a registered sensor.
@@ -555,6 +1181,59 @@ export type SensorSummary = {
     unit: string;
 };
 
+/**
+ * A single setting value with metadata.
+ */
+export type SettingEntry = {
+    schema?: null | SettingSchema;
+    value: unknown;
+};
+
+/**
+ * Schema metadata for a setting, used by the frontend to render forms.
+ */
+export type SettingSchema = {
+    /**
+     * Default value
+     */
+    default?: unknown;
+    /**
+     * Longer description
+     */
+    description?: string | null;
+    /**
+     * Human-readable label
+     */
+    label: string;
+    /**
+     * Allowed values for "select" type
+     */
+    options?: Array<string> | null;
+    /**
+     * Whether this setting requires a restart to take effect
+     */
+    requires_restart?: boolean;
+    /**
+     * Whether the value should be masked in UI (passwords, keys)
+     */
+    secret?: boolean;
+    /**
+     * Value type hint: "string", "number", "bool", "select", "secret"
+     */
+    type: string;
+};
+
+export type SettingsUpdateResponse = {
+    applied: Array<string>;
+    changed: Array<string>;
+    context_policy_version: number;
+    errors: Array<string>;
+    ignored_runtime: Array<string>;
+    module_reports: Array<ModuleSettingsApplyReport>;
+    requires_restart: Array<string>;
+    success: boolean;
+};
+
 export type ShadowDecision = {
     decision: DecisionRecord;
     input: DecisionInput;
@@ -603,6 +1282,11 @@ export type SkillResponse = {
     updated_at: string;
 };
 
+export type SuppressedMemory = {
+    memory_id: string;
+    reason: string;
+};
+
 export type TextChunkRecord = {
     sequence: number;
     text: string;
@@ -620,6 +1304,36 @@ export type TextDeliveryState = {
 export type TokenResponse = {
     access_token: string;
     refresh_token: string;
+};
+
+/**
+ * Function definition plus host policy. There is only one copy of the schema.
+ */
+export type ToolDefinition = ToolFunctionDefinition & {
+    require_confirmation: boolean;
+    required_role?: string | null;
+    routing_hints?: Array<string>;
+    source: string;
+};
+
+/**
+ * Framework-neutral function signature shared across runners and catalogs.
+ */
+export type ToolFunctionDefinition = {
+    description: string;
+    name: string;
+    parameters: unknown;
+};
+
+export type TraceGraph = {
+    digest: string;
+    edges: Array<Edge>;
+    entry: string;
+    mode: string;
+    result: string;
+    steps: {
+        [key: string]: string;
+    };
 };
 
 export type TurnDetectionModel = {
@@ -647,10 +1361,27 @@ export type TurnDetectionResponse = {
 
 export type TurnDetectionState = 'complete' | 'incomplete' | 'backchannel' | 'wait';
 
+export type UnbindDeviceRequest = {
+    channel_id?: string | null;
+    server_id?: string | null;
+};
+
+export type UpdateMemoryRequest = {
+    content?: string | null;
+    importance?: number | null;
+    metadata?: unknown;
+};
+
 export type UpdateUserRequest = {
     name?: string | null;
     role?: string | null;
     status?: string | null;
+};
+
+export type UploadedMedia = {
+    media_id: string;
+    mime_type: string;
+    size: number;
 };
 
 export type UserInfo = {
@@ -659,6 +1390,16 @@ export type UserInfo = {
     name: string;
     role: string;
     status: string;
+};
+
+export type UserOverrideRequest = {
+    behavior_guidelines?: string | null;
+    greeting?: string | null;
+    persona_id?: string | null;
+    personality_traits?: unknown;
+    version?: number | null;
+    version_id?: string | null;
+    voice_config?: unknown;
 };
 
 export type UserResponse = {
@@ -670,6 +1411,12 @@ export type UserResponse = {
     role: string;
     status: string;
     updated_at: string;
+};
+
+export type WhisperCppProviderSection = {
+    endpoint?: string;
+    model?: string;
+    request_timeout_sec?: number;
 };
 
 export type LoginData = {
@@ -815,6 +1562,10 @@ export type RegisterErrors = {
      * Invalid email, name or password: JSON error; malformed JSON or body read failure: plain text
      */
     400: ErrorResponse;
+    /**
+     * Installation has not been claimed locally
+     */
+    403: ErrorResponse;
     /**
      * Email already registered
      */
@@ -1075,6 +1826,51 @@ export type ListConversationsResponses = {
 
 export type ListConversationsResponse = ListConversationsResponses[keyof ListConversationsResponses];
 
+export type CreateConversationData = {
+    body: CreateConversationRequest;
+    path?: never;
+    query?: never;
+    url: '/api/v1/conversations';
+};
+
+export type CreateConversationErrors = {
+    /**
+     * Title is empty or too long
+     */
+    400: ErrorResponse;
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Expected application/json
+     */
+    415: string;
+    /**
+     * Invalid body fields
+     */
+    422: string;
+    /**
+     * Conversation database failure
+     */
+    500: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type CreateConversationError = CreateConversationErrors[keyof CreateConversationErrors];
+
+export type CreateConversationResponses = {
+    /**
+     * Created a private web conversation for the authenticated user
+     */
+    201: Conversation;
+};
+
+export type CreateConversationResponse = CreateConversationResponses[keyof CreateConversationResponses];
+
 export type DeleteConversationData = {
     body?: never;
     path: {
@@ -1185,9 +1981,17 @@ export type ListConversationEventsData = {
     };
     query?: {
         /**
-         * Maximum records to return; zero is accepted. The endpoint clamps larger values.
+         * Defaults to 1000 and clamps to 5000.
          */
         limit?: number;
+        /**
+         * Select the newest records, returned in chronological order.
+         */
+        tail?: boolean;
+        /**
+         * Fetch the preceding page, excluding this message or event UUID from the same thread.
+         */
+        before?: string;
     };
     url: '/api/v1/conversations/{id}/events';
 };
@@ -1286,6 +2090,146 @@ export type ListConversationExpressionTracesResponses = {
 
 export type ListConversationExpressionTracesResponse = ListConversationExpressionTracesResponses[keyof ListConversationExpressionTracesResponses];
 
+export type UploadMediaData = {
+    body: Blob | File;
+    path: {
+        id: string;
+    };
+    query?: {
+        /**
+         * Allow owner preview only. Forbids sending this object to any model.
+         */
+        preview_only?: boolean;
+        /**
+         * Explicitly allow reuse in later model context in this thread.
+         */
+        history?: boolean;
+    };
+    url: '/api/v1/conversations/{id}/media';
+};
+
+export type UploadMediaErrors = {
+    /**
+     * Invalid file, permissions or framing
+     */
+    400: ErrorResponse;
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Upload not permitted
+     */
+    403: ErrorResponse;
+    /**
+     * Conversation unavailable
+     */
+    404: ErrorResponse;
+    /**
+     * File exceeds 2,359,296 bytes
+     */
+    413: unknown;
+    /**
+     * Storage or concurrent upload limit
+     */
+    429: ErrorResponse;
+    /**
+     * Model binding unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type UploadMediaError = UploadMediaErrors[keyof UploadMediaErrors];
+
+export type UploadMediaResponses = {
+    /**
+     * Verified immutable file, valid for 15 minutes
+     */
+    201: UploadedMedia;
+};
+
+export type UploadMediaResponse = UploadMediaResponses[keyof UploadMediaResponses];
+
+export type RevokeMediaData = {
+    body?: never;
+    path: {
+        id: string;
+        media_id: string;
+    };
+    query?: never;
+    url: '/api/v1/conversations/{id}/media/{media_id}';
+};
+
+export type RevokeMediaErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Not owner
+     */
+    403: ErrorResponse;
+    /**
+     * Conversation unavailable
+     */
+    404: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type RevokeMediaError = RevokeMediaErrors[keyof RevokeMediaErrors];
+
+export type RevokeMediaResponses = {
+    /**
+     * Reference unavailable
+     */
+    204: void;
+};
+
+export type RevokeMediaResponse = RevokeMediaResponses[keyof RevokeMediaResponses];
+
+export type PreviewMediaData = {
+    body?: never;
+    path: {
+        id: string;
+        media_id: string;
+    };
+    query?: never;
+    url: '/api/v1/conversations/{id}/media/{media_id}';
+};
+
+export type PreviewMediaErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Preview not permitted
+     */
+    403: ErrorResponse;
+    /**
+     * Conversation unavailable
+     */
+    404: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type PreviewMediaError = PreviewMediaErrors[keyof PreviewMediaErrors];
+
+export type PreviewMediaResponses = {
+    /**
+     * Original file for the owner
+     */
+    200: Blob | File;
+};
+
+export type PreviewMediaResponse = PreviewMediaResponses[keyof PreviewMediaResponses];
+
 export type ListConversationMessagesData = {
     body?: never;
     path: {
@@ -1296,9 +2240,17 @@ export type ListConversationMessagesData = {
     };
     query?: {
         /**
-         * Maximum records to return; zero is accepted. The endpoint clamps larger values.
+         * Defaults to 1000 and clamps to 5000.
          */
         limit?: number;
+        /**
+         * Select the newest records, returned in chronological order.
+         */
+        tail?: boolean;
+        /**
+         * Fetch the preceding page, excluding this message or event UUID from the same thread.
+         */
+        before?: string;
     };
     url: '/api/v1/conversations/{id}/messages';
 };
@@ -1340,6 +2292,76 @@ export type ListConversationMessagesResponses = {
 };
 
 export type ListConversationMessagesResponse = ListConversationMessagesResponses[keyof ListConversationMessagesResponses];
+
+export type SendConversationMessageData = {
+    body: SendConversationMessageRequest;
+    path: {
+        /**
+         * Owned web conversation
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/conversations/{id}/messages';
+};
+
+export type SendConversationMessageErrors = {
+    /**
+     * Invalid parts, request ID or channel
+     */
+    400: ErrorResponse;
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Only the owner may send messages
+     */
+    403: ErrorResponse;
+    /**
+     * Conversation or previously committed message was removed
+     */
+    404: ErrorResponse;
+    /**
+     * Request ID already admitted without a committed reply or reused with different parts
+     */
+    409: ErrorResponse;
+    /**
+     * Request exceeds 4 MiB
+     */
+    413: string;
+    /**
+     * Expected application/json
+     */
+    415: string;
+    /**
+     * Invalid body fields
+     */
+    422: string;
+    /**
+     * Conversation database failure
+     */
+    500: ErrorResponse;
+    /**
+     * Interaction service busy, stopped, or could not commit a reply; refresh history before retrying
+     */
+    503: ErrorResponse;
+};
+
+export type SendConversationMessageError = SendConversationMessageErrors[keyof SendConversationMessageErrors];
+
+export type SendConversationMessageResponses = {
+    /**
+     * The assistant reply is committed to this conversation. Repeating a completed request returns the same message.
+     */
+    200: Message;
+    /**
+     * Turn completed silently without an assistant message
+     */
+    204: void;
+};
+
+export type SendConversationMessageResponse = SendConversationMessageResponses[keyof SendConversationMessageResponses];
 
 export type GetDeliveryData = {
     body?: never;
@@ -1436,6 +2458,198 @@ export type ListDeliveryTextChunksResponses = {
 };
 
 export type ListDeliveryTextChunksResponse = ListDeliveryTextChunksResponses[keyof ListDeliveryTextChunksResponses];
+
+export type GetDeploymentData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/deployment';
+};
+
+export type GetDeploymentErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    403: ErrorResponse;
+    503: ErrorResponse;
+};
+
+export type GetDeploymentError = GetDeploymentErrors[keyof GetDeploymentErrors];
+
+export type GetDeploymentResponses = {
+    200: DeploymentStatus;
+};
+
+export type GetDeploymentResponse = GetDeploymentResponses[keyof GetDeploymentResponses];
+
+export type PublishDeploymentData = {
+    body: PublishDeployment;
+    path?: never;
+    query?: never;
+    url: '/api/v1/deployment';
+};
+
+export type PublishDeploymentErrors = {
+    400: ErrorResponse;
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    403: ErrorResponse;
+    409: ErrorResponse;
+    422: string;
+    503: ErrorResponse;
+};
+
+export type PublishDeploymentError = PublishDeploymentErrors[keyof PublishDeploymentErrors];
+
+export type PublishDeploymentResponses = {
+    200: DeploymentStatus;
+};
+
+export type PublishDeploymentResponse = PublishDeploymentResponses[keyof PublishDeploymentResponses];
+
+export type GetBoundDeviceData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Select an accessible embedded channel
+         */
+        channel_id?: string;
+    };
+    url: '/api/v1/device';
+};
+
+export type GetBoundDeviceErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type GetBoundDeviceError = GetBoundDeviceErrors[keyof GetBoundDeviceErrors];
+
+export type GetBoundDeviceResponses = {
+    /**
+     * Successful response
+     */
+    200: null | DeviceInfo;
+};
+
+export type GetBoundDeviceResponse = GetBoundDeviceResponses[keyof GetBoundDeviceResponses];
+
+export type GetBoundDevicePostureData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Select an accessible embedded channel
+         */
+        channel_id?: string;
+    };
+    url: '/api/v1/device/posture';
+};
+
+export type GetBoundDevicePostureErrors = {
+    /**
+     * Channel selection is ambiguous or invalid
+     */
+    400: unknown;
+    /**
+     * Login required
+     */
+    401: ErrorResponse;
+    /**
+     * Channel is owned by another account
+     */
+    403: unknown;
+    /**
+     * No accessible embedded channel
+     */
+    404: unknown;
+    /**
+     * Device posture cannot be read
+     */
+    503: ErrorResponse;
+};
+
+export type GetBoundDevicePostureError = GetBoundDevicePostureErrors[keyof GetBoundDevicePostureErrors];
+
+export type GetBoundDevicePostureResponses = {
+    /**
+     * Measured head pitch, yaw and roll in degrees with device sample time. Stale samples are labeled.
+     */
+    200: DevicePosture;
+};
+
+export type GetBoundDevicePostureResponse = GetBoundDevicePostureResponses[keyof GetBoundDevicePostureResponses];
+
+export type GetBoundDeviceStatusData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Select an accessible embedded channel
+         */
+        channel_id?: string;
+    };
+    url: '/api/v1/device/status';
+};
+
+export type GetBoundDeviceStatusErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type GetBoundDeviceStatusError = GetBoundDeviceStatusErrors[keyof GetBoundDeviceStatusErrors];
+
+export type GetBoundDeviceStatusResponses = {
+    /**
+     * Successful response
+     */
+    200: DeviceStatus;
+};
+
+export type GetBoundDeviceStatusResponse = GetBoundDeviceStatusResponses[keyof GetBoundDeviceStatusResponses];
+
+export type UnbindDeviceData = {
+    body: UnbindDeviceRequest;
+    path?: never;
+    query?: never;
+    url: '/api/v1/device/unbind';
+};
+
+export type UnbindDeviceErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type UnbindDeviceError = UnbindDeviceErrors[keyof UnbindDeviceErrors];
+
+export type UnbindDeviceResponses = {
+    /**
+     * Successful response
+     */
+    200: unknown;
+};
 
 export type ListEffectsData = {
     body?: never;
@@ -1697,6 +2911,356 @@ export type GetEmbodimentOperationResponses = {
     200: unknown;
 };
 
+export type GetGraphsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/graphs';
+};
+
+export type GetGraphsErrors = {
+    401: ErrorResponse;
+    403: ErrorResponse;
+    503: ErrorResponse;
+};
+
+export type GetGraphsError = GetGraphsErrors[keyof GetGraphsErrors];
+
+export type GetGraphsResponses = {
+    200: GraphWorkspace;
+};
+
+export type GetGraphsResponse = GetGraphsResponses[keyof GetGraphsResponses];
+
+export type SaveGraphData = {
+    body: SaveGraph;
+    path?: never;
+    query?: never;
+    url: '/api/v1/graphs';
+};
+
+export type SaveGraphErrors = {
+    400: ErrorResponse;
+    401: ErrorResponse;
+    403: ErrorResponse;
+    409: ErrorResponse;
+    503: ErrorResponse;
+};
+
+export type SaveGraphError = SaveGraphErrors[keyof SaveGraphErrors];
+
+export type SaveGraphResponses = {
+    200: GraphWorkspace;
+};
+
+export type SaveGraphResponse = SaveGraphResponses[keyof SaveGraphResponses];
+
+export type PreviewGraphData = {
+    body: PreviewGraph;
+    path?: never;
+    query?: never;
+    url: '/api/v1/graphs/preview';
+};
+
+export type PreviewGraphErrors = {
+    400: ErrorResponse;
+    401: ErrorResponse;
+    403: ErrorResponse;
+    409: ErrorResponse;
+    503: ErrorResponse;
+};
+
+export type PreviewGraphError = PreviewGraphErrors[keyof PreviewGraphErrors];
+
+export type PreviewGraphResponses = {
+    200: GraphWorkspace;
+};
+
+export type PreviewGraphResponse = PreviewGraphResponses[keyof PreviewGraphResponses];
+
+export type PublishGraphData = {
+    body: PublishGraph;
+    path?: never;
+    query?: never;
+    url: '/api/v1/graphs/publish';
+};
+
+export type PublishGraphErrors = {
+    400: ErrorResponse;
+    401: ErrorResponse;
+    403: ErrorResponse;
+    409: ErrorResponse;
+    503: ErrorResponse;
+};
+
+export type PublishGraphError = PublishGraphErrors[keyof PublishGraphErrors];
+
+export type PublishGraphResponses = {
+    200: GraphWorkspace;
+};
+
+export type PublishGraphResponse = PublishGraphResponses[keyof PublishGraphResponses];
+
+export type ReplaceGraphData = {
+    body: ReplaceGraph;
+    path?: never;
+    query?: never;
+    url: '/api/v1/graphs/replace';
+};
+
+export type ReplaceGraphErrors = {
+    400: ErrorResponse;
+    401: ErrorResponse;
+    403: ErrorResponse;
+    409: ErrorResponse;
+    503: ErrorResponse;
+};
+
+export type ReplaceGraphError = ReplaceGraphErrors[keyof ReplaceGraphErrors];
+
+export type ReplaceGraphResponses = {
+    200: Replacement;
+};
+
+export type ReplaceGraphResponse = ReplaceGraphResponses[keyof ReplaceGraphResponses];
+
+export type ListGraphTurnsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/graphs/turns';
+};
+
+export type ListGraphTurnsErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    403: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type ListGraphTurnsError = ListGraphTurnsErrors[keyof ListGraphTurnsErrors];
+
+export type ListGraphTurnsResponses = {
+    200: Array<GraphTurn>;
+};
+
+export type ListGraphTurnsResponse = ListGraphTurnsResponses[keyof ListGraphTurnsResponses];
+
+export type GetGraphReplayData = {
+    body?: never;
+    path: {
+        session: string;
+        turn: string;
+    };
+    query?: never;
+    url: '/api/v1/graphs/turns/{session}/{turn}';
+};
+
+export type GetGraphReplayErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    403: ErrorResponse;
+    404: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type GetGraphReplayError = GetGraphReplayErrors[keyof GetGraphReplayErrors];
+
+export type GetGraphReplayResponses = {
+    200: GraphReplay;
+};
+
+export type GetGraphReplayResponse = GetGraphReplayResponses[keyof GetGraphReplayResponses];
+
+export type ListMemoriesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        layer?: string;
+        limit?: number;
+    };
+    url: '/api/v1/memories';
+};
+
+export type ListMemoriesErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type ListMemoriesError = ListMemoriesErrors[keyof ListMemoriesErrors];
+
+export type ListMemoriesResponses = {
+    /**
+     * Successful response
+     */
+    200: Array<MemoryInfo>;
+};
+
+export type ListMemoriesResponse = ListMemoriesResponses[keyof ListMemoriesResponses];
+
+export type ExportMemoriesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/memories/export';
+};
+
+export type ExportMemoriesErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type ExportMemoriesError = ExportMemoriesErrors[keyof ExportMemoriesErrors];
+
+export type ExportMemoriesResponses = {
+    /**
+     * Successful response
+     */
+    200: MemoryExport;
+};
+
+export type ExportMemoriesResponse = ExportMemoriesResponses[keyof ExportMemoriesResponses];
+
+export type GetMemoryPrivacyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/memories/privacy';
+};
+
+export type GetMemoryPrivacyErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type GetMemoryPrivacyError = GetMemoryPrivacyErrors[keyof GetMemoryPrivacyErrors];
+
+export type GetMemoryPrivacyResponses = {
+    /**
+     * Successful response
+     */
+    200: MemoryPrivacyResponse;
+};
+
+export type GetMemoryPrivacyResponse = GetMemoryPrivacyResponses[keyof GetMemoryPrivacyResponses];
+
+export type UpdateMemoryPrivacyData = {
+    body: MemoryPrivacyUpdateRequest;
+    path?: never;
+    query?: never;
+    url: '/api/v1/memories/privacy';
+};
+
+export type UpdateMemoryPrivacyErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type UpdateMemoryPrivacyError = UpdateMemoryPrivacyErrors[keyof UpdateMemoryPrivacyErrors];
+
+export type UpdateMemoryPrivacyResponses = {
+    /**
+     * Successful response
+     */
+    200: MemoryPrivacyResponse;
+};
+
+export type UpdateMemoryPrivacyResponse = UpdateMemoryPrivacyResponses[keyof UpdateMemoryPrivacyResponses];
+
+export type DeleteMemoryData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/memories/{id}';
+};
+
+export type DeleteMemoryErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type DeleteMemoryError = DeleteMemoryErrors[keyof DeleteMemoryErrors];
+
+export type DeleteMemoryResponses = {
+    /**
+     * Successful response
+     */
+    200: unknown;
+};
+
+export type UpdateMemoryData = {
+    body: UpdateMemoryRequest;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/memories/{id}';
+};
+
+export type UpdateMemoryErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type UpdateMemoryError = UpdateMemoryErrors[keyof UpdateMemoryErrors];
+
+export type UpdateMemoryResponses = {
+    /**
+     * Successful response
+     */
+    200: MemoryInfo;
+};
+
+export type UpdateMemoryResponse = UpdateMemoryResponses[keyof UpdateMemoryResponses];
+
 export type GetMotionDeliveryData = {
     body?: never;
     path: {
@@ -1739,6 +3303,284 @@ export type GetMotionDeliveryResponses = {
 };
 
 export type GetMotionDeliveryResponse = GetMotionDeliveryResponses[keyof GetMotionDeliveryResponses];
+
+export type ListPersonasData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/personas';
+};
+
+export type ListPersonasErrors = {
+    /**
+     * Authentication required
+     */
+    401: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type ListPersonasError = ListPersonasErrors[keyof ListPersonasErrors];
+
+export type ListPersonasResponses = {
+    200: Array<PersonaInfo>;
+};
+
+export type ListPersonasResponse = ListPersonasResponses[keyof ListPersonasResponses];
+
+export type ListPersonaDraftsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/personas/drafts';
+};
+
+export type ListPersonaDraftsErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type ListPersonaDraftsError = ListPersonaDraftsErrors[keyof ListPersonaDraftsErrors];
+
+export type ListPersonaDraftsResponses = {
+    200: Array<PersonaDraftInfo>;
+};
+
+export type ListPersonaDraftsResponse = ListPersonaDraftsResponses[keyof ListPersonaDraftsResponses];
+
+export type SavePersonaDraftData = {
+    body: SavePersonaDraft;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/personas/drafts/{id}';
+};
+
+export type SavePersonaDraftErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Staff required
+     */
+    403: unknown;
+    /**
+     * Unavailable draft or base version
+     */
+    404: unknown;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type SavePersonaDraftError = SavePersonaDraftErrors[keyof SavePersonaDraftErrors];
+
+export type SavePersonaDraftResponses = {
+    200: PersonaDraftInfo;
+};
+
+export type SavePersonaDraftResponse = SavePersonaDraftResponses[keyof SavePersonaDraftResponses];
+
+export type PublishPersonaDraftData = {
+    body: PublishPersonaDraft;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/personas/drafts/{id}/publish';
+};
+
+export type PublishPersonaDraftErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Staff required
+     */
+    403: unknown;
+    /**
+     * Unavailable draft
+     */
+    404: unknown;
+    /**
+     * A newer version was already published
+     */
+    409: unknown;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type PublishPersonaDraftError = PublishPersonaDraftErrors[keyof PublishPersonaDraftErrors];
+
+export type PublishPersonaDraftResponses = {
+    200: PersonaPublication;
+};
+
+export type PublishPersonaDraftResponse = PublishPersonaDraftResponses[keyof PublishPersonaDraftResponses];
+
+export type GetMyPersonaData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/personas/me';
+};
+
+export type GetMyPersonaErrors = {
+    /**
+     * Authentication required
+     */
+    401: ErrorResponse;
+    /**
+     * No enabled persona available
+     */
+    404: unknown;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type GetMyPersonaError = GetMyPersonaErrors[keyof GetMyPersonaErrors];
+
+export type GetMyPersonaResponses = {
+    200: EffectivePersona;
+};
+
+export type GetMyPersonaResponse = GetMyPersonaResponses[keyof GetMyPersonaResponses];
+
+export type UpdateMyPersonaData = {
+    body: UserOverrideRequest;
+    path?: never;
+    query?: never;
+    url: '/api/v1/personas/me';
+};
+
+export type UpdateMyPersonaErrors = {
+    /**
+     * Authentication required
+     */
+    401: ErrorResponse;
+    /**
+     * No enabled persona available
+     */
+    404: unknown;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type UpdateMyPersonaError = UpdateMyPersonaErrors[keyof UpdateMyPersonaErrors];
+
+export type UpdateMyPersonaResponses = {
+    200: EffectivePersona;
+};
+
+export type UpdateMyPersonaResponse = UpdateMyPersonaResponses[keyof UpdateMyPersonaResponses];
+
+export type GetPersonaCatalogData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/personas/versions';
+};
+
+export type GetPersonaCatalogErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type GetPersonaCatalogError = GetPersonaCatalogErrors[keyof GetPersonaCatalogErrors];
+
+export type GetPersonaCatalogResponses = {
+    200: PersonaCatalog;
+};
+
+export type GetPersonaCatalogResponse = GetPersonaCatalogResponses[keyof GetPersonaCatalogResponses];
+
+export type GetPersonaData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/personas/{id}';
+};
+
+export type GetPersonaErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Unavailable persona
+     */
+    404: unknown;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type GetPersonaError = GetPersonaErrors[keyof GetPersonaErrors];
+
+export type GetPersonaResponses = {
+    200: PersonaInfo;
+};
+
+export type GetPersonaResponse = GetPersonaResponses[keyof GetPersonaResponses];
+
+export type ListPersonaVersionsData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/personas/{id}/versions';
+};
+
+export type ListPersonaVersionsErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * No visible published versions
+     */
+    404: unknown;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type ListPersonaVersionsError = ListPersonaVersionsErrors[keyof ListPersonaVersionsErrors];
+
+export type ListPersonaVersionsResponses = {
+    200: Array<PersonaVersionInfo>;
+};
+
+export type ListPersonaVersionsResponse = ListPersonaVersionsResponses[keyof ListPersonaVersionsResponses];
 
 export type GetResponseData = {
     body?: never;
@@ -2210,6 +4052,103 @@ export type GetSensorLatestResponses = {
 
 export type GetSensorLatestResponse = GetSensorLatestResponses[keyof GetSensorLatestResponses];
 
+export type ListInstanceSettingsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Optional namespace prefix filter (e.g. "core.ai", "plugin.zigbee")
+         */
+        prefix?: string;
+    };
+    url: '/api/v1/settings';
+};
+
+export type ListInstanceSettingsErrors = {
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Administrator role required
+     */
+    403: ErrorResponse;
+    /**
+     * Settings read failed
+     */
+    500: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type ListInstanceSettingsError = ListInstanceSettingsErrors[keyof ListInstanceSettingsErrors];
+
+export type ListInstanceSettingsResponses = {
+    /**
+     * Instance settings matching the optional prefix; ETag carries the context policy version
+     */
+    200: {
+        [key: string]: SettingEntry;
+    };
+};
+
+export type ListInstanceSettingsResponse = ListInstanceSettingsResponses[keyof ListInstanceSettingsResponses];
+
+export type UpdateInstanceSettingsData = {
+    body: {
+        [key: string]: unknown;
+    };
+    headers?: {
+        /**
+         * Context policy version when modifying policy-owned settings
+         */
+        'If-Match'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings';
+};
+
+export type UpdateInstanceSettingsErrors = {
+    /**
+     * Invalid setting or revision
+     */
+    400: ErrorResponse;
+    /**
+     * Missing or invalid token, or inactive account
+     */
+    401: ErrorResponse;
+    /**
+     * Administrator role required
+     */
+    403: ErrorResponse;
+    /**
+     * Context policy version changed
+     */
+    409: ErrorResponse;
+    /**
+     * Settings update failed
+     */
+    500: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type UpdateInstanceSettingsError = UpdateInstanceSettingsErrors[keyof UpdateInstanceSettingsErrors];
+
+export type UpdateInstanceSettingsResponses = {
+    /**
+     * Read success and errors to confirm persistence; requires_restart lists deferred keys
+     */
+    200: SettingsUpdateResponse;
+};
+
+export type UpdateInstanceSettingsResponse = UpdateInstanceSettingsResponses[keyof UpdateInstanceSettingsResponses];
+
 export type ListSkillsData = {
     body?: never;
     path?: never;
@@ -2277,6 +4216,32 @@ export type GetSkillResponses = {
 
 export type GetSkillResponse = GetSkillResponses[keyof GetSkillResponses];
 
+export type ListToolsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/tools';
+};
+
+export type ListToolsErrors = {
+    /**
+     * Authentication required
+     */
+    401: ErrorResponse;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type ListToolsError = ListToolsErrors[keyof ListToolsErrors];
+
+export type ListToolsResponses = {
+    200: Array<ToolDefinition>;
+};
+
+export type ListToolsResponse = ListToolsResponses[keyof ListToolsResponses];
+
 export type ExecuteToolData = {
     body: ExecuteToolRequest;
     path?: never;
@@ -2321,6 +4286,173 @@ export type ExecuteToolResponses = {
 };
 
 export type ExecuteToolResponse = ExecuteToolResponses[keyof ExecuteToolResponses];
+
+export type ListMcpData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/tools/mcp/services';
+};
+
+export type ListMcpErrors = {
+    /**
+     * Authentication required
+     */
+    401: ErrorResponse;
+    /**
+     * Unavailable to this account
+     */
+    403: unknown;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type ListMcpError = ListMcpErrors[keyof ListMcpErrors];
+
+export type ListMcpResponses = {
+    200: Array<McpStatus>;
+};
+
+export type ListMcpResponse = ListMcpResponses[keyof ListMcpResponses];
+
+export type StartMcpAuthorizationData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/tools/mcp/services/{id}/authorization';
+};
+
+export type StartMcpAuthorizationErrors = {
+    401: ErrorResponse;
+    403: unknown;
+    409: unknown;
+    503: ErrorResponse;
+};
+
+export type StartMcpAuthorizationError = StartMcpAuthorizationErrors[keyof StartMcpAuthorizationErrors];
+
+export type StartMcpAuthorizationResponses = {
+    200: AuthorizationStart;
+};
+
+export type StartMcpAuthorizationResponse = StartMcpAuthorizationResponses[keyof StartMcpAuthorizationResponses];
+
+export type FinishMcpAuthorizationData = {
+    body: AuthorizationFinish;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/tools/mcp/services/{id}/authorization/finish';
+};
+
+export type FinishMcpAuthorizationErrors = {
+    401: ErrorResponse;
+    403: unknown;
+    409: unknown;
+    503: ErrorResponse;
+};
+
+export type FinishMcpAuthorizationError = FinishMcpAuthorizationErrors[keyof FinishMcpAuthorizationErrors];
+
+export type FinishMcpAuthorizationResponses = {
+    204: void;
+};
+
+export type FinishMcpAuthorizationResponse = FinishMcpAuthorizationResponses[keyof FinishMcpAuthorizationResponses];
+
+export type RestartMcpData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/tools/mcp/services/{id}/restart';
+};
+
+export type RestartMcpErrors = {
+    401: ErrorResponse;
+    403: unknown;
+    409: unknown;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type RestartMcpError = RestartMcpErrors[keyof RestartMcpErrors];
+
+export type RestartMcpResponses = {
+    200: McpStatus;
+};
+
+export type RestartMcpResponse = RestartMcpResponses[keyof RestartMcpResponses];
+
+export type StopMcpData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/tools/mcp/services/{id}/stop';
+};
+
+export type StopMcpErrors = {
+    401: ErrorResponse;
+    403: unknown;
+    409: unknown;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type StopMcpError = StopMcpErrors[keyof StopMcpErrors];
+
+export type StopMcpResponses = {
+    200: McpStatus;
+};
+
+export type StopMcpResponse = StopMcpResponses[keyof StopMcpResponses];
+
+export type GetToolData = {
+    body?: never;
+    path: {
+        /**
+         * Registered tool name
+         */
+        name: string;
+    };
+    query?: never;
+    url: '/api/v1/tools/{name}';
+};
+
+export type GetToolErrors = {
+    /**
+     * Authentication required
+     */
+    401: ErrorResponse;
+    /**
+     * Tool unavailable to the current member
+     */
+    404: unknown;
+    /**
+     * Account verification temporarily unavailable
+     */
+    503: ErrorResponse;
+};
+
+export type GetToolError = GetToolErrors[keyof GetToolErrors];
+
+export type GetToolResponses = {
+    200: ToolDefinition;
+};
+
+export type GetToolResponse = GetToolResponses[keyof GetToolResponses];
 
 export type ListUsersData = {
     body?: never;

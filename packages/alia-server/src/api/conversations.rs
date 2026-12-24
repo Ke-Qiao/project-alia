@@ -1,7 +1,15 @@
+mod upload;
+pub use upload::*;
+mod write;
+pub use write::*;
+
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, QuerySelect, Statement,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
@@ -10,7 +18,17 @@ use crate::auth::AuthUser;
 use crate::entity::{chat_message, chat_session, conversation_event};
 use crate::error::{AppError, ErrorResponse, Result};
 use crate::expression::{ExpressionTrace, ExpressionTraceEvent, expression_traces_from_events};
+use crate::media::HistoryPart;
 use crate::state::AppState;
+
+fn media_target(state: &AppState) -> Option<String> {
+    state
+        .modules
+        .deployment
+        .snapshot()
+        .ok()
+        .map(|snapshot| crate::media::target(&snapshot.conversation))
+}
 
 #[derive(Serialize, ToSchema)]
 pub struct Conversation {
@@ -26,8 +44,17 @@ pub struct Conversation {
 pub struct Message {
     pub id: Uuid,
     pub role: String,
-    pub content: String,
+    pub parts: Vec<HistoryPart>,
     pub user_id: Option<String>,
+    /// The server turn used to correlate events and effects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<Uuid>,
+    /// The Web client intent, scoped to owner and conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<Uuid>,
+    /// The persisted user message that caused the assistant reply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_event_id: Option<Uuid>,
     pub created_at: String,
 }
 
@@ -48,6 +75,30 @@ pub struct AgentEvent {
 pub struct ListQuery {
     /// Maximum records to return; zero is accepted. The endpoint clamps larger values.
     limit: Option<u64>,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct HistoryQuery {
+    /// Defaults to 1000 and clamps to 5000.
+    limit: Option<u64>,
+    /// Select the newest records, returned in chronological order.
+    #[serde(default)]
+    tail: bool,
+    /// Fetch the preceding page, excluding this message or event UUID from the same thread.
+    before: Option<Uuid>,
+}
+impl HistoryQuery {
+    fn direction(&self) -> &'static str {
+        if self.tail || self.before.is_some() {
+            "DESC"
+        } else {
+            "ASC"
+        }
+    }
+    fn limit(&self) -> i64 {
+        self.limit.unwrap_or(1000).min(5000) as i64
+    }
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -155,7 +206,7 @@ pub async fn delete_conversation(
     operation_id = "list_conversation_messages",
     tag = "conversations",
     security(("bearer" = [])),
-    params(("id" = Uuid, Path, description = "Conversation identity"), ListQuery),
+    params(("id" = Uuid, Path, description = "Conversation identity"), HistoryQuery),
     responses(
         (status = 200, description = "Messages ordered by creation time ascending. limit defaults to 1000 and clamps to 5000.", body = [Message]),
         (status = 400, description = "Malformed UUID or query: Axum plain-text rejection", body = String, content_type = "text/plain"),
@@ -168,18 +219,76 @@ pub async fn get_messages(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<Uuid>,
-    Query(query): Query<ListQuery>,
+    Query(query): Query<HistoryQuery>,
 ) -> Result<Json<Vec<Message>>> {
-    let _ = load_authorized_session(&state, &auth, id).await?;
-    let messages = chat_message::Entity::find()
-        .filter(chat_message::Column::SessionId.eq(id))
-        .order_by_asc(chat_message::Column::CreatedAt)
-        .limit(query.limit.unwrap_or(1000).min(5000))
-        .all(&state.db)
+    let session = load_authorized_session(&state, &auth, id).await?;
+    let direction = query.direction();
+    // Visibility is part of the page query. Hidden rows never consume the limit.
+    let sql = format!(
+        "SELECT page.* FROM (
+           SELECT m.*, COALESCE(m.client_request_id,src.client_request_id) AS request_id,
+                  CASE WHEN m.client_request_id IS NOT NULL THEN m.id ELSE r.request_id END AS turn_id,
+                  r.source_event_id
+           FROM chat_messages m
+           JOIN chat_sessions s ON s.id=m.session_id
+           LEFT JOIN delivery_responses r ON r.assistant_message_id=m.id AND r.conversation_id=m.session_id
+              AND r.status='committed' AND r.user_id::text=s.creator_id
+              AND ((NOT m.has_media AND r.final_content->>'text'=m.content)
+                   OR (m.has_media AND r.final_content->'parts'=m.parts AND m.audio_facts=r.final_content->'audio'
+                       AND r.final_content->'audio'->>'source'='native'
+                       AND COALESCE(r.final_content->>'text','')=m.content))
+           LEFT JOIN chat_messages src ON src.id=r.source_event_id AND src.session_id=m.session_id
+              AND src.user_id=s.creator_id AND src.role='user'
+           WHERE m.session_id=$1 AND s.creator_id IS NOT DISTINCT FROM $4 AND s.channel_id=$5
+             AND (s.channel_id <> 'web' OR
+                 (m.role='user' AND m.user_id=s.creator_id) OR
+                 (m.role='assistant' AND r.channel_id='web' AND src.id IS NOT NULL))
+             AND ($2::uuid IS NULL OR (m.created_at,m.id) < (SELECT c.created_at,c.id FROM chat_messages c WHERE c.id=$2 AND c.session_id=$1))
+           ORDER BY m.created_at {direction}, m.id {direction} LIMIT $3
+         ) page ORDER BY page.created_at,page.id"
+    );
+    let rows = state
+        .db
+        .query_all(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            [
+                id.into(),
+                query.before.into(),
+                query.limit().into(),
+                session.creator_id.into(),
+                session.channel_id.into(),
+            ],
+        ))
         .await
         .map_err(AppError::Database)?;
-
-    Ok(Json(messages.into_iter().map(message_response).collect()))
+    let mut messages: Vec<Message> = rows
+        .iter()
+        .map(message_response)
+        .collect::<std::result::Result<_, sea_orm::DbErr>>()
+        .map_err(AppError::Database)?;
+    if messages
+        .iter()
+        .any(|m| m.parts.iter().any(|part| part.reference().is_some()))
+    {
+        let visible = state
+            .db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT media_id FROM active_web_media WHERE owner_id=$1 AND session_id=$2 AND deployment=$3",
+                [auth.id.into(), id.into(), media_target(&state).into()],
+            ))
+            .await
+            .map_err(AppError::Database)?
+            .iter()
+            .map(|row| row.try_get("", "media_id"))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(AppError::Database)?;
+        for part in messages.iter_mut().flat_map(|m| &mut m.parts) {
+            part.refresh(&visible);
+        }
+    }
+    Ok(Json(messages))
 }
 
 #[utoipa::path(
@@ -188,7 +297,7 @@ pub async fn get_messages(
     operation_id = "list_conversation_events",
     tag = "conversations",
     security(("bearer" = [])),
-    params(("id" = Uuid, Path, description = "Conversation identity"), ListQuery),
+    params(("id" = Uuid, Path, description = "Conversation identity"), HistoryQuery),
     responses(
         (status = 200, description = "Events ordered by creation time and sequence ascending. limit defaults to 1000 and clamps to 5000.", body = [AgentEvent]),
         (status = 400, description = "Malformed UUID or query: Axum plain-text rejection", body = String, content_type = "text/plain"),
@@ -201,18 +310,26 @@ pub async fn get_events(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<Uuid>,
-    Query(query): Query<ListQuery>,
+    Query(query): Query<HistoryQuery>,
 ) -> Result<Json<Vec<AgentEvent>>> {
     let _ = load_authorized_session(&state, &auth, id).await?;
+    let direction = query.direction();
+    let sql = format!(
+        "SELECT page.* FROM (
+             SELECT e.* FROM conversation_events e WHERE e.session_id=$1 AND
+             ($2::uuid IS NULL OR (e.created_at,e.sequence,e.id) < (SELECT c.created_at,c.sequence,c.id FROM conversation_events c WHERE c.id=$2 AND c.session_id=$1))
+             ORDER BY e.created_at {direction},e.sequence {direction},e.id {direction} LIMIT $3
+         ) page ORDER BY page.created_at,page.sequence,page.id"
+    );
     let events = conversation_event::Entity::find()
-        .filter(conversation_event::Column::SessionId.eq(id))
-        .order_by_asc(conversation_event::Column::CreatedAt)
-        .order_by_asc(conversation_event::Column::Sequence)
-        .limit(query.limit.unwrap_or(1000).min(5000))
+        .from_raw_sql(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            [id.into(), query.before.into(), query.limit().into()],
+        ))
         .all(&state.db)
         .await
         .map_err(AppError::Database)?;
-
     Ok(Json(events.into_iter().map(agent_event_response).collect()))
 }
 
@@ -287,14 +404,25 @@ fn conversation_response(session: chat_session::Model) -> Conversation {
     }
 }
 
-fn message_response(message: chat_message::Model) -> Message {
-    Message {
+fn message_response(row: &sea_orm::QueryResult) -> std::result::Result<Message, sea_orm::DbErr> {
+    let message = chat_message::Model::from_query_result(row, "")?;
+    let parts = match row.try_get::<Option<serde_json::Value>>("", "parts")? {
+        Some(value) => serde_json::from_value(value)
+            .map_err(|_| sea_orm::DbErr::Custom("invalid message part metadata".into()))?,
+        None => vec![HistoryPart::Text {
+            text: message.content,
+        }],
+    };
+    Ok(Message {
+        turn_id: row.try_get("", "turn_id")?,
+        request_id: row.try_get("", "request_id")?,
+        source_event_id: row.try_get("", "source_event_id")?,
         id: message.id,
         role: message.role,
-        content: message.content,
+        parts,
         user_id: message.user_id,
         created_at: message.created_at.to_rfc3339(),
-    }
+    })
 }
 
 fn agent_event_response(event: conversation_event::Model) -> AgentEvent {
@@ -323,18 +451,34 @@ fn expression_trace_event(event: conversation_event::Model) -> ExpressionTraceEv
     }
 }
 
-fn expression_trace_event_types() -> [&'static str; 2] {
-    ["tts_provider_adjustments", "sentence_expression_llm"]
+fn expression_trace_event_types() -> [&'static str; 1] {
+    ["tts_provider_adjustments"]
 }
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/conversations", get(list_conversations))
+        .route(
+            "/conversations",
+            get(list_conversations).post(create_conversation),
+        )
         .route(
             "/conversations/{id}",
             get(get_conversation).delete(delete_conversation),
         )
-        .route("/conversations/{id}/messages", get(get_messages))
+        .route(
+            "/conversations/{id}/messages",
+            get(get_messages)
+                .post(send_conversation_message)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/conversations/{id}/media",
+            axum::routing::post(upload_media),
+        )
+        .route(
+            "/conversations/{id}/media/{media_id}",
+            get(preview_media).delete(revoke_media),
+        )
         .route("/conversations/{id}/events", get(get_events))
         .route(
             "/conversations/{id}/expression-traces",

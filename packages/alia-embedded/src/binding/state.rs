@@ -195,7 +195,16 @@ impl BindingManager {
         *self.lockout_until.write().await = None;
     }
 
-    /// Bind to a server.
+    pub async fn authorize_next_binding(&self, public: &[u8; 32]) -> Result<()> {
+        use base64::Engine;
+        tokio::fs::write(
+            self.store.pairing_permit(),
+            base64::engine::general_purpose::STANDARD.encode(public),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn bind(
         &self,
         server_id: &str,
@@ -226,6 +235,21 @@ impl BindingManager {
             );
         }
 
+        {
+            use base64::Engine;
+            let path = self.store.pairing_permit();
+            anyhow::ensure!(
+                tokio::fs::metadata(&path).await?.modified()?.elapsed()?
+                    < std::time::Duration::from_secs(300),
+                "pairing permit expired"
+            );
+            let pin = tokio::fs::read_to_string(&path).await?;
+            anyhow::ensure!(
+                base64::engine::general_purpose::STANDARD.decode(pin.trim())? == server_public_key,
+                "unapproved server key"
+            );
+            tokio::fs::remove_file(path).await?;
+        }
         self.revoke_outputs(&mut data);
         data.state = BindingState::Bound;
         data.server_id = Some(server_id.to_string());

@@ -144,24 +144,9 @@ async fn disabled_memory_still_erases_and_can_be_hot_enabled_then_restarted() {
 }
 
 #[tokio::test]
-async fn embedding_identity_changes_need_explicit_policy_commit_after_restart() {
+async fn embedding_identity_is_pinned_to_deployment_and_cannot_be_overridden_by_settings() {
     with_fixture(|mut f| async move {
-        f.config.llm.roles.embedding = "embedding".into();
-        // Omitted dimensions are valid deployment configuration; the registry
-        // must expose the inferred value rather than an invalid PATCH null.
-        f.config
-            .profiles
-            .llm
-            .get_mut("embedding")
-            .unwrap()
-            .dimensions = None;
-        let alia_server::config::LlmProviderProfileSection::OpenAi(provider) =
-            f.config.providers.llm.get_mut("openai").unwrap()
-        else {
-            panic!("OpenAI fixture")
-        };
-        provider.api_key.clear();
-        provider.base_url = "http://127.0.0.1:1/v1".into();
+        embedding_profile::configure(&mut f, "http://127.0.0.1:1/v1", "model-a", 4);
         let first = f.builder().build().await.unwrap();
         let original = first
             .state()
@@ -178,8 +163,8 @@ async fn embedding_identity_changes_need_explicit_policy_commit_after_restart() 
         );
         first.shutdown().await.unwrap();
 
-        let model = "replacement-embedding-model";
-        f.config.profiles.llm.get_mut("embedding").unwrap().model = model.into();
+        f.config.deployment.version += 1;
+        embedding_profile::configure(&mut f, "http://127.0.0.1:1/v1", "model-b", 6);
         let runtime = f.builder().build().await.unwrap();
         let state = runtime.state().clone();
         let observed = state
@@ -189,43 +174,47 @@ async fn embedding_identity_changes_need_explicit_policy_commit_after_restart() 
             .current()
             .await
             .unwrap();
-        assert_eq!(observed.version, original.version);
-        assert_eq!(
-            observed.policy.cache_embedding_profile_id,
-            original.policy.cache_embedding_profile_id
-        );
-        assert_eq!(
-            observed.policy.active_embedding_profile,
-            original.policy.active_embedding_profile
-        );
         let actual = state
             .modules
             .embedding
-            .preview_profile_settings(&Default::default())
+            .embedding_profile()
             .await
             .unwrap()
-            .unwrap()
-            .id()
             .unwrap();
+        assert_eq!(actual.dimensions, 6);
         assert_ne!(
-            Some(&actual),
-            original.policy.cache_embedding_profile_id.as_ref()
+            observed.policy.active_embedding_profile,
+            original.policy.active_embedding_profile
+        );
+        assert_eq!(observed.version, original.version + 1);
+        assert_eq!(
+            observed.policy.active_embedding_profile,
+            Some(actual.id().unwrap())
+        );
+        assert_eq!(
+            observed.policy.active_embedding_profile,
+            observed.policy.cache_embedding_profile_id
         );
         let (_, admin) = delivery::account(&state, "admin").await;
         let url = format!("http://{}/api/v1/settings", runtime.http_addr());
         let stop = state.cancel_token.clone();
-        let _stop_on_drop = stop.clone().drop_guard();
+        let _guard = stop.clone().drop_guard();
         let serving = tokio::spawn(runtime.run());
         let client = skills::client();
-
-        let credentials = client
-            .patch(&url)
-            .bearer_auth(&admin)
-            .json(&json!({"core.providers.llm.openai.api_key":"isolated-http-fixture-key"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(credentials.status(), 200);
+        for patch in [
+            json!({"core.policies.memory.active_embedding_profile":"forged"}),
+            json!({"core.deployment.embedding":"forged"}),
+            json!({"core.deployment.profiles.vectors.dimensions":4}),
+        ] {
+            let response = client
+                .patch(&url)
+                .bearer_auth(&admin)
+                .json(&patch)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400);
+        }
         assert_eq!(
             state
                 .modules
@@ -235,168 +224,14 @@ async fn embedding_identity_changes_need_explicit_policy_commit_after_restart() 
                 .await
                 .unwrap()
                 .version,
-            original.version
+            observed.version
         );
-        let invalid = client
-            .patch(&url)
-            .bearer_auth(&admin)
-            .json(&json!({"core.profiles.llm.embedding.dimensions":true}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(invalid.status(), 400);
-        let forged_pin = client
-            .patch(&url)
-            .bearer_auth(&admin)
-            .json(&json!({"core.policies.memory.active_embedding_profile": actual}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(forged_pin.status(), 400);
         assert_eq!(
-            state
-                .modules
-                .context
-                .policy_store()
-                .current()
-                .await
-                .unwrap()
-                .version,
-            original.version
-        );
-        let reconciled = client
-            .patch(&url)
-            .bearer_auth(&admin)
-            .json(&json!({"core.profiles.llm.embedding.model":model}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(reconciled.status(), 200);
-        let durable = state
-            .modules
-            .context
-            .policy_store()
-            .current()
-            .await
-            .unwrap();
-        assert_eq!(durable.version, original.version + 1);
-        assert_eq!(
-            durable.policy.cache_embedding_profile_id,
+            state.modules.embedding.embedding_profile().await.unwrap(),
             Some(actual.clone())
         );
-        assert_eq!(durable.policy.active_embedding_profile, Some(actual));
-
-        // Reproduce interruption after durable policy + desired settings were
-        // published but before the provider acknowledged its runtime change.
-        let retry = std::collections::BTreeMap::from([(
-            "core.profiles.llm.embedding.model".into(),
-            json!("third-embedding-model"),
-        )]);
-        let intended = state
-            .modules
-            .embedding
-            .preview_profile_settings(&retry)
-            .await
-            .unwrap()
-            .unwrap();
-        let mut partial_policy = durable.policy;
-        partial_policy.cache_embedding_profile_id = Some(intended.id().unwrap());
-        partial_policy.active_embedding_profile = partial_policy.cache_embedding_profile_id.clone();
-        state
-            .modules
-            .context
-            .policy_store()
-            .replace(durable.version, partial_policy)
-            .await
-            .unwrap();
-        state.settings.batch_update(&retry).await;
-        assert_ne!(
-            state
-                .modules
-                .embedding
-                .preview_profile_settings(&Default::default())
-                .await
-                .unwrap(),
-            Some(intended.clone())
-        );
-        let repaired = client
-            .patch(&url)
-            .bearer_auth(&admin)
-            .json(&retry)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(repaired.status(), 200);
-        let result: serde_json::Value = repaired.json().await.unwrap();
-        assert_eq!(result["success"], true);
-        assert!(
-            result["applied"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("core.profiles.llm.embedding.model"))
-        );
-        assert_eq!(
-            state
-                .modules
-                .embedding
-                .preview_profile_settings(&Default::default())
-                .await
-                .unwrap(),
-            Some(intended)
-        );
-
-        let changed = client
-            .patch(&url)
-            .bearer_auth(&admin)
-            .json(&json!({"core.profiles.llm.embedding.model":"text-embedding-3-large"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(changed.status(), 200);
-        let current = state
-            .modules
-            .embedding
-            .preview_profile_settings(&Default::default())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(current.dimensions, 3072);
-        let current_policy = state
-            .modules
-            .context
-            .policy_store()
-            .current()
-            .await
-            .unwrap();
-        assert_eq!(
-            current_policy.policy.active_embedding_profile,
-            Some(current.id().unwrap())
-        );
-        assert_eq!(
-            state
-                .settings
-                .get("core.profiles.llm.embedding.dimensions")
-                .await,
-            Some(json!(3072))
-        );
-        assert_eq!(
-            state
-                .modules
-                .context
-                .policy_store()
-                .current()
-                .await
-                .unwrap()
-                .policy
-                .cache_embedding_profile_id,
-            Some(current.id().unwrap())
-        );
         stop.cancel();
-        tokio::time::timeout(Duration::from_secs(5), serving)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        serving.await.unwrap().unwrap();
         let restarted = f.builder().build().await.unwrap();
         let restored = restarted
             .state()
@@ -406,32 +241,14 @@ async fn embedding_identity_changes_need_explicit_policy_commit_after_restart() 
             .current()
             .await
             .unwrap();
+        assert_eq!(restored.version, observed.version);
+        assert_eq!(
+            restored.policy.cache_embedding_profile_id,
+            Some(actual.id().unwrap())
+        );
         assert_eq!(
             restored.policy.active_embedding_profile,
-            Some(current.id().unwrap())
-        );
-        assert_eq!(
-            restarted
-                .state()
-                .modules
-                .embedding
-                .preview_profile_settings(&Default::default())
-                .await
-                .unwrap(),
-            Some(current.clone())
-        );
-        assert_eq!(
-            restarted
-                .state()
-                .modules
-                .context
-                .policy_store()
-                .current()
-                .await
-                .unwrap()
-                .policy
-                .cache_embedding_profile_id,
-            Some(current.id().unwrap())
+            Some(actual.id().unwrap())
         );
         restarted.shutdown().await.unwrap();
     })
@@ -455,6 +272,22 @@ async fn policy_patch_commits_before_ram_and_requires_current_admin_and_version(
         assert_eq!(response.status(), 200);
         let tag = response.headers()["etag"].to_str().unwrap().to_owned();
         let initial = state.modules.context.policy_store().current().await.unwrap();
+        let focus = json!({
+            "core.policies.conversation.focus_max_messages": 6,
+            "core.policies.conversation.focus_idle_reset_seconds": 120,
+            "core.policies.conversation.focus_enabled": true,
+        });
+        let response = client.patch(&url).bearer_auth(&admin).json(&focus).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let report: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(report["context_policy_version"], initial.version);
+        assert_eq!(report["requires_restart"], json!([]));
+        for key in focus.as_object().unwrap().keys() {
+            assert!(report["applied"].as_array().unwrap().contains(&json!(key)), "{report}");
+        }
+        assert_eq!(state.interaction_policies.read().await.conversation.focus_max_messages, 6);
+        assert_eq!(state.interaction_policies.read().await.conversation.focus_idle_reset_seconds, 120);
+        assert_eq!(client.patch(&url).bearer_auth(&admin).json(&json!({"core.policies.conversation.focus_max_messages":0})).send().await.unwrap().status(), 400);
         let before = state.interaction_policies.read().await.conversation.max_context_messages;
         let next = if before == 8 { 9 } else { 8 };
         let change = json!({"core.policies.conversation.max_context_messages":next});

@@ -35,7 +35,8 @@ pub fn cached_response_is_safe_direct(cached: &CachedResponse, skill_catalog: &s
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
 
-    metadata.get("schema").and_then(serde_json::Value::as_str) == Some(CACHE_METADATA_SCHEMA)
+    cached.status == CacheStatus::Active
+        && metadata.get("schema").and_then(serde_json::Value::as_str) == Some(CACHE_METADATA_SCHEMA)
         && metadata
             .get("skill_catalog")
             .and_then(serde_json::Value::as_str)
@@ -75,7 +76,6 @@ pub fn cache_write_for_response(
         || context.used_tools
         || context.memory_context_used
         || response_text.trim().is_empty()
-        || matches!(context.route, "router_cache" | "major_llm_escalated")
     {
         return None;
     }
@@ -112,7 +112,7 @@ pub fn cache_write_for_response(
             "skill_catalog": skill_catalog,
             "language": guess_text_language(query_text),
             "created_by": "pipeline",
-            "review_required_by": "insights",
+            "review_required_by": "cache_review",
         }),
         ttl_seconds,
         store_embedding: cache_config.semantic_match_enabled,
@@ -125,7 +125,7 @@ pub(super) async fn semantic_cache_candidates(
     query_text: &str,
     debug_output: bool,
 ) -> Vec<SemanticCacheCandidate> {
-    if modules.embedding.name() == "noop_embedding" {
+    if !modules.embedding.enabled() {
         return Vec::new();
     }
 

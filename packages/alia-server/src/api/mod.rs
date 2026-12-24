@@ -3,16 +3,19 @@ pub mod channels;
 pub mod companion;
 pub mod conversations;
 pub mod deliveries;
+pub mod deployment;
 pub mod devices;
 pub mod effects;
 pub mod embodiment;
 pub mod expression;
+pub mod graphs;
 pub mod health;
 pub mod insights;
 pub mod memories;
 pub mod motion_deliveries;
 pub mod personas;
 pub mod plugins;
+pub mod replay;
 pub mod rules;
 pub mod scheduler;
 pub mod sensors;
@@ -41,6 +44,9 @@ fn api_routes() -> Router<AppState> {
         .merge(users::routes())
         .merge(devices::routes())
         .merge(deliveries::routes())
+        .merge(deployment::routes())
+        .merge(graphs::routes())
+        .merge(replay::routes())
         .merge(motion_deliveries::routes())
         .merge(effects::routes())
         .merge(embodiment::routes())

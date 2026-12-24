@@ -5,7 +5,6 @@ use uuid::Uuid;
 
 use super::{repository::*, *};
 use crate::modules::memory::{GraphSnippet, RetrievalOpts, memory_context_pack_from_nodes};
-use crate::providers::adapter::ChatMessage;
 
 impl ContextService {
     pub async fn materialize(
@@ -13,15 +12,43 @@ impl ContextService {
         source: ContextSource,
         query: &str,
     ) -> ContextResult<GenerationContext> {
-        self.materialize_inner(source, query, None, None).await
+        self.materialize_with_focus(source, query, FocusMaterializeOpts::default())
+            .await
+    }
+
+    pub async fn materialize_with_focus(
+        &self,
+        source: ContextSource,
+        query: &str,
+        focus: FocusMaterializeOpts,
+    ) -> ContextResult<GenerationContext> {
+        self.materialize_scoped(source, query, focus, true).await
+    }
+
+    pub(crate) async fn materialize_scoped(
+        &self,
+        source: ContextSource,
+        query: &str,
+        focus: FocusMaterializeOpts,
+        memory: bool,
+    ) -> ContextResult<GenerationContext> {
+        self.materialize_inner(source, query, None, None, focus, memory)
+            .await
     }
     pub async fn extend_memory(
         &self,
         original: &GenerationContext,
         query: &str,
     ) -> ContextResult<GenerationContext> {
-        self.materialize_inner(original.source().clone(), query, Some(original), None)
-            .await
+        self.materialize_inner(
+            original.source().clone(),
+            query,
+            Some(original),
+            None,
+            FocusMaterializeOpts::default(),
+            true,
+        )
+        .await
     }
     pub async fn extend_memory_with_opts(
         &self,
@@ -29,8 +56,15 @@ impl ContextService {
         query: &str,
         opts: RetrievalOpts,
     ) -> ContextResult<GenerationContext> {
-        self.materialize_inner(original.source().clone(), query, Some(original), Some(opts))
-            .await
+        self.materialize_inner(
+            original.source().clone(),
+            query,
+            Some(original),
+            Some(opts),
+            FocusMaterializeOpts::default(),
+            true,
+        )
+        .await
     }
     async fn materialize_inner(
         &self,
@@ -38,6 +72,8 @@ impl ContextService {
         query: &str,
         original: Option<&GenerationContext>,
         override_opts: Option<RetrievalOpts>,
+        focus: FocusMaterializeOpts,
+        memory: bool,
     ) -> ContextResult<GenerationContext> {
         anyhow::ensure!(
             source.source_event_id.is_some() && source.conversation_id.is_some(),
@@ -50,7 +86,7 @@ impl ContextService {
         if original.is_some_and(|old| old.lease.policy_version != policy.version) {
             return Err(ContextError::PolicyChanged.into());
         }
-        let mut reads_memory = policy.policy.reads_memory();
+        let mut reads_memory = memory && policy.policy.reads_memory();
         let mut retrieval = RetrievalOpts {
             max_results: Some(policy.policy.max_memory_results as u32),
             min_similarity: Some(policy.policy.similarity_threshold),
@@ -116,7 +152,7 @@ impl ContextService {
             .await?;
         tx.execute(stmt("SET LOCAL statement_timeout='2s'", vec![]))
             .await?;
-        let (raw, source_time) =
+        let (raw, source_time, persona_scope) =
             validate_materialization_source(&tx, &source, query, original, policy.version).await?;
         let mut lease = ContextLease {
             id: Uuid::new_v4(),
@@ -132,6 +168,11 @@ impl ContextService {
             }],
             valid_until: None,
         };
+        let mut base_dependencies = original.map_or_else(
+            || lease.dependencies.clone(),
+            |old| old.base_dependencies.clone(),
+        );
+        let mut base_valid_until = original.and_then(|old| old.base_valid_until);
         let mut history = Vec::new();
         if let Some(original) = original {
             merge(&mut lease.dependencies, &original.lease.dependencies)?;
@@ -198,11 +239,16 @@ impl ContextService {
                     .await?;
                     merge(&mut candidate.dependencies, &roots)?;
                     candidate.valid_until = earliest(candidate.valid_until, until);
-                    validate_evidence(&tx, &candidate).await
+                    validate_evidence(&tx, &candidate).await?;
+                    Ok((roots, until))
                 }
                 .await;
                 match expanded {
-                    Ok(()) => lease = candidate,
+                    Ok((roots, until)) => {
+                        merge(&mut base_dependencies, &roots)?;
+                        base_valid_until = earliest(base_valid_until, until);
+                        lease = candidate;
+                    }
                     Err(error) if super::appraisal::is_revoked(&error) => continue,
                     Err(error) => return Err(error),
                 }
@@ -284,7 +330,11 @@ impl ContextService {
                 }
                 .await;
                 match admitted {
-                    Ok(()) => lease = candidate,
+                    Ok(()) => {
+                        merge(&mut base_dependencies, &refs)?;
+                        base_valid_until = earliest(base_valid_until, expires);
+                        lease = candidate;
+                    }
                     Err(error) if super::appraisal::is_revoked(&error) => continue,
                     Err(error) => return Err(error),
                 }
@@ -293,119 +343,12 @@ impl ContextService {
         }
         let memory = memory_context_pack_from_nodes(nodes, graph);
         let memory_prompt = render_memory(&memory);
-        if original.is_none() {
-            // A bounded SQL window; current input is represented separately and
-            // future messages cannot slip into this request's model context.
-            let rows=tx.query_all(stmt("SELECT m.id,m.role,m.content,m.source_privacy_epoch,r.response_id,r.context_id,r.final_content FROM chat_messages m LEFT JOIN delivery_responses r ON r.assistant_message_id=m.id AND r.user_id=$2 AND r.conversation_id=m.session_id AND r.status='committed' WHERE m.session_id=$1 AND (m.created_at,m.id)<($3,$4) AND ((m.role='user' AND m.user_id=$5 AND m.source_privacy_epoch=$6 AND m.source_received_at IS NOT NULL) OR (m.role='assistant' AND r.context_id IS NOT NULL)) ORDER BY m.created_at DESC,m.id DESC LIMIT $7",vec![source.conversation_id.into(),source.owner_id.into(),source_time.into(),source.source_event_id.into(),source.owner_id.to_string().into(),source.source_privacy_epoch.into(),(policy.policy.max_history_messages as i64).into()])).await?;
-            let mut bytes = raw.len() + serde_json::to_vec(&memory)?.len();
-            for row in rows {
-                let id: Uuid = row.try_get("", "id")?;
-                let role: String = row.try_get("", "role")?;
-                let content: String = row.try_get("", "content")?;
-                if bytes.saturating_add(content.len()) > MAX_CONTEXT_BYTES {
-                    continue;
-                }
-                let mut candidate = lease.clone();
-                let result: ContextResult<()> = async {
-                    if role == "user" {
-                        merge(
-                            &mut candidate.dependencies,
-                            &[ContextEvidence::UserMessage {
-                                id,
-                                session_id: source.conversation_id.unwrap(),
-                                source_privacy_epoch: source.source_privacy_epoch,
-                                content_digest: digest(&json!(content))?,
-                            }],
-                        )?;
-                    } else {
-                        let context: Uuid = row.try_get("", "context_id")?;
-                        let response: Uuid = row.try_get("", "response_id")?;
-                        if row
-                            .try_get::<Value>("", "final_content")?
-                            .get("text")
-                            .and_then(Value::as_str)
-                            != Some(content.as_str())
-                        {
-                            anyhow::bail!(
-                                "assistant history does not match its committed response"
-                            );
-                        }
-                        let parent = load(&tx, source.owner_id, context).await?;
-                        if parent.policy_version != policy.version
-                            || parent.source.source_privacy_epoch != source.source_privacy_epoch
-                        {
-                            return Err(ContextError::Revoked(
-                                "historical context no longer current".into(),
-                            )
-                            .into());
-                        }
-                        let content_digest = digest(&json!(content))?;
-                        let reference = match parent.purpose {
-                            ContextPurpose::Generation => {
-                                ensure_live(&tx, parent.valid_until).await?;
-                                merge(&mut candidate.dependencies, &parent.dependencies)?;
-                                candidate.valid_until =
-                                    earliest(candidate.valid_until, parent.valid_until);
-                                ContextEvidence::DerivedMessage {
-                                    id,
-                                    response_id: response,
-                                    context_id: context,
-                                    content_digest,
-                                }
-                            }
-                            ContextPurpose::CompanionInvitation => {
-                                if parent.source.conversation_id != source.conversation_id
-                                    || parent.source.channel_id != source.channel_id
-                                {
-                                    return Err(ContextError::Revoked(
-                                        "invitation history belongs to another conversation".into(),
-                                    )
-                                    .into());
-                                }
-                                let (roots, until) =
-                                    super::invitation::history_roots(&tx, &parent).await?;
-                                merge(&mut candidate.dependencies, &roots)?;
-                                candidate.valid_until = earliest(candidate.valid_until, until);
-                                ContextEvidence::CompanionHistory {
-                                    id,
-                                    response_id: response,
-                                    context_id: context,
-                                    content_digest,
-                                }
-                            }
-                            _ => {
-                                return Err(ContextError::Revoked(
-                                    "context does not authorize assistant history".into(),
-                                )
-                                .into());
-                            }
-                        };
-                        merge(&mut candidate.dependencies, &[reference])?;
-                    }
-                    validate_evidence(&tx, &candidate).await?;
-                    Ok(())
-                }
-                .await;
-                match result {
-                    Ok(()) => {
-                        lease = candidate;
-                        bytes += content.len();
-                        history.push(ContextHistoryMessage {
-                            id,
-                            message: ChatMessage::new(&role, &content),
-                        });
-                    }
-                    Err(error) if error.downcast_ref::<sea_orm::DbErr>().is_some() => {
-                        return Err(error);
-                    }
-                    Err(_) => (), // Invalid or over-budget whole histories never contribute text.
-                }
-            }
-            history.reverse();
-        }
         let mut material = GenerationContext {
             policy: policy.policy,
             lease,
+            base_dependencies,
+            base_valid_until,
+            persona_scope,
             source_text: raw,
             extensions: original.map_or_else(Vec::new, |old| old.extensions.clone()),
             memory,
@@ -421,11 +364,15 @@ impl ContextService {
         if original.is_some() {
             material.extensions.push(json!({"memory_query":query,"max_results":retrieval.max_results,"min_similarity":retrieval.min_similarity,"layers":retrieval.layers}));
         }
+        if original.is_none() {
+            super::focus::read_history(&tx, &mut material, source_time, focus).await?;
+        } else {
+            validate_evidence(&tx, &material.lease).await?;
+        }
         let payload = materialized_payload(&material);
         if serde_json::to_vec(&payload)?.len() > MAX_CONTEXT_BYTES {
             return Err(ContextError::BoundsExceeded.into());
         }
-        validate_evidence(&tx, &material.lease).await?;
         let key = if original.is_some() {
             format!("memory:{}", material.lease.id)
         } else {
@@ -514,22 +461,20 @@ impl ContextService {
         );
         let mut merged = original.clone();
         merged.lease.id = Uuid::new_v4();
-        merge(&mut merged.lease.dependencies, &parent.dependencies)?;
-        merge(
-            &mut merged.lease.dependencies,
-            &[ContextEvidence::Cache {
-                id: identity.cache_id,
-                revision: cache.revision,
-                context_id: cache.context_id,
-                scope: cache.scope,
-                query_digest: cache.query_digest,
-                content_digest: cache.content_digest,
-            }],
-        )?;
-        merged.lease.valid_until = earliest(
-            earliest(merged.lease.valid_until, parent.valid_until),
-            Some(cache.expires_at),
-        );
+        let mut roots = parent.dependencies;
+        roots.push(ContextEvidence::Cache {
+            id: identity.cache_id,
+            revision: cache.revision,
+            context_id: cache.context_id,
+            scope: cache.scope,
+            query_digest: cache.query_digest,
+            content_digest: cache.content_digest,
+        });
+        let until = earliest(parent.valid_until, Some(cache.expires_at));
+        merge(&mut merged.lease.dependencies, &roots)?;
+        merge(&mut merged.base_dependencies, &roots)?;
+        merged.lease.valid_until = earliest(merged.lease.valid_until, until);
+        merged.base_valid_until = earliest(merged.base_valid_until, until);
         merged.extensions.push(json!({"cache_id":identity.cache_id,"revision":cache.revision,"response_text":cache.text}));
         let payload = materialized_payload(&merged);
         if serde_json::to_vec(&payload)?.len() > MAX_CONTEXT_BYTES {
@@ -587,20 +532,18 @@ impl ContextService {
             .ok_or_else(|| ContextError::Revoked("execution disappeared".into()))?;
         let mut merged = original.clone();
         merged.lease.id = Uuid::new_v4();
-        merge(&mut merged.lease.dependencies, &parent.dependencies)?;
-        merge(
-            &mut merged.lease.dependencies,
-            &[ContextEvidence::Execution {
-                effect_id,
-                intent_digest: completion["intent_digest"]
-                    .as_str()
-                    .ok_or_else(|| {
-                        ContextError::Unavailable("execution intent digest missing".into())
-                    })?
-                    .into(),
-                completion_digest: digest(&completion)?,
-            }],
-        )?;
+        let mut roots = parent.dependencies;
+        roots.push(ContextEvidence::Execution {
+            effect_id,
+            intent_digest: completion["intent_digest"]
+                .as_str()
+                .ok_or_else(|| ContextError::Unavailable("execution intent digest missing".into()))?
+                .into(),
+            completion_digest: digest(&completion)?,
+        });
+        merge(&mut merged.lease.dependencies, &roots)?;
+        merge(&mut merged.base_dependencies, &roots)?;
+        merged.base_valid_until = earliest(merged.base_valid_until, parent.valid_until);
         merged.lease.valid_until = earliest(merged.lease.valid_until, parent.valid_until);
         merged
             .extensions
@@ -625,11 +568,11 @@ async fn validate_materialization_source(
     query: &str,
     original: Option<&GenerationContext>,
     policy_version: i64,
-) -> ContextResult<(String, DateTime<Utc>)> {
+) -> ContextResult<(String, DateTime<Utc>, String)> {
     lock_authority(tx, source, policy_version).await?;
     let source_row = tx
         .query_one(stmt(
-            "SELECT content,created_at FROM chat_messages WHERE id=$1",
+            "SELECT content,created_at,persona_scope FROM chat_messages WHERE id=$1",
             vec![source.source_event_id.into()],
         ))
         .await?
@@ -643,10 +586,14 @@ async fn validate_materialization_source(
             "initial generation must use the persisted raw user message"
         );
     }
-    Ok((raw, source_row.try_get("", "created_at")?))
+    Ok((
+        raw,
+        source_row.try_get("", "created_at")?,
+        source_row.try_get("", "persona_scope")?,
+    ))
 }
 pub(super) fn materialized_payload(context: &GenerationContext) -> Value {
-    json!({"source_text":context.source_text,"memory":context.memory,"prior_memory":context.prior_memory,"history":context.history.iter().map(|m|json!({"id":m.id,"role":m.message.role,"content":m.message.content})).collect::<Vec<_>>(),"memory_prompt":context.memory_prompt,"extensions":context.extensions})
+    json!({"persona_scope":context.persona_scope,"source_text":context.source_text,"memory":context.memory,"prior_memory":context.prior_memory,"history":context.history.iter().map(|m|json!({"id":m.id,"role":m.message.role,"content":m.message.content})).collect::<Vec<_>>(),"memory_prompt":context.memory_prompt,"extensions":context.extensions})
 }
 fn render_memory(pack: &crate::modules::memory::MemoryContextPack) -> String {
     let mut sections = Vec::new();

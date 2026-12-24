@@ -130,8 +130,8 @@ Start server:
 Health check:
   curl http://$HOST:$PORT/health
 
-Alia config (config/server.d/providers/whisper_cpp.toml):
-  [providers.whisper_cpp]
+In config/server.toml, set stt under [deployment] to whisper_cpp and edit
+  [deployment.whisper_cpp]
   endpoint = "http://$HOST:$PORT"
   model = "$MODEL"
 EOF

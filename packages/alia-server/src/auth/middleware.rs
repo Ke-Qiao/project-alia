@@ -2,7 +2,7 @@ use axum::extract::{FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::Response;
-use sea_orm::EntityTrait;
+use sea_orm::{EntityTrait, QueryFilter, sea_query::Expr};
 use uuid::Uuid;
 
 use crate::entity::user;
@@ -34,7 +34,7 @@ impl AuthUser {
             .map_err(|_| AppError::Unauthenticated(AuthFailure::TokenInvalid))?;
         let user = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            user::Entity::find_by_id(claims.sub).one(&state.db),
+            user::Entity::find_by_id(claims.sub).filter(Expr::cust_with_values("EXISTS (SELECT 1 FROM account_sessions WHERE id = $1 AND user_id = $2 AND NOT revoked)", [claims.sid, claims.sub])).one(&state.db),
         )
         .await
         .map_err(|_| AppError::AccountVerificationUnavailable)??

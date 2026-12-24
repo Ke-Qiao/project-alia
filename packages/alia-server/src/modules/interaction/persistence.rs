@@ -45,11 +45,12 @@ pub(super) struct InterruptedUserContext {
 
 pub(super) async fn persist_text_interaction(
     modules: &InteractionServices,
+    turn: &VoiceTurn,
     pending: PendingTextPersistence,
     memory_config: &MemorySection,
     event_bus: &EventBus,
     trace: Option<&mut AgentTrace>,
-) {
+) -> Option<Uuid> {
     let completed_channel_id = pending.channel_id.clone();
     let completed_user_id = pending.user_id_text.clone();
     let completed_user_uuid = pending.user_id;
@@ -61,12 +62,24 @@ pub(super) async fn persist_text_interaction(
         || pending.context.source_privacy_epoch != pending.source_privacy_epoch
     {
         tracing::error!(response_id=%pending.response_id, "derived response lost its original context");
-        return;
+        return None;
     }
 
-    if let Err(error) = modules
+    if !matches!(
+        Box::pin(super::context::validate_open_context(
+            modules,
+            turn,
+            "response_commit"
+        ))
+        .await,
+        Ok(true)
+    ) {
+        delivery::interrupt_response(modules, turn, pending.user_id).await;
+        return None;
+    }
+    let message_id = match modules
         .responses
-        .commit_response(
+        .commit(
             pending.user_id,
             pending.session_id,
             pending.response_id,
@@ -76,55 +89,74 @@ pub(super) async fn persist_text_interaction(
                 user_id: None,
                 ..ChatMessage::default()
             },
+            Some((&pending.context, turn)),
         )
         .await
     {
-        tracing::error!(error = %error, session_id = %pending.session_id,
-            "assistant response could not be persisted; interaction remains incomplete and memory capture is suppressed");
-        return;
-    }
+        // A duplicate acknowledgement may refer to an already erased message.
+        // Only the transaction that inserted history owns its derived writes.
+        Ok(commit) if !commit.inserted => return Some(commit.message_id),
+        Ok(commit) => commit.message_id,
+        Err(error) => {
+            tracing::error!(error = %error, session_id = %pending.session_id,
+                "assistant response could not be persisted; interaction remains incomplete and memory capture is suppressed");
+            return None;
+        }
+    };
 
-    if let Err(error) = Box::pin(modules.expression.observe_committed_response(
-        &modules.context,
-        &pending.context,
-        pending.response_id,
-    ))
-    .await
+    let has_text =
+        !pending.query_text.trim().is_empty() && !pending.response_text.trim().is_empty();
+    if has_text
+        && let Err(error) = Box::pin(modules.expression.observe_committed_response(
+            &modules.context,
+            &pending.context,
+            pending.response_id,
+        ))
+        .await
     {
         tracing::debug!(response_id=%pending.response_id,error=%error,"committed response appraisal was not admitted");
     }
 
-    if let Some(entry) = cache_entry_for_pending(&pending) {
+    if turn.native_reply.get().is_none()
+        && let Some(entry) = cache_entry_for_pending(&pending)
+    {
         if let Err(error) = modules.cache.put(entry).await {
             tracing::debug!(?error, "pending cache write was not admitted");
         }
     }
 
-    let capture_trace = if pending.user_id.is_nil() {
+    let mut work =
+        super::plan::BackgroundWork::new(pending.response_id, Some(pending.context.request_id));
+    let capture_trace = if !has_text {
+        MemoryCaptureTrace::skipped(memory_config.capture_mode, "no_reliable_text")
+    } else if pending.user_id.is_nil() {
         MemoryCaptureTrace::skipped(memory_config.capture_mode, "anonymous_user")
-    } else {
-        capture_turn_memory(
-            &modules.context,
-            modules
-                .memory_capture_llm
-                .as_deref()
-                .unwrap_or(modules.minor_llm.as_ref()),
-            &modules.memory,
-            &CaptureTurn {
-                context: pending.context.clone(),
-                user_id: pending.user_id,
-                user_id_text: pending.user_id_text.clone(),
-                channel_id: pending.channel_id.clone(),
-                session_id: pending.session_id,
-                query_text: pending.query_text.clone(),
-                response_text: pending.response_text.clone(),
-                source_privacy_epoch: pending.source_privacy_epoch,
-            },
-            memory_config,
+    } else if let Some(binding) = turn.capture() {
+        work.run(
+            "memory_capture",
+            Some(binding),
+            capture_turn_memory(
+                &modules.context,
+                binding,
+                &modules.memory,
+                &CaptureTurn {
+                    context: pending.context.clone(),
+                    user_id: pending.user_id,
+                    user_id_text: pending.user_id_text.clone(),
+                    channel_id: pending.channel_id.clone(),
+                    session_id: pending.session_id,
+                    query_text: pending.query_text.clone(),
+                    response_text: pending.response_text.clone(),
+                    source_privacy_epoch: pending.source_privacy_epoch,
+                },
+                memory_config,
+            ),
         )
         .await
+    } else {
+        MemoryCaptureTrace::skipped(memory_config.capture_mode, "capture_not_configured")
     };
-    record_memory_capture_trace(modules, &pending, capture_trace, trace).await;
+    record_memory_capture_trace(modules, &pending, capture_trace, work.payloads(), trace).await;
 
     event_bus.publish(ServerEvent::ConversationTurnCompleted {
         channel_id: completed_channel_id,
@@ -132,6 +164,7 @@ pub(super) async fn persist_text_interaction(
         user_uuid: completed_user_uuid,
         session_id: completed_session_id,
     });
+    Some(message_id)
 }
 
 pub(super) async fn persist_interrupted_user_context(
@@ -189,6 +222,8 @@ pub(super) async fn persist_interrupted_user_context_entry(
 ) {
     let preserved = if context.source_event_id.is_some() {
         true
+    } else if context.query_text.trim().is_empty() {
+        false
     } else {
         modules
             .conversation
@@ -252,6 +287,7 @@ pub(super) async fn record_memory_capture_trace(
     modules: &InteractionServices,
     pending: &PendingTextPersistence,
     capture_trace: MemoryCaptureTrace,
+    model_steps: Vec<serde_json::Value>,
     trace: Option<&mut AgentTrace>,
 ) {
     let status = format!("{:?}", capture_trace.status).to_ascii_lowercase();
@@ -262,23 +298,38 @@ pub(super) async fn record_memory_capture_trace(
             capture_trace.stored, capture_trace.skipped
         ),
     };
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "memory_capture": capture_trace,
+        "model_steps": model_steps,
+        "response_id": pending.response_id,
+        "source_event_id": pending.source_event_id,
         "context": {
             "channel_id": pending.channel_id,
             "conversation_id": pending.session_id,
             "user_id_text": pending.user_id_text,
         }
     });
-    if let Some(trace) = trace {
+    if pending.query_text.trim().is_empty() || pending.response_text.trim().is_empty() {
+        payload["text_skipped"] = serde_json::json!({
+            "reason": "no_reliable_text",
+            "user": pending.query_text.trim().is_empty(),
+            "assistant": pending.response_text.trim().is_empty(),
+            "operations": ["quotation", "cache", "embedding", "memory_capture"]
+        });
+    }
+    if let Some(trace) = trace.filter(|trace| {
+        trace.turn_id == pending.context.request_id && trace.session_id == pending.session_id
+    }) {
         trace
             .record(modules, "memory_capture", "memory", Some(summary), payload)
             .await;
         return;
     }
     let event = ConversationEventEntry {
-        turn_id: Uuid::new_v4(),
-        sequence: 0,
+        turn_id: pending.context.request_id,
+        // Delayed commit follows all generator and TTS events. MAX is reserved
+        // for interruption.
+        sequence: i32::MAX - 1,
         event_type: "memory_capture".to_string(),
         actor: "memory".to_string(),
         summary: Some(summary),
@@ -297,6 +348,9 @@ pub(super) async fn record_memory_capture_trace(
 }
 
 pub fn cache_entry_for_pending(pending: &PendingTextPersistence) -> Option<CacheEntry> {
+    if pending.query_text.trim().is_empty() || pending.response_text.trim().is_empty() {
+        return None;
+    }
     let cache_write = pending.cache_write.as_ref()?;
     Some(CacheEntry {
         context: pending.context.clone(),

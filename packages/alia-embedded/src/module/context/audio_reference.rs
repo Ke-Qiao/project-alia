@@ -59,7 +59,7 @@ pub enum NativeSampleFormat {
     F64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AudioReferenceBlock {
     pub timing: AudioTiming,
     pub boundary: Option<AudioSampleBoundary>,
@@ -75,6 +75,16 @@ pub struct AudioReferenceBlock {
     /// Storage is fixed and frame-aligned; only samples[..sample_count] is valid.
     pub samples: [f64; REFERENCE_BLOCK_SAMPLES],
     pub sample_count: usize,
+}
+
+impl std::fmt::Debug for AudioReferenceBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioReferenceBlock")
+            .field("sequence", &self.sequence)
+            .field("boundary", &self.boundary)
+            .field("sample_count", &self.sample_count)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -209,6 +219,13 @@ impl AudioReferenceReader {
 
 impl Drop for AudioReferenceReader {
     fn drop(&mut self) {
+        // The next diagnostic session cannot inherit PCM from this reader.
+        // The producer only ever try-locks, so it cannot block a native callback.
+        let mut queue = self.0.0.queue.lock().unwrap_or_else(|e| e.into_inner());
+        for block in queue.iter_mut() {
+            block.samples.fill(0.0);
+        }
+        queue.clear();
         self.0.0.reader_claimed.store(false, Ordering::Release);
     }
 }
@@ -338,6 +355,9 @@ impl AudioStreamProbe {
     }
     pub fn publish(&self, mut block: AudioReferenceBlock) {
         if let Ok(mut queue) = self.bus.0.queue.try_lock() {
+            if !self.bus.0.reader_claimed.load(Ordering::Acquire) {
+                return;
+            }
             // Assign while holding the queue so concurrent fault markers cannot
             // overtake a successful PCM publication's sequence. Failed attempts
             // still reserve a sequence and count loss without blocking.
@@ -480,7 +500,7 @@ mod tests {
         let queued = block(&mut clock, 3);
         clock.probe.publish(queued);
         drop(consumer);
-        // Reclaiming consumption neither stops a native stream nor discards PCM.
+        // A replacement reader sees only new samples on the same native stream.
         let mut replacement = other.try_claim_reader().unwrap();
         assert!(
             replacement
@@ -488,7 +508,10 @@ mod tests {
                 .unwrap()
                 .running
         );
-        assert_eq!(replacement.try_read().unwrap().sample_count, 6);
+        assert!(replacement.try_read().is_none());
+        let fresh = block(&mut clock, 2);
+        clock.probe.publish(fresh);
+        assert_eq!(replacement.try_read().unwrap().sample_count, 4);
         clock.probe.close();
         assert_eq!(
             replacement.try_read().unwrap().discontinuity,
@@ -713,6 +736,7 @@ mod tests {
             _clock: AudioStreamOwner,
         }
         let bus = AudioReferenceBus::with_capacity(Uuid::new_v4(), 1);
+        let _reader = bus.try_claim_reader().unwrap();
         let clock = bus.open_stream(AudioDirection::Playback, format());
         clock.probe.activate(); // Fills the bounded queue.
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();

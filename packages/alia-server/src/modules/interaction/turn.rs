@@ -16,6 +16,12 @@ struct VoiceTurnKey {
 
 #[derive(Clone)]
 pub(super) struct VoiceTurn {
+    pub(super) speech: Option<Arc<super::speech::SpeechPlan>>,
+    pub(super) live: Option<Arc<crate::realtime::LiveTurn>>,
+    pub(super) native_reply: Arc<std::sync::OnceLock<super::speech::NativeReply>>,
+    /// Acquired once at ingress, before materializing context. Cloned streams
+    /// and tool continuations retain the same immutable generation.
+    pub(super) deployment: Option<Arc<crate::deployment::DeploymentSnapshot>>,
     /// Response audit identity; live session ownership is in voice_scope.
     pub(super) id: Uuid,
     pub(super) response_id: Arc<std::sync::OnceLock<Uuid>>,
@@ -25,6 +31,8 @@ pub(super) struct VoiceTurn {
     /// Required for production inbound sources; synthetic turns start unstamped.
     pub(super) source_privacy_epoch: Option<i64>,
     pub(super) source_relationship_epoch: Option<i64>,
+    /// An explicitly selected web thread. Other channels use their active session.
+    pub(super) selected_session: Option<Uuid>,
     /// Committed user source shared by every tool and output task of this turn.
     pub(super) source_event_id: Arc<std::sync::OnceLock<Uuid>>,
     /// Actual model inputs may grow through tools until response preparation.
@@ -38,6 +46,12 @@ pub(super) struct VoiceTurn {
 
 #[derive(Debug, Default)]
 pub(super) struct TurnContext {
+    pub(super) skill_catalog: Option<Arc<super::skills::SkillCatalog>>,
+    pub(super) tool_work: super::tools::ToolWork,
+    pub(super) tool_rounds: usize,
+    pub(super) attempted_tools: bool,
+    pub(super) tools_closed: bool,
+    pub(super) next_invocation: u64,
     pub(super) affect_dirty: bool,
     pub(super) user_appraised: bool,
     pub(super) recall_digest: Option<String>,
@@ -104,19 +118,8 @@ impl VoiceTurnRegistry {
             user_id,
         };
         let turn = VoiceTurn {
-            id,
-            response_id: Arc::default(),
-            output_channel: None,
-            output: None,
-            received_at: chrono::Utc::now(),
-            source_privacy_epoch: None,
-            source_relationship_epoch: None,
-            source_event_id: Arc::default(),
-            context: Arc::default(),
             key: key.clone(),
-            token,
-            voice_scope: None,
-            interrupt_state: Arc::new(StdMutex::new(VoiceTurnInterruptState::default())),
+            ..VoiceTurn::with_id(id, token)
         };
 
         let mut active = self.active.lock().await;
@@ -153,6 +156,91 @@ impl VoiceTurnRegistry {
 }
 
 impl VoiceTurn {
+    /// Never look up the active deployment here. Tool continuations and delivery
+    /// must observe the same compiled entry that admitted this turn.
+    pub(super) fn graph(&self) -> Option<&crate::graph::CompiledGraph> {
+        let snapshot = self.deployment.as_ref()?;
+        if self.live.is_some() {
+            snapshot.live_graph.as_deref()
+        } else {
+            snapshot.graph.as_deref()
+        }
+    }
+
+    pub(super) fn graph_definition(&self) -> Option<&crate::graph::GraphDefinition> {
+        let snapshot = self.deployment.as_ref()?;
+        if self.live.is_some() {
+            snapshot.live_definition.as_deref()
+        } else {
+            snapshot.graph_definition.as_deref()
+        }
+    }
+
+    pub(super) fn requests(&self, capability: &str) -> bool {
+        self.graph().map_or(cfg!(test), |graph| {
+            graph.scope.iter().any(|name| name == capability)
+        })
+    }
+
+    pub(super) fn live_binding(
+        &self,
+    ) -> anyhow::Result<Option<&Arc<crate::deployment::LiveBinding>>> {
+        let Some(live) = &self.live else {
+            return Ok(None);
+        };
+        let binding = self
+            .deployment
+            .as_ref()
+            .and_then(|d| d.live.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("missing admitted Live deployment"))?;
+        anyhow::ensure!(
+            live.generation() == binding.generation,
+            "Live deployment changed"
+        );
+        binding.check_active()?;
+        Ok(Some(binding))
+    }
+
+    pub(super) fn model(&self) -> anyhow::Result<&crate::deployment::ModelBinding> {
+        let binding = self
+            .deployment
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("turn has no admitted deployment"))?
+            .conversation
+            .as_ref();
+        let check = self.live_binding().and_then(|live| {
+            if live.is_some() {
+                Ok(())
+            } else {
+                binding.check_active()
+            }
+        });
+        if let Err(error) = check {
+            self.mark_interrupted_stage("model_unavailable");
+            self.token.cancel();
+            return Err(error);
+        }
+        Ok(binding)
+    }
+
+    pub(super) fn capture(&self) -> Option<&Arc<crate::deployment::ModelBinding>> {
+        if self
+            .output
+            .as_ref()
+            .is_some_and(|o| o.dialogue_notice.is_some())
+        {
+            return None;
+        }
+        self.deployment.as_ref()?.memory_capture.as_ref()
+    }
+
+    pub(super) fn is_duplex_revision(&self) -> bool {
+        self.output
+            .as_ref()
+            .and_then(|producer| producer.dialogue_task)
+            .is_some_and(|(_, revision)| revision > 1)
+    }
+
     pub(super) async fn generation_context(&self) -> anyhow::Result<GenerationContext> {
         self.context
             .lock()
@@ -169,6 +257,9 @@ impl VoiceTurn {
     pub(super) fn for_notice(&self, lease: ContextLease) -> Self {
         let mut notice = self.clone();
         notice.response_id = Arc::default();
+        notice.speech = None;
+        notice.live = None;
+        notice.native_reply = Arc::default();
         notice.context = Arc::new(Mutex::new(TurnContext {
             generation: None,
             notice: Some(lease),
@@ -179,14 +270,23 @@ impl VoiceTurn {
     }
 
     pub(super) fn request(token: CancellationToken) -> Self {
+        Self::with_id(Uuid::new_v4(), token)
+    }
+
+    pub(super) fn with_id(id: Uuid, token: CancellationToken) -> Self {
         Self {
-            id: Uuid::new_v4(),
+            id,
+            speech: None,
+            live: None,
+            native_reply: Arc::default(),
+            deployment: None,
             response_id: Arc::default(),
             output_channel: None,
             output: None,
             received_at: chrono::Utc::now(),
             source_privacy_epoch: None,
             source_relationship_epoch: None,
+            selected_session: None,
             source_event_id: Arc::default(),
             context: Arc::default(),
             token,

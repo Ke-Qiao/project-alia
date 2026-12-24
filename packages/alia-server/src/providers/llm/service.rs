@@ -1,12 +1,16 @@
 //! One model service for profile lifecycle and Rig completion requests.
-//! User history remains a text-only domain record; native transcripts stay in Rig.
+//! The host authorizes native media and tool receipts anew for each model round.
 use std::{
-    collections::BTreeMap,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
+use crate::modules::interaction::plan::{RateLimits, Step, StepUsage};
+use crate::providers::Credential;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
@@ -18,12 +22,11 @@ use rig_core::{
     streaming::{CompletionStream, Item, StreamEvent},
 };
 use serde_json::Value;
-use tokio::sync::RwLock;
 
 use crate::{
     config::{LlmProfileSection, LlmProviderProfileRef, LlmRequestOptionsSection, OpenAiApiFamily},
     modules::platform::lifecycle::{ModuleHealth, ModuleLifecycle},
-    providers::adapter::{ChatMessage, LlmCapabilities},
+    providers::adapter::{ChatMessage, ToolCall},
 };
 
 pub type TextStream = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
@@ -38,29 +41,24 @@ enum Api {
     Gemini,
 }
 
-#[derive(Clone)]
 struct Config {
-    provider_id: String,
     api: Api,
-    api_key: String,
+    credential: Credential,
     base_url: String,
     model: String,
     request: LlmRequestOptionsSection,
-    params: BTreeMap<String, Value>,
     probe: bool,
 }
 
-struct State {
-    config: Option<Config>,
-    model: Option<DynModel<Completion>>,
-    generation: u64,
-}
-
 pub struct LlmService {
+    #[cfg(test)]
+    speech_test: Option<fixture::SpeechTest>,
+    pub(crate) limits: RateLimits,
     name: &'static str,
-    profile_id: String,
-    state: RwLock<State>,
-    stopped: AtomicBool,
+    combinations: Vec<String>,
+    config: Option<Arc<Config>>,
+    model: DynModel<Completion>,
+    stopped: Arc<AtomicBool>,
     lifecycle: Option<Box<dyn ModuleLifecycle>>,
 }
 
@@ -69,41 +67,30 @@ impl LlmService {
         self.name
     }
 
-    /// Current configured identity and output budget for routing, never credentials.
-    /// Injected models without a profile and noop services have no such identity.
-    pub(crate) async fn routing_profile(&self) -> Option<(String, u32)> {
-        self.state
-            .read()
-            .await
-            .config
-            .as_ref()
-            .map(|config| (config.model.clone(), config.request.max_output_tokens))
-    }
-
-    pub fn noop() -> Self {
-        Self {
-            name: "noop_llm",
-            profile_id: "noop".into(),
-            state: RwLock::new(State {
-                config: None,
-                model: None,
-                generation: 0,
-            }),
-            stopped: AtomicBool::new(false),
-            lifecycle: None,
-        }
+    pub fn combinations(&self) -> &[String] {
+        &self.combinations
     }
 
     pub fn from_model(name: &'static str, model: impl Into<DynModel<Completion>>) -> Self {
         Self {
             name,
-            state: RwLock::new(State {
-                config: None,
-                model: Some(model.into()),
-                generation: 0,
-            }),
-            ..Self::noop()
+            combinations: vec!["text".into(), "text_stream".into(), "text_tools".into()],
+            config: None,
+            model: model.into(),
+            stopped: Arc::new(AtomicBool::new(false)),
+            limits: RateLimits::default(),
+            lifecycle: None,
+            #[cfg(test)]
+            speech_test: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tool_calling(mut self, supported: bool) -> Self {
+        if !supported {
+            self.combinations.retain(|c| !c.ends_with("_tools"));
+        }
+        self
     }
 
     /// Lifecycle ownership is independent of the model transport (also useful for local models).
@@ -121,11 +108,12 @@ impl LlmService {
             profile.kind == crate::config::LlmProfileKind::Chat,
             "LLM service requires a chat profile"
         );
-        let (name, api, api_key, base_url, probe) = match provider {
-            LlmProviderProfileRef::TypeSafe(_) => {
-                anyhow::bail!("TypeSafe is a decision provider, not a chat provider")
-            }
-            LlmProviderProfileRef::Noop => return Ok(Self::noop()),
+        crate::config::validate_provider(
+            &format!("deployment.providers.{}", profile.provider),
+            provider,
+        )?;
+        crate::config::validate_profile(&format!("deployment.profiles.{id}"), profile, provider)?;
+        let (name, api, reference, base_url, probe) = match provider {
             LlmProviderProfileRef::OpenAi(config) => {
                 ensure!(cfg!(feature = "llm-openai"), "profile requires llm-openai");
                 (
@@ -134,7 +122,7 @@ impl LlmService {
                         OpenAiApiFamily::ChatCompletions => Api::Chat,
                         OpenAiApiFamily::Responses => Api::Responses,
                     },
-                    config.api_key.clone(),
+                    &config.credential_env,
                     config.base_url.clone(),
                     config.health_probe_enabled,
                 )
@@ -149,7 +137,7 @@ impl LlmService {
                     Api::Anthropic {
                         version: config.version.clone(),
                     },
-                    config.api_key.clone(),
+                    &config.credential_env,
                     config.base_url.clone(),
                     config.health_probe_enabled,
                 )
@@ -159,122 +147,221 @@ impl LlmService {
                 (
                     "gemini",
                     Api::Gemini,
-                    config.api_key.clone(),
+                    &config.credential_env,
                     config.base_url.clone(),
                     config.health_probe_enabled,
                 )
             }
         };
         let config = Config {
-            provider_id: profile.provider.clone(),
             api,
-            api_key,
+            credential: Credential::resolve(reference).with_context(|| {
+                format!("deployment.providers.{}.credential_env", profile.provider)
+            })?,
             base_url,
             model: profile.model.clone(),
             request: profile.request.clone(),
-            params: profile.provider_specific.clone(),
             probe,
         };
-        let model = build_model(&config)?;
+        let model = build_model(&config, &profile.combinations)
+            .with_context(|| format!("deployment.profiles.{id}.combinations"))?;
         Ok(Self {
             name,
-            profile_id: id.into(),
-            state: RwLock::new(State {
-                config: Some(config),
-                model: Some(model),
-                generation: 0,
-            }),
-            stopped: AtomicBool::new(false),
+            combinations: profile.combinations.clone(),
+            config: Some(Arc::new(config)),
+            model,
+            stopped: Arc::new(AtomicBool::new(false)),
+            limits: RateLimits::default(),
             lifecycle: None,
+            #[cfg(test)]
+            speech_test: None,
         })
     }
 
-    async fn request_model(
+    pub(crate) fn check_active(&self) -> Result<()> {
+        Self::check_instance(&self.stopped, self.config.as_deref())
+    }
+
+    /// A client override cannot expand the deployment's grants or silently
+    /// send a turn to another protocol, version or endpoint.
+    pub(crate) fn check_binding(
+        &self,
+        binding: &crate::deployment::ModelBinding,
+        mode: &str,
+    ) -> Result<()> {
+        ensure!(
+            std::ptr::eq(binding.client.as_ref(), self),
+            "model changed during the turn"
+        );
+        ensure!(
+            binding.combinations.iter().any(|name| name == mode)
+                && self.combinations.iter().any(|name| name == mode),
+            "model combination is not bound to this turn"
+        );
+        #[cfg(test)]
+        if binding.protocol == "in-process" {
+            return Ok(());
+        }
+        let Some(config) = &self.config else {
+            ensure!(
+                !mode.starts_with("multimodal"),
+                "native input requires a configured wire"
+            );
+            return Ok(());
+        };
+        let protocol_matches = match &config.api {
+            Api::Chat => binding.protocol == "openai/v1/chat/completions",
+            Api::Responses => binding.protocol == "openai/v1/responses",
+            Api::Anthropic { version } => {
+                binding.protocol.strip_prefix("anthropic/v1/messages@") == Some(version.as_str())
+            }
+            Api::Gemini => binding.protocol == "gemini/v1beta/generateContent",
+        };
+        ensure!(
+            protocol_matches
+                && config.model == binding.model
+                && config.base_url == binding.endpoint
+                && config.credential.reference == binding.credential_env
+                && config.request.max_output_tokens == binding.max_output_tokens,
+            "model transport does not match the turn binding"
+        );
+        Ok(())
+    }
+
+    fn check_instance(stopped: &AtomicBool, config: Option<&Config>) -> Result<()> {
+        ensure!(!stopped.load(Ordering::Acquire), "model service is stopped");
+        if let Some(config) = config {
+            config.credential.check()?;
+        }
+        Ok(())
+    }
+
+    fn request_model(
         &self,
         request: &mut CompletionRequest,
-    ) -> Result<Option<DynModel<Completion>>> {
+        streaming: bool,
+    ) -> Result<(&DynModel<Completion>, Step)> {
+        use rig_core::message::{
+            DocumentSourceKind, ImageMediaType, ToolResultContent, UserContent,
+        };
+        self.check_active()?;
+        super::native::attach(
+            request,
+            self.config
+                .as_ref()
+                .is_some_and(|c| matches!(c.api, Api::Gemini)),
+        )?;
+        // Tool receipts are User messages in Rig. Replaying a receipt still
+        // requires a tool combination even when this round advertises no tools.
+        let mut tools = !request.tools.is_empty() || request.tool_choice.is_some();
+        let mut media = false;
+        for message in &request.chat_history {
+            if let Message::User { content } = message {
+                for part in content {
+                    match part {
+                        UserContent::Text(_) => (),
+                        UserContent::Document(doc)
+                            if doc.media_type
+                                == Some(rig_core::message::DocumentMediaType::TXT)
+                                && matches!(doc.data, DocumentSourceKind::String(_)) =>
+                        {
+                            ()
+                        }
+                        UserContent::ToolResult(result) => {
+                            tools = true;
+                            for part in &result.content {
+                                if let ToolResultContent::Image(image) = part {
+                                    ensure!(
+                                        self.combinations.iter().any(|c| c == "tool_images"),
+                                        "deployment profile lacks required combination tool_images"
+                                    );
+                                    ensure!(
+                                        matches!(
+                                            image.media_type,
+                                            Some(
+                                                ImageMediaType::JPEG
+                                                    | ImageMediaType::PNG
+                                                    | ImageMediaType::WEBP
+                                            )
+                                        ) && matches!(image.data, DocumentSourceKind::Base64(_)),
+                                        "unsupported inline tool image"
+                                    );
+                                }
+                            }
+                        }
+                        _ => media = true,
+                    }
+                }
+            }
+        }
+        let required = match (media, tools, streaming) {
+            (true, true, _) => "multimodal_tools",
+            (true, false, true) => "multimodal_stream",
+            (true, false, false) => "multimodal",
+            (false, true, _) => "text_tools",
+            (false, false, true) => "text_stream",
+            (false, false, false) => "text",
+        };
         ensure!(
-            !self.stopped.load(Ordering::Acquire),
-            "model service is stopped"
+            self.combinations.iter().any(|name| name == required),
+            "deployment profile lacks required combination {required}"
         );
-        let state = self.state.read().await;
-        if let Some(config) = &state.config {
+        if let Some(config) = &self.config {
             ensure!(
-                !config.api_key.trim().is_empty(),
-                "model credential not configured"
+                request.model.is_none()
+                    && request.additional_params.is_none()
+                    && request.provider_options.is_empty()
+                    && request.temperature.is_none()
+                    && request.options.is_default()
+                    && request.documents.is_empty()
+                    && request.output_schema.is_none(),
+                "controlled model request fields cannot be overridden"
             );
-            request.max_tokens = Some(
+            if matches!(config.api, Api::Gemini) {
+                use rig_core::providers::gemini::extension::{
+                    GeminiExt, GeminiOptions, ResponseModality,
+                };
+                // GenerateContent is text-only on output, even for an audio prompt.
+                request.provider_options.insert::<GeminiExt>(
+                    &GeminiOptions::new().response_modalities([ResponseModality::Text]),
+                )?;
+            }
+            let limit = u64::from(config.request.max_output_tokens);
+            ensure!(
                 request
                     .max_tokens
-                    .unwrap_or(config.request.max_output_tokens as u64)
-                    .min(config.request.max_output_tokens as u64),
+                    .is_none_or(|value| value > 0 && value <= limit),
+                "model request token budget exceeded"
             );
-            request.temperature = request
-                .temperature
-                .or(Some(config.request.temperature as f64));
-            request.options.top_p = request
-                .options
-                .top_p
-                .or(config.request.top_p.map(f64::from));
-            if request.options.stop.is_empty() {
-                request.options.stop = config.request.stop_sequences.clone();
-            }
-            if request.output_schema.is_none() {
-                request.output_schema = config
-                    .request
-                    .json_schema
-                    .clone()
-                    .map(|mut schema| {
-                        // Rig reads the OpenAI response schema's name from its title.
-                        if matches!(config.api, Api::Chat | Api::Responses) {
-                            let object = schema
-                                .as_object_mut()
-                                .context("OpenAI response schema must be an object")?;
-                            object.insert(
-                                "title".into(),
-                                Value::String(
-                                    config
-                                        .request
-                                        .json_schema_name
-                                        .clone()
-                                        .unwrap_or_else(|| "alia_response".into()),
-                                ),
-                            );
-                        }
-                        serde_json::from_value(schema).context("invalid response schema")
-                    })
-                    .transpose()?;
-            }
-            let mut params: serde_json::Map<String, Value> =
-                config.params.clone().into_iter().collect();
-            if let Some(value) = &request.additional_params {
-                ensure!(value.is_object(), "provider parameters must be an object");
-                params.extend(value.as_object().unwrap().clone());
-            }
-            for reserved in [
-                "model",
-                "messages",
-                "input",
-                "instructions",
-                "tools",
-                "tool_choice",
-                "stream",
-                "max_tokens",
-                "max_output_tokens",
-                "max_completion_tokens",
-                "contents",
-                "systemInstruction",
-                "system_instruction",
-                "generationConfig",
-                "generation_config",
-                "toolConfig",
-                "tool_config",
-            ] {
-                ensure!(
-                    !params.contains_key(reserved),
-                    "provider parameters cannot override controlled request field {reserved}"
-                );
-            }
+            request.max_tokens = Some(request.max_tokens.unwrap_or(limit));
+            request.temperature = Some(config.request.temperature as f64);
+            request.options.top_p = config.request.top_p.map(f64::from);
+            request.options.stop = config.request.stop_sequences.clone();
+            request.output_schema = config
+                .request
+                .json_schema
+                .clone()
+                .map(|mut schema| {
+                    // Rig reads the OpenAI response schema's name from its title.
+                    if matches!(config.api, Api::Chat | Api::Responses) {
+                        let object = schema
+                            .as_object_mut()
+                            .context("OpenAI response schema must be an object")?;
+                        object.insert(
+                            "title".into(),
+                            Value::String(
+                                config
+                                    .request
+                                    .json_schema_name
+                                    .clone()
+                                    .unwrap_or_else(|| "alia_response".into()),
+                            ),
+                        );
+                    }
+                    serde_json::from_value(schema).context("invalid response schema")
+                })
+                .transpose()?;
+            let mut params = serde_json::Map::new();
             if let Some(value) = config.request.presence_penalty {
                 params.insert("presence_penalty".into(), value.into());
             }
@@ -312,60 +399,56 @@ impl LlmService {
         }
         request.record_telemetry_content = false;
         request.accept_unknown_finish_reasons = false;
+        let bytes = serde_json::to_vec(&request)?.len();
         ensure!(
-            serde_json::to_vec(&request)?.len() <= 4 * 1024 * 1024,
+            bytes <= 4 * 1024 * 1024,
             "model request byte budget exceeded"
         );
-        Ok(state.model.clone())
+        let step = Step::begin(self, required, bytes, request.tools.len())?;
+        Ok((&self.model, step))
     }
 
-    pub async fn completion(&self, mut request: CompletionRequest) -> Result<CompletionResponse> {
-        let Some(model) = self.request_model(&mut request).await? else {
-            return Ok(noop_response());
-        };
-        let response = tokio::time::timeout(MODEL_TIMEOUT, model.call(request))
+    async fn completion(&self, mut request: CompletionRequest) -> Result<CompletionResponse> {
+        crate::media::recheck().await?;
+        let (model, mut step) = self.request_model(&mut request, false)?;
+        let response = tokio::time::timeout_at(step.deadline(MODEL_TIMEOUT), model.call(request))
             .await
-            .context("model deadline exceeded")??;
-        validate_response(&response)?;
+            .context("model deadline exceeded")?
+            .inspect_err(|error| observe_provider_error(&mut step, error))?;
+        self.check_active()?;
+        finish_step(&mut step, &response, false)?;
         Ok(response)
     }
 
-    pub async fn completion_stream(
+    async fn completion_stream(
         &self,
         mut request: CompletionRequest,
-    ) -> Result<CompletionStream> {
-        let model = self
-            .request_model(&mut request)
-            .await?
-            .context("noop model has no completion stream")?;
-        Ok(model.stream(request)?)
+    ) -> Result<(CompletionStream, Step)> {
+        crate::media::recheck().await?;
+        let (model, step) = self.request_model(&mut request, true)?;
+        Ok((model.stream(request)?, step))
     }
 
     pub async fn text(&self, messages: &[ChatMessage]) -> Result<String> {
         let response = self.completion(text_request(messages)?).await?;
-        ensure!(
-            !response
-                .choice
-                .iter()
-                .any(|part| matches!(part, AssistantContent::ToolCall(_))),
-            "text task returned a tool call"
-        );
         Ok(response.text())
     }
 
     pub async fn text_stream(&self, messages: &[ChatMessage]) -> Result<TextStream> {
-        let mut request = text_request(messages)?;
-        let Some(model) = self.request_model(&mut request).await? else {
-            return Ok(Box::pin(futures::stream::once(async {
-                Ok("LLM module not configured".into())
-            })));
-        };
-        let mut stream = model.stream(request)?;
-        let deadline = tokio::time::Instant::now() + MODEL_TIMEOUT;
+        let (mut stream, mut step) = self.completion_stream(text_request(messages)?).await?;
+        let deadline = step.deadline(MODEL_TIMEOUT);
+        // The delivery supervisor may poll this stream long after admission.
+        // Keep the same immutable instance guards through the final frame.
+        let config = self.config.clone();
+        let stopped = self.stopped.clone();
         Ok(Box::pin(async_stream::try_stream! {
             let mut bytes = 0usize;
-            while let Some(item) = tokio::time::timeout_at(deadline, stream.next()).await.context("model deadline exceeded")? {
-                match item? {
+            loop {
+                Self::check_instance(&stopped, config.as_deref())?;
+                let Some(item) = tokio::time::timeout_at(deadline, stream.next()).await.context("model deadline exceeded")? else { break; };
+                Self::check_instance(&stopped, config.as_deref())?;
+                step.first_event();
+                match item.inspect_err(|error| observe_provider_error(&mut step, error))? {
                     Item::Event(StreamEvent::Text { text, .. }) => {
                         if text.len() > MAX_TEXT_BYTES.saturating_sub(bytes) { Err(anyhow::anyhow!("model text byte budget exceeded"))?; }
                         bytes += text.len();
@@ -376,15 +459,140 @@ impl LlmService {
                     _ => {}
                 }
             }
-            let response = tokio::time::timeout_at(deadline, stream.finish()).await.context("model deadline exceeded")??;
-            validate_response(&response)?;
+            let response = tokio::time::timeout_at(deadline, stream.finish()).await.context("model deadline exceeded")?.inspect_err(|error| observe_provider_error(&mut step, error))?;
+            Self::check_instance(&stopped, config.as_deref())?;
+            finish_step(&mut step, &response, false)?;
         }))
     }
 
-    pub async fn tool_choice(&self) -> Result<Option<rig_core::message::ToolChoice>> {
-        use rig_core::message::{ToolChoice, ToolName};
-        let state = self.state.read().await;
-        let Some(value) = state
+    pub(crate) async fn stream_rig_turn(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse> {
+        let (mut stream, mut step) = self.completion_stream(request).await?;
+        let deadline = step.deadline(MODEL_TIMEOUT);
+        while let Some(item) = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .context("model deadline exceeded")?
+        {
+            self.check_active()?;
+            step.first_event();
+            if matches!(
+                item.inspect_err(|error| observe_provider_error(&mut step, error))?,
+                Item::Unknown(_)
+            ) {
+                anyhow::bail!("unsupported provider stream event");
+            }
+        }
+        let response = tokio::time::timeout_at(deadline, stream.finish())
+            .await
+            .context("model deadline exceeded")?
+            .inspect_err(|error| observe_provider_error(&mut step, error))?;
+        self.check_active()?;
+        finish_step(&mut step, &response, true)?;
+        Ok(response)
+    }
+
+    /// A model step bound to the Interaction host that admitted the round.
+    pub(crate) async fn generate_turn(
+        &self,
+        turn_request: crate::agent_runner::ModelTurnRequest,
+    ) -> Result<crate::agent_runner::ModelTurnResponse> {
+        use crate::agent_runner::{ModelTurnContinuity, ModelTurnResponse, RunnerMessage};
+        use rig_core::message::UserContent;
+
+        ensure!(
+            !turn_request.messages.is_empty(),
+            "tool run requires an initial prompt"
+        );
+        #[cfg(test)]
+        if let Some(protocol) = &self.speech_test {
+            return self.test_speech_turn(protocol, turn_request).await;
+        }
+        let mut history = Vec::with_capacity(turn_request.messages.len());
+        for message in turn_request.messages {
+            match message {
+                RunnerMessage::System(content) => history.push(Message::system(content)),
+                RunnerMessage::User(content) => history.push(Message::user(content)),
+                RunnerMessage::Assistant {
+                    text,
+                    tool_calls,
+                    continuity,
+                } => {
+                    if let Some(state) = continuity {
+                        history.push((*state.native).clone());
+                    } else {
+                        ensure!(
+                            tool_calls.is_empty(),
+                            "tool calls require their original model response"
+                        );
+                        history.push(Message::assistant(text));
+                    }
+                }
+                RunnerMessage::ToolResults(results) => {
+                    let Some(Message::Assistant(assistant)) = history.last() else {
+                        anyhow::bail!("tool results require the original assistant message");
+                    };
+                    ensure!(
+                        !results.is_empty() && results.len() == assistant.tool_calls().count(),
+                        "incomplete tool results batch"
+                    );
+                    let mut receipts = results
+                        .into_iter()
+                        .map(|entry| (entry.result.call_id.clone(), entry))
+                        .collect::<std::collections::HashMap<_, _>>();
+                    let mut parts = Vec::with_capacity(receipts.len());
+                    for call in assistant.tool_calls() {
+                        let entry = receipts
+                            .remove(call.id.wire().as_ref())
+                            .context("tool result does not match its call")?;
+                        ensure!(
+                            call.function.name.as_str() == entry.tool_name,
+                            "tool result name mismatch"
+                        );
+                        ensure!(
+                            entry.result.presentation.is_none()
+                                || (entry.result.success && entry.origin.is_some()),
+                            "native result lacks execution provenance"
+                        );
+                        let content =
+                            presentation_to_rig_content(entry.result.model_presentation())?;
+                        let result = if entry.result.success {
+                            call.result(content)
+                        } else {
+                            call.error_result(content)
+                        };
+                        parts.push(UserContent::ToolResult(result));
+                    }
+                    history.push(Message::User { content: parts });
+                }
+            }
+        }
+
+        let mut request = CompletionRequest::new(Message::user("Continue."));
+        request.chat_history = history;
+        request.tools = turn_request
+            .tools
+            .iter()
+            .map(to_rig_tool_definition)
+            .collect::<Result<Vec<_>>>()?;
+        request.tool_choice = turn_request
+            .tool_choice
+            .map(to_rig_tool_choice)
+            .transpose()?;
+
+        let response = self.stream_rig_turn(request).await?;
+        Ok(ModelTurnResponse {
+            audio: None,
+            text: response.text(),
+            tool_calls: response_tool_calls(&response),
+            continuity: response.message().map(ModelTurnContinuity::new),
+        })
+    }
+
+    pub async fn default_tool_choice(&self) -> Result<Option<crate::agent_runner::ToolChoice>> {
+        use crate::agent_runner::ToolChoice;
+        let Some(value) = self
             .config
             .as_ref()
             .and_then(|config| config.request.tool_choice.as_deref())
@@ -395,31 +603,74 @@ impl LlmService {
             "auto" => ToolChoice::Auto,
             "none" => ToolChoice::None,
             "required" | "any" => ToolChoice::Required,
-            name => ToolChoice::Specific {
-                function_names: vec![ToolName::new(name)?],
-            },
+            name => {
+                crate::tools::entry::validate_tool_name(name)?;
+                ToolChoice::Specific(vec![name.to_string()])
+            }
         }))
     }
+}
 
-    pub async fn llm_capabilities(&self) -> LlmCapabilities {
-        let state = self.state.read().await;
-        let mut result = LlmCapabilities::minimal(self.name);
-        if state.model.is_some() {
-            result.supports_streaming = true;
-            result.supports_tool_calling = true;
-            result.supports_streaming_tool_calls = true;
-            result.supports_system_messages = true;
-            result.supports_json_mode = true;
-            result.supports_parallel_tool_calls = true;
-        }
-        if let Some(config) = &state.config {
-            result.max_output_tokens = Some(config.request.max_output_tokens);
-            result
-                .provider_specific
-                .insert("model".into(), config.model.clone().into());
-        }
-        result
+pub(crate) fn response_tool_calls(response: &CompletionResponse) -> Vec<ToolCall> {
+    response
+        .tool_calls()
+        .map(|call| ToolCall {
+            call_id: call.id.to_string(),
+            tool_name: call.function.name.to_string(),
+            arguments: Value::Object(call.function.arguments.clone()),
+        })
+        .collect()
+}
+
+pub(crate) fn to_rig_tool_choice(
+    choice: crate::agent_runner::ToolChoice,
+) -> Result<rig_core::message::ToolChoice> {
+    use crate::agent_runner::ToolChoice;
+    use rig_core::message::{ToolChoice as RigChoice, ToolName};
+    Ok(match choice {
+        ToolChoice::Auto => RigChoice::Auto,
+        ToolChoice::None => RigChoice::None,
+        ToolChoice::Required => RigChoice::Required,
+        ToolChoice::Specific(names) => RigChoice::Specific {
+            function_names: names
+                .into_iter()
+                .map(ToolName::new)
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+        },
+    })
+}
+
+pub(crate) fn to_rig_tool_definition(
+    tool: &crate::providers::adapter::ToolDefinition,
+) -> Result<rig_core::completion::ToolDefinition> {
+    Ok(rig_core::completion::ToolDefinition::new(
+        rig_core::message::ToolName::new(tool.name.clone())?,
+        tool.description.clone(),
+        tool.parameters.clone(),
+    ))
+}
+
+pub(crate) fn presentation_to_rig_content(
+    presentation: crate::tools::entry::ToolPresentation,
+) -> Result<Vec<rig_core::message::ToolResultContent>> {
+    use crate::tools::entry::ToolContentPart;
+    use rig_core::message::{ImageMediaType, MimeType, ToolResultContent};
+
+    let mut out = Vec::with_capacity(presentation.as_parts().len().max(1));
+    for part in presentation.into_parts() {
+        out.push(match part {
+            ToolContentPart::Text { text } => ToolResultContent::text(text),
+            ToolContentPart::Json { value } => ToolResultContent::json(value),
+            ToolContentPart::ImageBase64 { data, mime_type } => {
+                let media = ImageMediaType::from_mime_type(mime_type.as_str());
+                ToolResultContent::image_base64(data, media, None)
+            }
+        });
     }
+    if out.is_empty() {
+        anyhow::bail!("empty native tool result");
+    }
+    Ok(out)
 }
 
 pub fn text_request(messages: &[ChatMessage]) -> Result<CompletionRequest> {
@@ -442,6 +693,50 @@ pub fn text_request(messages: &[ChatMessage]) -> Result<CompletionRequest> {
     Ok(request)
 }
 
+fn observe_provider_error(step: &mut Step, error: &rig_core::ProviderError) {
+    if error
+        .provider_response_status()
+        .is_some_and(|status| status.as_u16() == 429)
+    {
+        step.rate_limited();
+    }
+}
+
+fn finish_step(step: &mut Step, response: &CompletionResponse, allow_tools: bool) -> Result<()> {
+    let proposals = response
+        .choice
+        .iter()
+        .filter(|c| matches!(c, AssistantContent::ToolCall(_)))
+        .count();
+    let valid = validate_response(response).and_then(|()| {
+        ensure!(
+            allow_tools
+                || (proposals == 0 && response.finish_reason() != Some(FinishReason::ToolCalls)),
+            "text task returned a tool call"
+        );
+        Ok(())
+    });
+    let terminal = match response.finish_reason() {
+        _ if response.aborted.is_some() => "cancelled",
+        Some(FinishReason::Length) => "truncated",
+        Some(FinishReason::ContentFilter) => "refused",
+        _ if valid.is_err() => "failed",
+        _ if proposals > 0 => "tool_proposal",
+        _ => "completed",
+    };
+    step.finish(
+        terminal,
+        proposals,
+        StepUsage {
+            input_tokens: response.usage.input_tokens,
+            cached_input_tokens: response.usage.cached_input_tokens,
+            output_tokens: response.usage.output_tokens,
+            cost_usd: response.usage.cost.as_ref().map(|cost| cost.total),
+        },
+    );
+    valid
+}
+
 pub fn validate_response(response: &CompletionResponse) -> Result<()> {
     ensure!(
         response.error.is_none() && response.aborted.is_none(),
@@ -455,31 +750,90 @@ pub fn validate_response(response: &CompletionResponse) -> Result<()> {
         "model response has no successful terminal"
     );
     let mut ids = std::collections::HashSet::new();
+    let gemini = response.origin.api.as_str() == "gemini.generate_content";
     for content in &response.choice {
+        ensure!(
+            matches!(
+                content,
+                AssistantContent::Text(_)
+                    | AssistantContent::Reasoning(_)
+                    | AssistantContent::ToolCall(_)
+            ),
+            "unexpected model output part"
+        );
+        if gemini {
+            // Rig would omit malformed signatures on replay. Stop before any
+            // proposal leaves the model service, including parallel batches.
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let item = content
+                .native_item()
+                .context("missing native GenerateContent part")?;
+            ensure!(
+                item.get("inlineData").is_none() && item.get("fileData").is_none(),
+                "unexpected media in text output"
+            );
+            if let Some(signature) = item.get("thoughtSignature") {
+                ensure!(
+                    signature
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && STANDARD.decode(s).is_ok()),
+                    "invalid model protocol signature"
+                );
+            }
+            if let AssistantContent::ToolCall(call) = content {
+                let model = &response.origin.model;
+                let original = item
+                    .get("functionCall")
+                    .context("missing native function call")?;
+                if let Some(id) = original.get("id") {
+                    ensure!(
+                        id.as_str() == Some(call.id.wire().as_ref()),
+                        "changed model call identity"
+                    );
+                }
+                if ids.is_empty()
+                    && rig_core::providers::gemini::completion::requires_tool_call_id(model)
+                    && model.trim_start_matches("models/").starts_with("gemini-")
+                {
+                    ensure!(
+                        item.get("thoughtSignature").is_some(),
+                        "missing model protocol signature"
+                    );
+                }
+            }
+        }
         if let AssistantContent::ToolCall(call) = content {
             ensure!(
                 call.function.invalid_arguments.is_none(),
                 "invalid tool arguments"
             );
-            ensure!(ids.insert(call.id.clone()), "duplicate tool call identity");
+            ensure!(
+                !call.id.wire().trim().is_empty(),
+                "empty tool call identity"
+            );
+            ensure!(ids.insert(call.id.wire()), "duplicate tool call identity");
             ensure!(!call.function.name.trim().is_empty(), "empty tool name");
         }
     }
+    let text = response.text();
+    // GenerateContent explicitly requests TEXT. Other text protocols can
+    // deliberately return a blank text part, which P1 records as silence.
+    // Reasoning alone and a tool terminal without calls are never answers.
+    let text_terminal = response.finish_reason() == Some(FinishReason::Stop)
+        && response
+            .choice
+            .iter()
+            .any(|part| matches!(part, AssistantContent::Text(_)))
+        && (!gemini || !text.trim().is_empty());
     ensure!(
-        response.text().len() <= MAX_TEXT_BYTES,
+        !ids.is_empty() || text_terminal,
+        "model terminal lacks the requested text or tool calls"
+    );
+    ensure!(
+        text.len() <= MAX_TEXT_BYTES,
         "model text byte budget exceeded"
     );
     Ok(())
-}
-
-fn noop_response() -> CompletionResponse {
-    CompletionResponse::new(
-        vec![AssistantContent::text("LLM module not configured")],
-        Default::default(),
-        rig_core::message::Origin::new("alia.noop", "noop", "noop"),
-        Value::Null,
-    )
-    .with_finish_reason(FinishReason::Stop)
 }
 
 #[cfg(any(
@@ -502,7 +856,7 @@ fn http_client() -> Result<reqwest::Client> {
     feature = "llm-anthropic",
     feature = "llm-gemini"
 ))]
-fn build_model(config: &Config) -> Result<DynModel<Completion>> {
+fn build_model(config: &Config, combinations: &[String]) -> Result<DynModel<Completion>> {
     let url = reqwest::Url::parse(&config.base_url).context("invalid model endpoint")?;
     ensure!(
         matches!(url.scheme(), "http" | "https")
@@ -516,23 +870,78 @@ fn build_model(config: &Config) -> Result<DynModel<Completion>> {
         !config.model.trim().is_empty() && config.request.max_output_tokens > 0,
         "invalid model profile"
     );
+    // Protocol evidence and explicit declarations grant combinations. The
+    // actual Rig wire can only veto them if replay would downgrade a part.
+    let verify = |wire: &dyn rig_core::completion::ReplayTarget| -> Result<()> {
+        let replay = wire.accepts(wire.model());
+        if combinations
+            .iter()
+            .any(|name| name.starts_with("multimodal"))
+        {
+            use rig_core::{
+                completion::Media,
+                message::{Audio, AudioMediaType, DocumentSourceKind},
+            };
+            ensure!(
+                matches!(config.api, Api::Gemini) && replay.user_images,
+                "unverified native input protocol"
+            );
+            // Replay replaces an unsupported part with a text description.
+            // Check the inline forms used by native::attach before accepting a profile.
+            for format in [AudioMediaType::WAV, AudioMediaType::MP3] {
+                let audio = Audio {
+                    data: DocumentSourceKind::Base64(String::new()),
+                    media_type: Some(format),
+                };
+                ensure!(
+                    wire.encodes(wire.model(), Media::Audio(&audio)),
+                    "adapter would discard user audio"
+                );
+            }
+        }
+        for name in combinations {
+            match name.as_str() {
+                "tool_images" => ensure!(
+                    replay.tools && replay.tool_result_images,
+                    "adapter would move or discard a tool image"
+                ),
+                "text_tools" | "multimodal_tools" => {
+                    ensure!(replay.tools, "adapter would discard tools")
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    };
     let http = rig_reqwest::ReqwestClient::from(http_client()?);
     Ok(match &config.api {
         Api::Chat | Api::Responses => {
-            let provider = rig_core::providers::openai::OpenAIConfig::new(config.api_key.clone())
-                .with_base_url(config.base_url.clone())
-                .connect(http);
+            let provider =
+                rig_core::providers::openai::OpenAIConfig::new(config.credential.value.clone())
+                    .with_base_url(config.base_url.clone())
+                    .connect(http);
             match config.api {
-                Api::Chat => provider.chat(&config.model).erase(),
-                _ => provider.responses(&config.model).erase(),
+                Api::Chat => {
+                    let model = provider.chat(&config.model);
+                    verify(&model.wire)?;
+                    model.erase()
+                }
+                _ => {
+                    let model = provider.responses(&config.model);
+                    verify(&model.wire)?;
+                    model.erase()
+                }
             }
         }
         Api::Anthropic { version } => {
-            let mut provider =
-                rig_core::providers::anthropic::wire::AnthropicConfig::new(config.api_key.clone())
-                    .with_base_url(config.base_url.clone());
+            let mut provider = rig_core::providers::anthropic::wire::AnthropicConfig::new(
+                config.credential.value.clone(),
+            )
+            .with_base_url(config.base_url.clone());
             provider.version = version.clone();
-            provider.connect(http).completion(&config.model).erase()
+            let model = provider.connect(http).completion(&config.model);
+            verify(&model.wire)?;
+            model.erase()
         }
         Api::Gemini => {
             let root = config
@@ -540,11 +949,20 @@ fn build_model(config: &Config) -> Result<DynModel<Completion>> {
                 .trim_end_matches('/')
                 .strip_suffix("/v1beta")
                 .unwrap_or(config.base_url.trim_end_matches('/'));
-            rig_core::providers::gemini::GeminiConfig::new(config.api_key.clone())
-                .with_base_url(root)
-                .connect(http)
-                .completion(&config.model)
-                .erase()
+            let model =
+                rig_core::providers::gemini::GeminiConfig::new(config.credential.value.clone())
+                    .with_base_url(root)
+                    .connect(http)
+                    .completion(&config.model);
+            verify(&model.wire)?;
+            rig_core::driver::Model::new(
+                super::native::DocumentWire {
+                    inner: model.wire,
+                    office: combinations.iter().any(|s| s == "office_documents"),
+                },
+                model.transport,
+            )
+            .erase()
         }
     })
 }
@@ -553,7 +971,7 @@ fn build_model(config: &Config) -> Result<DynModel<Completion>> {
     feature = "llm-anthropic",
     feature = "llm-gemini"
 )))]
-fn build_model(_: &Config) -> Result<DynModel<Completion>> {
+fn build_model(_: &Config, _: &[String]) -> Result<DynModel<Completion>> {
     anyhow::bail!("no model transport enabled")
 }
 
@@ -586,108 +1004,23 @@ impl ModuleLifecycle for LlmService {
         if self.stopped.load(Ordering::Acquire) {
             return ModuleHealth::Unhealthy("model service stopped".into());
         }
-        let state = self.state.read().await;
-        let Some(config) = state.config.clone() else {
-            drop(state);
+        let Some(config) = &self.config else {
             return match &self.lifecycle {
                 Some(owner) => owner.health_check().await,
                 None => ModuleHealth::Healthy,
             };
         };
-        let generation = state.generation;
-        drop(state);
-        if config.api_key.trim().is_empty() {
-            return ModuleHealth::Unhealthy("model credential not configured".into());
+        if config.credential.check().is_err() {
+            return ModuleHealth::Unhealthy("model credential unavailable".into());
         }
         if !config.probe {
             return ModuleHealth::Degraded("live model probe disabled".into());
         }
-        let health = probe(&config).await;
-        if self.stopped.load(Ordering::Acquire) {
-            return ModuleHealth::Unhealthy("model service stopped".into());
-        }
-        if self.state.read().await.generation != generation {
-            return ModuleHealth::Degraded("model configuration changed during probe".into());
+        let health = probe(config).await;
+        if self.check_active().is_err() {
+            return ModuleHealth::Unhealthy("model instance no longer available".into());
         }
         health
-    }
-    async fn apply_settings(&self, updates: &BTreeMap<String, Value>) -> Result<Vec<String>> {
-        use crate::settings::values::{f32_setting, string_setting, u64_setting};
-        let mut applied = match &self.lifecycle {
-            Some(owner) => owner.apply_settings(updates).await?,
-            None => Vec::new(),
-        };
-        let mut state = self.state.write().await;
-        let Some(mut config) = state.config.clone() else {
-            return Ok(applied);
-        };
-        let owner_applied = applied.len();
-        for (suffix, target) in [
-            ("api_key", &mut config.api_key),
-            ("base_url", &mut config.base_url),
-        ] {
-            let key = format!("core.providers.llm.{}.{suffix}", config.provider_id);
-            if let Some(value) = string_setting(updates, &key) {
-                *target = value;
-                applied.push(key);
-            }
-        }
-        let key = format!("core.profiles.llm.{}.model", self.profile_id);
-        if let Some(value) = string_setting(updates, &key) {
-            config.model = value;
-            applied.push(key);
-        }
-        let key = format!("core.profiles.llm.{}.temperature", self.profile_id);
-        if let Some(value) = f32_setting(updates, &key) {
-            ensure!(value.is_finite(), "invalid temperature");
-            config.request.temperature = value;
-            applied.push(key);
-        }
-        let key = format!("core.profiles.llm.{}.max_output_tokens", self.profile_id);
-        if let Some(value) = u64_setting(updates, &key) {
-            config.request.max_output_tokens =
-                u32::try_from(value).context("invalid token budget")?;
-            applied.push(key);
-        }
-        let key = format!("core.profiles.llm.{}.top_p", self.profile_id);
-        if let Some(value) = f32_setting(updates, &key) {
-            ensure!((0.0..=1.0).contains(&value), "invalid top_p");
-            config.request.top_p = Some(value);
-            applied.push(key);
-        }
-        let key = format!("core.providers.llm.{}.api_family", config.provider_id);
-        if let Some(value) = string_setting(updates, &key) {
-            if matches!(config.api, Api::Chat | Api::Responses) {
-                config.api = match value.as_str() {
-                    "chat_completions" => Api::Chat,
-                    "responses" => Api::Responses,
-                    _ => anyhow::bail!("invalid OpenAI API family"),
-                };
-                applied.push(key);
-            }
-        }
-        let key = format!(
-            "core.providers.llm.{}.health_probe_enabled",
-            config.provider_id
-        );
-        if let Some(value) = updates.get(&key).and_then(Value::as_bool) {
-            config.probe = value;
-            applied.push(key);
-        }
-        let key = format!("core.providers.llm.{}.version", config.provider_id);
-        if let Api::Anthropic { version } = &mut config.api {
-            if let Some(value) = string_setting(updates, &key) {
-                *version = value;
-                applied.push(key);
-            }
-        }
-        if applied.len() > owner_applied {
-            let model = build_model(&config)?;
-            state.config = Some(config);
-            state.model = Some(model);
-            state.generation += 1;
-        }
-        Ok(applied)
     }
 }
 
@@ -707,12 +1040,16 @@ async fn probe(config: &Config) -> ModuleHealth {
         config.model
     );
     let request = client.get(endpoint).timeout(Duration::from_secs(5));
-    let request = match &config.api {
-        Api::Chat | Api::Responses => request.bearer_auth(&config.api_key),
-        Api::Anthropic { version } => request
-            .header("x-api-key", &config.api_key)
-            .header("anthropic-version", version),
-        Api::Gemini => request.header("x-goog-api-key", &config.api_key),
+    let request = if config.credential.value.is_empty() {
+        request
+    } else {
+        match &config.api {
+            Api::Chat | Api::Responses => request.bearer_auth(&config.credential.value),
+            Api::Anthropic { version } => request
+                .header("x-api-key", &config.credential.value)
+                .header("anthropic-version", version),
+            Api::Gemini => request.header("x-goog-api-key", &config.credential.value),
+        }
     };
     match request.send().await {
         Ok(response) if response.status().is_success() => ModuleHealth::Healthy,

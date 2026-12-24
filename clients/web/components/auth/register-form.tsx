@@ -52,7 +52,7 @@ export function RegisterForm() {
   return (
     <Card className="w-full max-w-sm">
       <CardHeader>
-        <CardTitle render={<h1 />}>注册 Alia 账号</CardTitle>
+        <CardTitle className="font-medium text-base" render={<h1 />}>创建账号</CardTitle>
         <CardDescription>此服务上的第一个账号将成为管理员。</CardDescription>
       </CardHeader>
       <CardPanel>
@@ -83,7 +83,7 @@ export function RegisterForm() {
           <Button className="w-full" loading={isMutating} type="submit">注册</Button>
         </Form>
       </CardPanel>
-      <CardFooter className="justify-center gap-1 text-muted-foreground text-sm">
+      <CardFooter className="justify-center gap-1 border-t py-3 text-muted-foreground text-sm">
         已有账号？
         <Button render={<Link href="/login" />} variant="link">登录</Button>
       </CardFooter>

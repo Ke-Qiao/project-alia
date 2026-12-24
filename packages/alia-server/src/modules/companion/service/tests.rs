@@ -5,7 +5,7 @@ use crate::{
         delivery::{DeliveryService, repository::DeliveryRepository},
         interaction::{initiative::Request, response::ResponseCommitter},
     },
-    providers::tts::NoopTts,
+    providers::tts::DisabledTts,
 };
 
 #[tokio::test]
@@ -25,7 +25,7 @@ async fn same_channel_has_one_outstanding_snapshot_and_close_drains_its_original
                 responses: Arc::new(ResponseCommitter::new(
                     sea_orm::DatabaseConnection::Disconnected,
                 )),
-                tts: Arc::new(NoopTts),
+                tts: Arc::new(DisabledTts),
             }),
         );
         f.enable_live(CompanionPolicy {
@@ -67,6 +67,9 @@ async fn same_channel_has_one_outstanding_snapshot_and_close_drains_its_original
         assert!(held_reply.is_closed());
         assert!(mailbox.try_recv().is_err());
         assert_eq!(service.active_requests(), 0);
+        let progress = service.scan_progress();
+        assert_eq!((progress.live.started, progress.live.finished), (1, 1));
+        assert_eq!((progress.live.submitted, progress.live.presented), (0, 0));
         assert_eq!(f.count("companion_admissions").await, 0);
         assert_eq!(f.count("delivery_responses").await, 0);
         assert_eq!(f.count("deliveries").await, 0);

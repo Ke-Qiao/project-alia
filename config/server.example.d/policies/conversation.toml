@@ -1,4 +1,7 @@
 [policies.conversation]
 max_context_messages = 20
 streaming_enabled = true
+focus_enabled = true
+focus_max_messages = 10
+focus_idle_reset_seconds = 600
 

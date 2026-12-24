@@ -1,4 +1,5 @@
 use super::*;
+mod overlap;
 use crate::module::{
     lifecycle::ModuleLifecycle, playback_session::PlaybackSession, traits::AudioPlaybackBackend,
 };
@@ -215,6 +216,10 @@ fn partial_alsa_submission_is_not_replayed_after_explicit_wait() {
     );
     let mut continued = resume(&p, ResumeKind::ExplicitContinue);
     continued.sequence = 3;
+    owner.observe_capture(8, true).unwrap();
+    if let ControlAction::Resume { authorization } = &mut continued.action {
+        authorization.through_sequence = 8;
+    }
     sender.apply_control(&owner, &continued).unwrap();
     assert_eq!(buffer.alsa_chunk(3).0, vec![20, 20, 30, 30]);
     assert_eq!(
@@ -618,6 +623,10 @@ fn confirming_wait_does_not_release_output_or_admit_backchannel() {
     );
     let mut r = resume(&p, ResumeKind::ExplicitContinue);
     r.sequence = 4;
+    owner.observe_capture(8, true).unwrap();
+    if let ControlAction::Resume { authorization } = &mut r.action {
+        authorization.through_sequence = 8;
+    }
     assert_eq!(
         sender.apply_control(&owner, &r).unwrap().snapshot.phase,
         ControlPhase::Running
@@ -967,13 +976,16 @@ fn initiative_register_then_speech_before_start_retains_original_media_for_cpal_
         };
         session.apply_bound_control(&p).unwrap();
         let mut continued = p.clone();
+        session
+            .accept_capture(&capture, 3, true, || Ok(()))
+            .unwrap();
         continued.command.command_id = uuid::Uuid::new_v4();
         continued.command.sequence = 4;
         continued.command.action = ControlAction::Resume {
             authorization: ResumeAuthorization {
                 kind: ResumeKind::ExplicitContinue,
                 detection_id: uuid::Uuid::new_v4(),
-                through_sequence: 2,
+                through_sequence: 3,
             },
         };
         assert_eq!(

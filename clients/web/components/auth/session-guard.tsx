@@ -2,11 +2,13 @@
 
 import { useRouter } from 'next/navigation';
 import { useEffect } from 'react';
-import { useSWRConfig } from 'swr';
-import { isTayoriKey } from 'tayori';
+import { SWRConfig } from 'swr';
 
 import { Spinner } from '@/components/ui/spinner';
 import { useSession } from '@/lib/auth/session';
+
+// Scope the cache and unsaved component state to one account, including cross-tab changes.
+const privateCache = { provider: () => new Map() };
 
 const pendingScreen = (
   <div className="flex flex-1 items-center justify-center">
@@ -18,17 +20,14 @@ const pendingScreen = (
 export function RequireSession({ children }: React.PropsWithChildren) {
   const session = useSession();
   const router = useRouter();
-  const { mutate } = useSWRConfig();
 
   useEffect(() => {
-    if (session !== null) return;
-    // Cached responses belong to the account that just ended.
-    void mutate(isTayoriKey, undefined, { revalidate: false });
-    router.replace('/login');
-  }, [session, router, mutate]);
+    if (session === null) router.replace('/login');
+  }, [session, router]);
 
   if (!session) return pendingScreen;
-  return children;
+  const { id, role, status } = session.user;
+  return <SWRConfig key={JSON.stringify([id, role, status])} value={privateCache}>{children}</SWRConfig>;
 }
 
 /** Renders children only for a signed-out visitor; a signed-in user goes to the overview. */

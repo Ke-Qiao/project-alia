@@ -5,6 +5,8 @@ import { useSyncExternalStore } from 'react';
 import { createSessionStore, SESSION_STORAGE_KEY } from './session-store';
 import type { SessionSnapshot } from './session-store';
 
+export const ROLE_LABELS = new Map([['admin', '管理员'], ['maintainer', '维护者'], ['user', '成员']]);
+
 export const sessionStore = createSessionStore(() => (typeof window === 'undefined' ? null : window.localStorage));
 
 function subscribe(listener: () => void) {

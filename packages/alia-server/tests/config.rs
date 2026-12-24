@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use alia_server::config::{
-    LlmProfileKind, LlmProviderProfileRef, MemoryCaptureMode, ServerConfig,
-    load_config_with_fragments,
+    DeploymentConfig, LlmProfileKind, LlmProviderProfileRef, MemoryCaptureMode, ServerConfig,
+    commit_deployment, load_config_with_fragments,
 };
 
 #[test]
@@ -146,9 +146,9 @@ fn loads_config_fragments_recursively_in_sorted_order() {
         r#"
 value = "base"
 
-[providers.llm.openai]
-type = "openai"
-base_url = "https://base.example/v1"
+[server]
+port = 1234
+host = "127.0.0.1"
 "#,
     )
     .unwrap();
@@ -157,9 +157,8 @@ base_url = "https://base.example/v1"
         r#"
 value = "second"
 
-[profiles.llm.minor]
-provider = "gemini"
-model = "gemini-2.5-flash"
+[server]
+port = 2345
 "#,
     )
     .unwrap();
@@ -170,59 +169,11 @@ model = "gemini-2.5-flash"
     let loaded = load_config_with_fragments(&config_path).unwrap();
     let loaded: toml::Value = loaded.parse().unwrap();
     assert_eq!(loaded["value"].as_str(), Some("plugin"));
-    assert_eq!(
-        loaded["providers"]["llm"]["openai"]["base_url"].as_str(),
-        Some("https://base.example/v1")
-    );
-    assert_eq!(
-        loaded["profiles"]["llm"]["minor"]["model"].as_str(),
-        Some("gemini-2.5-flash")
-    );
+    assert_eq!(loaded["server"]["host"].as_str(), Some("127.0.0.1"));
+    assert_eq!(loaded["server"]["port"].as_integer(), Some(2345));
     assert!(loaded.get("ignored").is_none());
 
     std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn rejects_legacy_top_level_llm_provider_sections() {
-    let err = toml::from_str::<ServerConfig>(
-        r#"
-[server]
-host = "0.0.0.0"
-port = 3000
-log_level = "info"
-
-[database]
-url = "postgres://alia:alia_dev@localhost/alia?sslmode=disable"
-max_connections = 10
-min_connections = 2
-
-[auth]
-jwt_secret = "change-me-in-production"
-server_keypair_path = "server.key"
-jwt_expiry_hours = 24
-refresh_expiry_days = 30
-argon2_memory_kib = 19456
-argon2_iterations = 2
-argon2_parallelism = 1
-
-[modules]
-stt = "whisper_cpp"
-tts = "gpt_sovits"
-
-[providers.openai]
-api_key = ""
-base_url = "https://api.openai.com/v1"
-api_family = "chat_completions"
-health_probe_enabled = false
-"#,
-    )
-    .unwrap_err();
-
-    assert!(
-        err.to_string().contains("unknown field `openai`"),
-        "unexpected error: {err}"
-    );
 }
 
 #[test]
@@ -230,50 +181,32 @@ fn parses_split_example_config() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let config = ServerConfig::load(&workspace.join("config/server.example.toml")).unwrap();
 
-    assert_eq!(config.modules.stt, "whisper_cpp");
-    assert_eq!(config.modules.tts, "gpt_sovits");
-    assert_eq!(config.llm.roles.minor, "minor");
-    assert_eq!(config.llm.roles.major, "major");
-    assert!(config.llm.roles.memory_capture.is_none());
-    assert_eq!(
-        config.llm.roles.sentence_expression.as_deref(),
-        Some("sentence_expression")
-    );
-    assert_eq!(config.llm.roles.embedding, "embedding");
-    let minor_llm = config.profiles.llm_profile("minor").unwrap();
-    assert_eq!(minor_llm.provider, "gemini");
-    assert_eq!(minor_llm.model, "gemini-2.5-flash");
-    assert_eq!(minor_llm.kind, LlmProfileKind::Chat);
-    assert_eq!(minor_llm.request.temperature, 0.4);
-    let major_llm = config.profiles.llm_profile("major").unwrap();
-    assert_eq!(major_llm.provider, "local_openai");
-    assert_eq!(major_llm.model, "qwen2.5-7b-instruct");
-    assert_eq!(major_llm.request.max_output_tokens, 4096);
-    let LlmProviderProfileRef::OpenAi(local_openai) =
-        config.llm_provider_profile("local_openai").unwrap()
-    else {
-        panic!("local_openai should be OpenAI-compatible");
+    assert_eq!(config.modules.runner_name(), "rig");
+    let d = &config.deployment;
+    assert_eq!(d.version, 1);
+    assert_eq!(d.conversation, "chat");
+    assert!(d.memory_capture.is_none() && d.maintenance.is_none());
+    assert!(d.insights.is_none() && d.cache_review.is_none());
+    assert!(d.embedding.is_none() && d.stt.is_none() && d.tts.is_none());
+    assert!(!d.easy_turn.enabled);
+    assert_eq!(d.profiles.len(), 1);
+    assert_eq!(d.providers.len(), 1);
+    let chat = d.llm_profile(&d.conversation).unwrap();
+    assert_eq!(chat.provider, "local");
+    assert_eq!(chat.model, "qwen2.5-7b-instruct");
+    assert_eq!(chat.kind, LlmProfileKind::Chat);
+    assert_eq!(chat.request.max_output_tokens, 4096);
+    assert_eq!(chat.combinations, ["text", "text_stream", "text_tools"]);
+    let LlmProviderProfileRef::OpenAi(provider) = d.llm_provider_profile("local").unwrap() else {
+        panic!("expected local OpenAI-compatible endpoint")
     };
-    assert_eq!(local_openai.base_url, "http://127.0.0.1:1234/v1");
-    let embedding = config.profiles.llm_profile("embedding").unwrap();
-    assert_eq!(embedding.provider, "openai");
-    assert_eq!(embedding.kind, LlmProfileKind::Embedding);
-    assert_eq!(embedding.model, "text-embedding-3-small");
-    assert_eq!(embedding.dimensions, Some(1536));
-    let sentence_expression = config.profiles.llm_profile("sentence_expression").unwrap();
-    assert_eq!(sentence_expression.kind, LlmProfileKind::Chat);
-    assert!(sentence_expression.request.json_mode);
-    assert_eq!(
-        config.providers.whisper_cpp.endpoint,
-        "http://localhost:8080"
-    );
-    assert_eq!(
-        config.providers.gpt_sovits.endpoint,
-        "http://localhost:9880/tts"
-    );
-    assert_eq!(config.providers.gpt_sovits.max_speed_factor, 1.15);
-    assert_eq!(config.providers.gpt_sovits.max_pitch_shift_semitones, 2.0);
-    let default_voice = config.profiles.default_voice_profile();
+    assert_eq!(provider.base_url, "http://127.0.0.1:1234/v1");
+    assert!(provider.credential_env.is_empty());
+    assert_eq!(d.whisper_cpp.endpoint, "http://localhost:8080");
+    assert_eq!(d.gpt_sovits.endpoint, "http://localhost:9880/tts");
+    assert_eq!(d.gpt_sovits.max_speed_factor, 1.15);
+    assert_eq!(d.gpt_sovits.max_pitch_shift_semitones, 2.0);
+    let default_voice = &config.profiles.voice[&config.profiles.default_voice];
     assert_eq!(default_voice.language, "zh");
     assert!(default_voice.provider_specific.contains_key("speed_factor"));
     assert_eq!(config.policies.conversation.max_context_messages, 20);
@@ -303,7 +236,8 @@ fn parses_split_example_config() {
         vec![
             "core".to_string(),
             "preference".to_string(),
-            "relationship".to_string()
+            "relationship".to_string(),
+            "episodic".to_string()
         ]
     );
     assert_eq!(config.policies.memory.max_injected_memory_chars, 1200);
@@ -323,10 +257,6 @@ fn parses_split_example_config() {
     );
     assert!(config.policies.expression.enabled);
     assert_eq!(config.policies.expression.default_style, "gentle");
-    assert!(config.policies.expression.sentence_llm.enabled);
-    assert_eq!(config.policies.expression.sentence_llm.timeout_ms, 250);
-    assert_eq!(config.policies.expression.sentence_llm.min_confidence, 0.65);
-    assert!(config.policies.expression.sentence_llm.cache_enabled);
     assert!(config.profiles.expression_styles.contains_key("gentle"));
     assert_eq!(
         config
@@ -361,238 +291,363 @@ fn parses_split_example_config() {
     );
 }
 
-fn decision_config() -> ServerConfig {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    ServerConfig::load(&workspace.join("config/server.example.toml")).unwrap()
+struct Base(std::path::PathBuf);
+impl Base {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("alia-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.canonicalize().unwrap().join("server.toml");
+        std::fs::write(&path, include_str!("../../../config/server.example.toml")).unwrap();
+        Self(path)
+    }
+
+    fn deployment(&self) -> DeploymentConfig {
+        let loaded = ServerConfig::load(&self.0).unwrap();
+        assert_eq!(loaded.config_path, self.0);
+        loaded.deployment
+    }
+}
+impl Drop for Base {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(self.0.parent().unwrap()).unwrap();
+    }
 }
 
 #[test]
-fn decision_profile_is_optional_and_rejects_wrong_protocol_or_mutable_identity() {
-    use alia_server::config::LlmRolesSection;
-    assert_eq!(
-        toml::from_str::<LlmRolesSection>("").unwrap().routing,
-        "legacy"
-    );
-    let mut config = decision_config();
-    assert_eq!(config.llm.roles.routing, "legacy");
-    config.validate_routing_profile().unwrap();
-    config.llm.roles.routing = "jev".into();
-    config.validate_routing_profile().unwrap();
-    for role in ["", "missing", "minor", "embedding", "noop"] {
-        let mut bad = config.clone();
-        bad.llm.roles.routing = role.into();
-        assert!(bad.validate_routing_profile().is_err(), "role {role}");
-    }
-    for model in [
-        "jev",
-        "jev-latest",
-        "jev-preview",
-        "jev-1.14",
-        "jev-1.14.0-preview",
-        "typesafe/jev-router",
-        "typesafe/jev-1.14",
-    ] {
-        let mut bad = config.clone();
-        bad.profiles.llm.get_mut("jev").unwrap().model = model.into();
-        assert!(bad.validate_routing_profile().is_err(), "model {model}");
-    }
-    let mut bad = config.clone();
-    bad.profiles.llm.get_mut("jev").unwrap().provider = "openai".into();
-    assert!(bad.validate_routing_profile().is_err());
-    let mut bad = config.clone();
-    bad.profiles.llm.get_mut("jev").unwrap().kind = LlmProfileKind::Chat;
-    assert!(bad.validate_routing_profile().is_err());
-}
-
-#[test]
-fn decision_openrouter_request_and_returned_identity_are_pinned_separately() {
-    let mut config = decision_config();
-    config.llm.roles.routing = "jev".into();
-    let profile = config.profiles.llm.get_mut("jev").unwrap();
-    profile.model = "typesafe/jev-1.14".into();
-    profile.provider_specific.insert(
-        "expected_model".into(),
-        serde_json::json!("typesafe/jev-1.14-20261014"),
-    );
-    config.validate_routing_profile().unwrap();
-    for expected in [
-        "typesafe/jev-1.14",
-        "typesafe/jev-1.14-latest",
-        "typesafe/jev-1.14-20261399",
-        "typesafe/jev-1.13-20261014",
-        "jev-1.14.0",
-    ] {
-        let mut bad = config.clone();
-        bad.profiles
-            .llm
-            .get_mut("jev")
-            .unwrap()
-            .provider_specific
-            .insert("expected_model".into(), serde_json::json!(expected));
-        assert!(
-            bad.validate_routing_profile().is_err(),
-            "expected {expected}"
-        );
-    }
-    config.profiles.llm.get_mut("jev").unwrap().model = "typesafe/jev-1.14-20261014".into();
-    config
-        .profiles
-        .llm
-        .get_mut("jev")
-        .unwrap()
-        .provider_specific
-        .clear();
-    config.validate_routing_profile().unwrap();
-}
-
-#[test]
-fn decision_settings_validate_atomically_and_do_not_accept_chat_parameters() {
+fn deployment_openapi_schema_matches_tagged_provider_wire_objects() {
     use serde_json::json;
-    use std::collections::BTreeMap;
-    let mut config = decision_config();
-    for (key, value) in [
-        ("core.llm.roles.routing", json!(false)),
-        ("core.llm.roles.routing", serde_json::Value::Null),
-        ("core.llm.roles.routing", json!("missing")),
-        ("core.profiles.llm.jev.model", json!("jev-latest")),
-        ("core.profiles.llm.jev.kind", json!("chat")),
-        ("core.profiles.llm.jev.provider", json!("openai")),
-        ("core.profiles.llm.jev.temperature", json!(0.5)),
-        (
-            "core.profiles.llm.jev.provider_specific.expected_model",
-            json!(false),
-        ),
-        ("core.providers.llm.typesafe.type", json!("openai")),
-        (
-            "core.providers.llm.typesafe.base_url",
-            json!("http://example.com/decisions"),
-        ),
-        (
-            "core.providers.llm.typesafe.base_url",
-            json!("https://user:secret@example.com/decisions"),
-        ),
-        ("core.providers.llm.typesafe.api_key_env", json!("BAD=ENV")),
-    ] {
-        let old = config.clone();
-        let changes = BTreeMap::from([
-            ("core.llm.roles.routing".into(), json!("jev")),
-            (key.into(), value),
-        ]);
-        assert!(
-            config.apply_routing_settings(&changes).is_err(),
-            "key {key}"
-        );
-        assert_eq!(config.llm.roles.routing, old.llm.roles.routing);
-        assert_eq!(
-            config.profiles.llm["jev"].model,
-            old.profiles.llm["jev"].model
-        );
+    use utoipa::OpenApi;
+
+    #[derive(OpenApi)]
+    #[openapi(components(schemas(DeploymentConfig)))]
+    struct DeploymentDoc;
+
+    let mut schema = serde_json::to_value(DeploymentDoc::openapi()).unwrap();
+    schema["$ref"] = json!("#/components/schemas/DeploymentConfig");
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let base = Base::new();
+    let mut document = serde_json::to_value(base.deployment()).unwrap();
+    for tag in ["openai", "anthropic", "gemini"] {
+        document["providers"]["local"] = json!({
+            "type": tag,
+            "base_url": "http://127.0.0.1:9/v1",
+            "credential_env": ""
+        });
+        let deployment: DeploymentConfig = serde_json::from_value(document.clone()).unwrap();
+        validator.validate(&document).unwrap();
+        validator
+            .validate(&serde_json::to_value(deployment).unwrap())
+            .unwrap();
+        for field in ["type", "credential_env", "base_url"] {
+            let mut missing = document.clone();
+            missing["providers"]["local"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(!validator.is_valid(&missing));
+            assert!(serde_json::from_value::<DeploymentConfig>(missing).is_err());
+        }
+        for (field, value) in [
+            ("type", "unknown"),
+            ("api_key", "plaintext"),
+            ("api_family", "unknown"),
+        ] {
+            let mut invalid = document.clone();
+            invalid["providers"]["local"][field] = json!(value);
+            assert!(!validator.is_valid(&invalid));
+            assert!(serde_json::from_value::<DeploymentConfig>(invalid).is_err());
+        }
     }
-    config
-        .apply_routing_settings(&BTreeMap::from([
-            ("core.llm.roles.routing".into(), json!("jev")),
-            (
-                "core.providers.llm.typesafe.base_url".into(),
-                json!("http://127.0.0.1:12345/v1/systemone"),
-            ),
-        ]))
+}
+
+#[test]
+fn tool_images_require_an_explicit_tool_combination_and_a_suitable_wire_protocol() {
+    use serde_json::json;
+    let mut d = Base::new().deployment();
+    for (provider, allowed) in [
+        (
+            json!({"type":"openai","api_family":"chat_completions"}),
+            false,
+        ),
+        (json!({"type":"openai","api_family":"responses"}), true),
+        (json!({"type":"anthropic"}), true),
+        (json!({"type":"gemini"}), true),
+    ] {
+        let mut wire = provider.clone();
+        wire["base_url"] = json!("http://127.0.0.1:9/v1");
+        wire["credential_env"] = json!("");
+        d.providers
+            .insert("local".into(), serde_json::from_value(wire).unwrap());
+        for (tools, expected) in [
+            (None, false),
+            (Some("text_tools"), allowed),
+            (Some("multimodal_tools"), provider["type"] == "gemini"),
+        ] {
+            let profile = d.profiles.get_mut("chat").unwrap();
+            profile.combinations = ["text", "tool_images"]
+                .into_iter()
+                .chain(tools)
+                .map(str::to_owned)
+                .collect();
+            let result = d.validate();
+            assert_eq!(
+                result.is_ok(),
+                expected,
+                "{provider:?}, {tools:?}, {result:?}"
+            );
+            if let Err(error) = result {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("deployment.profiles.chat.combinations")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_combinations_budgets_and_protected_fields_fail_before_publication_and_on_load() {
+    use serde_json::json;
+    let base = Base::new();
+    let original = std::fs::read_to_string(&base.0).unwrap();
+    let mut next = base.deployment();
+    next.version += 1;
+    let valid = serde_json::to_value(next).unwrap();
+    for (pointer, bad, field) in [
+        ("/version", json!(0), "deployment.version"),
+        ("/conversation", json!("missing"), "deployment.conversation"),
+        (
+            "/memory_capture",
+            json!("missing"),
+            "deployment.memory_capture",
+        ),
+        ("/maintenance", json!("missing"), "deployment.maintenance"),
+        ("/insights", json!("missing"), "deployment.insights"),
+        ("/cache_review", json!("missing"), "deployment.cache_review"),
+        ("/embedding", json!("chat"), "deployment.embedding"),
+        ("/stt", json!("wrong"), "deployment.stt"),
+        ("/tts", json!("wrong"), "deployment.tts"),
+        (
+            "/easy_turn/timeout_ms",
+            json!(0),
+            "deployment.easy_turn.timeout_ms",
+        ),
+        (
+            "/whisper_cpp/request_timeout_sec",
+            json!(3600),
+            "deployment.whisper_cpp.request_timeout_sec",
+        ),
+        (
+            "/gpt_sovits/min_speed_factor",
+            json!(2.0),
+            "deployment.gpt_sovits",
+        ),
+        (
+            "/profiles/chat/provider",
+            json!("missing"),
+            "deployment.profiles.chat.provider",
+        ),
+        (
+            "/profiles/chat/model",
+            json!("../escape"),
+            "deployment.profiles.chat.model",
+        ),
+        (
+            "/profiles/chat/combinations",
+            json!(["text", "text"]),
+            "deployment.profiles.chat.combinations",
+        ),
+        (
+            "/profiles/chat/combinations",
+            json!(["image", "video", "audio"]),
+            "deployment.profiles.chat.combinations",
+        ),
+        (
+            "/profiles/chat/combinations",
+            json!(["text", "multimodal"]),
+            "deployment.profiles.chat.combinations",
+        ),
+        (
+            "/profiles/chat/combinations",
+            json!(["text", "video_without_audio"]),
+            "deployment.profiles.chat.combinations",
+        ),
+        (
+            "/profiles/chat/provider_specific",
+            json!({"model":"override"}),
+            "deployment.profiles.chat.provider_specific",
+        ),
+        (
+            "/profiles/chat/provider_specific",
+            json!({"generationConfig":{"maxOutputTokens":9}}),
+            "deployment.profiles.chat.provider_specific",
+        ),
+        (
+            "/profiles/chat/request/max_output_tokens",
+            json!(65537),
+            "deployment.profiles.chat.request.max_output_tokens",
+        ),
+        (
+            "/profiles/chat/request/temperature",
+            json!(-0.01),
+            "deployment.profiles.chat.request.temperature",
+        ),
+        (
+            "/profiles/chat/request/json_schema",
+            json!({"type":"invalid"}),
+            "deployment.profiles.chat.request.json_schema",
+        ),
+        (
+            "/providers/local/credential_env",
+            json!("PATH"),
+            "deployment.providers.local.credential_env",
+        ),
+        (
+            "/providers/local/credential_env",
+            json!("ALIA_MODEL_BAD=VAR"),
+            "deployment.providers.local.credential_env",
+        ),
+        (
+            "/providers/local/base_url",
+            json!("https://test.invalid/v1"),
+            "deployment.providers.local.credential_env",
+        ),
+        (
+            "/providers/local/base_url",
+            json!("http://test.invalid/v1"),
+            "deployment.providers.local.base_url",
+        ),
+        (
+            "/providers/local/base_url",
+            json!("https://user:secret@test.invalid"),
+            "deployment.providers.local.base_url",
+        ),
+        (
+            "/providers/local/base_url",
+            json!("https://test.invalid/?api_key=secret"),
+            "deployment.providers.local.base_url",
+        ),
+    ] {
+        let mut value = valid.clone();
+        *value.pointer_mut(pointer).unwrap() = bad;
+        let candidate: DeploymentConfig = serde_json::from_value(value).unwrap();
+        let error = commit_deployment(&base.0, 1, &candidate).unwrap_err();
+        assert!(error.to_string().contains(field), "{pointer}: {error}");
+        assert_eq!(std::fs::read_to_string(&base.0).unwrap(), original);
+        let mut file: toml::Value = toml::from_str(&original).unwrap();
+        file["deployment"] = toml::Value::try_from(candidate).unwrap();
+        std::fs::write(&base.0, toml::to_string(&file).unwrap()).unwrap();
+        let error = ServerConfig::load(&base.0).unwrap_err();
+        assert!(error.to_string().contains(field), "{pointer}: {error}");
+        std::fs::write(&base.0, &original).unwrap();
+    }
+}
+
+#[test]
+fn rejects_duplicate_ids_unknown_fields_and_any_deployment_fragment() {
+    let base = Base::new();
+    let original = std::fs::read_to_string(&base.0).unwrap();
+    for section in [
+        "[providers.unregistered]",
+        "[llm.roles]",
+        "[profiles.llm.alt]",
+        "[policies.routing]",
+        "[policies.tools]\nllm_candidate_filter_enabled = true",
+        "[policies.expression.sentence_llm]",
+        "[profiles.voice.demo.provider_specific]\ngpt_weights_path = 'change'",
+        "[deployment.profiles.chat.provider_specific]\nmessages = []",
+    ] {
+        std::fs::write(&base.0, format!("{original}\n{section}")).unwrap();
+        assert!(ServerConfig::load(&base.0).is_err(), "{section}");
+    }
+    for (existing, extra) in [
+        ("[modules]", "stt = 'whisper_cpp'"),
+        ("[deployment]", "experimental = false"),
+        ("[deployment.providers.local]", "api_key = 'plaintext'"),
+        ("[deployment.profiles.chat]", "supports_tool_calling = true"),
+        ("[deployment.profiles.chat.request]", "messages = []"),
+        ("[deployment.easy_turn]", "no_such_field = 0"),
+    ] {
+        std::fs::write(
+            &base.0,
+            original.replace(existing, &format!("{existing}\n{extra}")),
+        )
         .unwrap();
-    assert_eq!(config.llm.roles.routing, "jev");
+        let error = ServerConfig::load(&base.0).unwrap_err();
+        assert!(!format!("{error:#}").contains("plaintext"), "{existing}");
+        if existing == "[deployment.providers.local]" {
+            assert!(error.to_string().contains("api_key"));
+        }
+    }
+    std::fs::write(&base.0, original).unwrap();
+    let d = base.deployment();
+    let original = serde_json::to_string(&d).unwrap();
+    for (id, duplicate) in [
+        (
+            "local",
+            serde_json::to_string(&d.providers["local"]).unwrap(),
+        ),
+        ("chat", serde_json::to_string(&d.profiles["chat"]).unwrap()),
+    ] {
+        let field = format!("\"{id}\":");
+        let bad = original.replacen(&field, &format!("{field}{duplicate},{field}"), 1);
+        assert!(
+            serde_json::from_str::<DeploymentConfig>(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate deployment ID")
+        );
+    }
+    let dir = base.0.with_extension("d").join("nested");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("shadow.toml"),
+        "[deployment]\nconversation = 'chat'",
+    )
+    .unwrap();
+    assert!(
+        ServerConfig::load(&base.0)
+            .unwrap_err()
+            .to_string()
+            .contains("shadow.toml")
+    );
 }
 
 #[test]
-fn decision_credentials_use_only_the_selected_environment_and_preserve_explicit_keys() {
-    const CHILD: &str = "ALIA_TEST_DECISION_CREDENTIAL_CHILD";
-    const FILE: &str = "ALIA_TEST_DECISION_SETTINGS_FILE";
-    if std::env::var_os(CHILD).is_none() {
-        struct Directory(std::path::PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = Directory(
-            std::env::temp_dir().join(format!("alia-decision-env-{}", uuid::Uuid::new_v4())),
-        );
-        std::fs::create_dir(&root.0).unwrap();
-        for phase in ["initial", "rotated"] {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args(["--exact", "decision_credentials_use_only_the_selected_environment_and_preserve_explicit_keys"])
-                .env(CHILD, phase)
-                .env(FILE, root.0.join("settings.toml"))
-                .env("TYPESAFE_API_KEY", "isolated-typesafe-key")
-                .env("ALIA_TEST_OTHER_DECISION_KEY", if phase == "initial" { "isolated-other-key" } else { "isolated-other-key-rotated" });
-            for key in [
-                "OPENAI_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "GEMINI_API_KEY",
-                "DATABASE_URL",
-                "ALIA_JWT_SECRET",
-            ] {
-                child.env_remove(key);
-            }
-            assert!(child.status().unwrap().success());
-        }
-        return;
-    }
-    use alia_server::config::{LlmProviderProfileSection, TypeSafeProviderSection};
-    use alia_server::settings::SettingsRegistry;
-    use serde_json::json;
-    let mut config = decision_config();
-    let LlmProviderProfileSection::TypeSafe(provider) = &config.providers.llm["typesafe"] else {
-        panic!("missing provider")
-    };
-    assert!(
-        provider.api_key.is_empty(),
-        "config must retain only explicitly configured credentials"
+fn tasks_reuse_only_explicit_profiles_and_credentials_stay_references() {
+    let base = Base::new();
+    let mut d = base.deployment();
+    d.version += 1;
+    d.memory_capture = Some("chat".into());
+    d.maintenance = Some("chat".into());
+    d.insights = Some("chat".into());
+    d.cache_review = Some("chat".into());
+    d.stt = Some("whisper_cpp".into());
+    d.tts = Some("gpt_sovits".into());
+    let error = commit_deployment(&base.0, 1, &d).unwrap_err();
+    assert!(error.to_string().contains("profiles.default_voice"));
+    let fragments = base.0.with_extension("d");
+    std::fs::create_dir(&fragments).unwrap();
+    std::fs::write(fragments.join("voice.toml"), "[profiles.voice.default]").unwrap();
+    d.easy_turn.enabled = true;
+    d.embedding = Some("vectors".into());
+    d.profiles.insert(
+        "vectors".into(),
+        toml::from_str(
+            "provider='local'\nmodel='fake-embed'\nkind='embedding'\ndimensions=4\ncombinations=[]",
+        )
+        .unwrap(),
     );
-    assert_eq!(provider.resolved_api_key(), "isolated-typesafe-key");
-    let explicit = TypeSafeProviderSection {
-        api_key: "isolated-explicit-key".into(),
-        ..Default::default()
-    };
-    assert_eq!(explicit.resolved_api_key(), "isolated-explicit-key");
-    let path = std::path::PathBuf::from(std::env::var_os(FILE).unwrap());
-    let initial = std::env::var(CHILD).unwrap() == "initial";
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let settings = SettingsRegistry::new();
-        settings.seed_from_config(&config).await;
-        settings.set_persist_path(path.clone()).await;
-        if initial {
-            // Change source A to B without copying A into the desired api_key field.
-            settings
-                .set(
-                    "core.providers.llm.typesafe.api_key_env",
-                    json!("ALIA_TEST_OTHER_DECISION_KEY"),
-                )
-                .await;
-        } else {
-            settings.load_persisted(&path).await.unwrap();
-        }
-        let values = settings
-            .all()
-            .await
-            .into_iter()
-            .map(|(key, entry)| (key, entry.value))
-            .collect();
-        config.apply_routing_settings(&values).unwrap();
-        let LlmProviderProfileSection::TypeSafe(provider) = &config.providers.llm["typesafe"]
-        else {
-            panic!("missing provider")
-        };
-        assert!(provider.api_key.is_empty());
-        assert_eq!(provider.api_key_env, "ALIA_TEST_OTHER_DECISION_KEY");
-        assert_eq!(
-            provider.resolved_api_key(),
-            if initial {
-                "isolated-other-key"
-            } else {
-                "isolated-other-key-rotated"
-            }
-        );
-        settings.save().await.unwrap();
-    });
-    let saved = std::fs::read_to_string(path).unwrap();
-    assert!(!saved.contains("isolated-typesafe-key"));
-    assert!(!saved.contains("isolated-other-key"));
+    d.providers.insert("native".into(),toml::from_str("type='gemini'\nbase_url='https://endpoint.invalid/v1beta'\ncredential_env='ALIA_MODEL_SYNTHETIC'").unwrap());
+    let chat = d.profiles.get_mut("chat").unwrap();
+    chat.provider = "native".into();
+    chat.combinations
+        .extend(["multimodal", "multimodal_tools", "multimodal_stream"].map(str::to_owned));
+    commit_deployment(&base.0, 1, &d).unwrap();
+    assert_eq!(d, base.deployment());
+    let saved = std::fs::read_to_string(&base.0).unwrap();
+    assert!(saved.contains("ALIA_MODEL_SYNTHETIC"));
+    assert!(!saved.contains("api_key"));
+    assert!(saved.contains("# Channel adapters"));
 }

@@ -6,12 +6,12 @@ use alia_server::modules::platform::lifecycle::ModuleHealth;
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-const ROLES: [&str; 5] = [
-    "llm.default",
-    "llm.minor",
-    "llm.major",
-    "llm.memory_capture",
-    "llm.sentence_expression",
+const TASKS: [&str; 5] = [
+    "model.conversation",
+    "model.memory_capture",
+    "model.maintenance",
+    "model.insights",
+    "model.cache_review",
 ];
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -76,7 +76,7 @@ async fn local_provider(
                             }
                             let request = String::from_utf8(request).unwrap();
                             assert!(request.starts_with("GET /v1/models/health-test-model HTTP/1.1\r\n"));
-                            assert!(request.to_ascii_lowercase().contains("\r\nauthorization: bearer local-runtime-health-secret\r\n"));
+                            assert!(!request.to_ascii_lowercase().contains("\r\nauthorization:"));
                             calls.fetch_add(1, Ordering::SeqCst);
                             entered.add_permits(1);
                             if healthy.load(Ordering::SeqCst) {
@@ -99,32 +99,24 @@ async fn local_provider(
 
 #[tokio::test]
 async fn shared_openai_health_is_opt_in_single_probe_and_busy_requests_do_not_queue() {
-    for probe_enabled in [false, true] {
+    for probe_enabled in [true, false] {
         with_fixture(move |mut f| async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .unwrap();
             let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-            f.config.llm.roles.default = "major".into();
-            f.config.llm.roles.minor = "major".into();
-            f.config.llm.roles.major = "major".into();
-            f.config.llm.roles.memory_capture = Some("major".into());
-            f.config.llm.roles.sentence_expression = Some("major".into());
-            f.config.policies.routing.minor_llm_enabled = true;
-            f.config.policies.routing.major_llm_enabled = true;
-            let profile = f.config.profiles.llm.get_mut("major").unwrap();
-            profile.provider = "openai".into();
+            let deployment = &mut f.config.deployment;
+            let id = deployment.conversation.clone();
+            deployment.memory_capture = Some(id.clone());
+            deployment.maintenance = Some(id.clone());
+            deployment.insights = Some(id.clone());
+            deployment.cache_review = Some(id.clone());
+            let profile = deployment.profiles.get_mut(&id).unwrap();
             profile.model = "health-test-model".into();
-            let LlmProviderProfileSection::OpenAi(provider) =
-                f.config.providers.llm.get_mut("openai").unwrap()
-            else {
+            let LlmProviderProfileSection::OpenAi(provider) = deployment.providers.get_mut(&profile.provider).unwrap() else {
                 panic!("OpenAI fixture provider is required");
             };
-            assert!(
-                !provider.health_probe_enabled,
-                "example must keep probes opt-in"
-            );
-            provider.api_key = "local-runtime-health-secret".into();
+            assert!(!provider.health_probe_enabled, "example must keep probes opt-in");
             provider.base_url = endpoint.clone();
             provider.health_probe_enabled = probe_enabled;
             let calls = Arc::new(AtomicUsize::new(0));
@@ -150,31 +142,23 @@ async fn shared_openai_health_is_opt_in_single_probe_and_busy_requests_do_not_qu
                 let url = format!("http://{}/health", runtime.http_addr());
                 let serving = tokio::spawn(runtime.run());
                 let assertions = AssertUnwindSafe(async {
-                    assert!(Arc::ptr_eq(
-                        &state.modules.minor_llm,
-                        &state.modules.major_llm
-                    ));
-                    assert!(Arc::ptr_eq(
-                        &state.modules.major_llm,
-                        state.modules.memory_capture_llm.as_ref().unwrap()
-                    ));
-                    assert!(Arc::ptr_eq(
-                        &state.modules.major_llm,
-                        state.modules.sentence_expression_llm.as_ref().unwrap()
-                    ));
+                    let snapshot = state.modules.deployment.snapshot().unwrap();
+                    for binding in [&snapshot.memory_capture, &snapshot.maintenance, &snapshot.insights, &snapshot.cache_review] {
+                        assert!(Arc::ptr_eq(&snapshot.conversation, binding.as_ref().unwrap()));
+                    }
                     let client = client();
                     if !probe_enabled {
                         let body = response(&client, &url).await;
-                        for role in ROLES {
-                            assert_eq!(body["modules"][role]["status"], "degraded");
+                        for task in TASKS {
+                            assert_eq!(body["modules"][task]["status"], "degraded");
                             assert!(
-                                body["modules"][role]["message"]
+                                body["modules"][task]["message"]
                                     .as_str()
                                     .unwrap()
                                     .contains("probe disabled")
                             );
                         }
-                        assert_eq!(body["modules"]["router"]["status"], "healthy");
+                        assert!(body["modules"].get("router").is_none());
                         let listener = listener.take().unwrap().into_std().unwrap();
                         assert_eq!(
                             listener.accept().unwrap_err().kind(),
@@ -190,25 +174,15 @@ async fn shared_openai_health_is_opt_in_single_probe_and_busy_requests_do_not_qu
                         _ = &mut request => panic!("health finished before its actual probe arrived"),
                     }
                     let updates = std::collections::BTreeMap::from([
-                        ("core.profiles.llm.major.temperature".into(), json!(0.25)),
-                        ("core.policies.routing.timeout_sec".into(), json!(3)),
+                        ("deployment.profiles.chat.request.temperature".into(), json!(0.25)),
                     ]);
                     let reports = tokio::time::timeout(
                         Duration::from_millis(500),
                         state.modules.apply_settings(&updates),
-                    )
-                    .await
-                    .expect("provider and router settings must remain writable during health");
-                    assert_eq!(
-                        reports.iter().filter(|report| report.applied.iter().any(|key|
-                            key == "core.profiles.llm.major.temperature"
-                        )).count(),
-                        1
-                    );
-                    assert!(reports.iter().any(|report| report.applied.iter().any(|key|
-                        key == "core.policies.routing.timeout_sec"
-                    )));
-                    assert!(reports.iter().all(|report| report.error.is_none()));
+                    ).await.expect("a probe must not block independent settings");
+                    assert!(reports.is_empty());
+                    let active = state.modules.deployment.snapshot().unwrap();
+                    assert!(Arc::ptr_eq(&active, &snapshot));
                     let busy = tokio::time::timeout(
                         Duration::from_secs(2),
                         futures::future::join_all((0..4).map(|_| response(&client, &url))),
@@ -227,15 +201,13 @@ async fn shared_openai_health_is_opt_in_single_probe_and_busy_requests_do_not_qu
                     let body = request.await;
                     assert!(started.elapsed() >= Duration::from_millis(4500));
                     assert!(started.elapsed() < Duration::from_secs(7));
-                    for role in ROLES {
-                        assert_eq!(body["modules"][role], json!({
-                            "status":"degraded", "message":"model configuration changed during probe"
+                    for task in TASKS {
+                        assert_eq!(body["modules"][task], json!({
+                            "status":"degraded", "message":"model probe request failed"
                         }));
                     }
-                    assert_eq!(body["modules"]["router"]["status"], "healthy");
-                    for key in ["stt", "tts"] {
-                        assert_eq!(body["modules"][key]["status"], "healthy");
-                    }
+                    assert!(body["modules"].get("router").is_none());
+                    for key in ["stt", "tts", "embedding"] { assert!(body["modules"].get(key).is_none()); }
                     for key in ["memory", "conversation"] {
                         assert!(body["modules"][key]["status"].is_string());
                     }
@@ -254,18 +226,18 @@ async fn shared_openai_health_is_opt_in_single_probe_and_busy_requests_do_not_qu
                         );
                     }
                     let serialized = body.to_string();
-                    for secret in ["local-runtime-health-secret", &endpoint, "Authorization"] {
+                    for secret in ["credential_env", &endpoint, "Authorization"] {
                         assert!(!serialized.contains(secret));
                     }
                     assert_eq!(
                         calls.load(Ordering::SeqCst),
                         1,
-                        "router or another role repeated the model probe"
+                        "another task repeated the model probe"
                     );
                     healthy.store(true, Ordering::SeqCst);
                     let fresh = response(&client, &url).await;
-                    for role in ROLES {
-                        assert_eq!(fresh["modules"][role]["status"], "healthy");
+                    for task in TASKS {
+                        assert_eq!(fresh["modules"][task]["status"], "healthy");
                     }
                     assert_eq!(
                         calls.load(Ordering::SeqCst),
@@ -300,68 +272,25 @@ async fn shared_openai_health_is_opt_in_single_probe_and_busy_requests_do_not_qu
 }
 
 #[tokio::test]
-async fn independent_default_profile_receives_health_and_settings() {
-    with_fixture(|mut f| async move {
-        let mut profile = f.config.profiles.llm["major"].clone();
-        profile.provider = "openai".into();
-        profile.model = "default-before".into();
-        f.config.profiles.llm.insert("independent".into(), profile);
-        f.config.llm.roles.default = "independent".into();
-        let LlmProviderProfileSection::OpenAi(provider) =
-            f.config.providers.llm.get_mut("openai").unwrap()
-        else {
-            panic!("OpenAI fixture provider is required");
-        };
-        provider.api_key = "local-default-health-secret".into();
-        provider.base_url = "http://127.0.0.1:9/v1".into();
-        provider.health_probe_enabled = false;
+async fn only_the_declared_task_appears_and_runtime_settings_cannot_change_its_client() {
+    with_fixture(|f| async move {
         let runtime = f.builder().build().await.unwrap();
         let state = runtime.state().clone();
-        let stop = state.cancel_token.clone();
-        let _runtime_drop = stop.clone().drop_guard();
-        let url = format!("http://{}/health", runtime.http_addr());
-        let serving = tokio::spawn(runtime.run());
-        let assertions = AssertUnwindSafe(async {
-            assert!(!Arc::ptr_eq(&state.modules.llm, &state.modules.minor_llm));
-            assert!(!Arc::ptr_eq(&state.modules.llm, &state.modules.major_llm));
-            let body = response(&client(), &url).await;
-            assert_eq!(
-                body["modules"]["llm.default"],
-                json!({
-                    "status":"degraded", "message":"live model probe disabled"
-                })
-            );
-            let updates = std::collections::BTreeMap::from([
-                (
-                    "core.profiles.llm.independent.model".into(),
-                    json!("default-after"),
-                ),
-                (
-                    "core.profiles.llm.independent.max_output_tokens".into(),
-                    json!(123),
-                ),
-            ]);
-            let reports = state.modules.apply_settings(&updates).await;
-            assert_eq!(reports.len(), 1);
-            assert!(reports[0].error.is_none());
-            assert_eq!(reports[0].applied.len(), updates.len());
-            let capabilities = state.modules.llm.llm_capabilities().await;
-            assert_eq!(
-                capabilities.provider_specific["model"],
-                json!("default-after")
-            );
-            assert_eq!(capabilities.max_output_tokens, Some(123));
-            assert_eq!(state.modules.minor_llm.name(), "noop_llm");
-            assert_eq!(state.modules.major_llm.name(), "noop_llm");
-        })
-        .catch_unwind()
-        .await;
-        stop_runtime(&stop, serving).await;
-        if let Err(panic) = assertions {
-            std::panic::resume_unwind(panic);
-        }
-    })
-    .await;
+        let snapshot = state.modules.deployment.snapshot().unwrap();
+        let health = state.modules.health().await;
+        assert!(matches!(&health["model.conversation"], ModuleHealth::Degraded(message) if message.contains("probe disabled")));
+        assert_eq!(health.keys().filter(|key| key.starts_with("model.")).count(), 1);
+        let reports = state.modules.apply_settings(&std::collections::BTreeMap::from([
+            ("deployment.profiles.chat.model".into(), json!("other")),
+            ("deployment.profiles.chat.request.max_output_tokens".into(), json!(123)),
+        ])).await;
+        assert!(reports.is_empty());
+        let current = state.modules.deployment.snapshot().unwrap();
+        assert!(Arc::ptr_eq(&current.conversation, &snapshot.conversation));
+        assert_eq!(current.conversation.model, f.config.deployment.profiles[&f.config.deployment.conversation].model);
+        assert_eq!(current.conversation.max_output_tokens, f.config.deployment.profiles[&f.config.deployment.conversation].request.max_output_tokens);
+        runtime.shutdown().await.unwrap();
+    }).await;
 }
 
 struct HealthProbeState {
@@ -448,13 +377,18 @@ impl GatedLlm {
 
 #[tokio::test]
 async fn http_health_has_one_total_budget_and_preserves_independent_same_name_instances() {
-    with_fixture(|f| async move {
-        let minor = Arc::new(HealthProbeState::default());
-        let major = Arc::new(HealthProbeState::default());
+    with_fixture(|mut f| async move {
+        let deployment = &mut f.config.deployment;
+        let mut profile = deployment.profiles[&deployment.conversation].clone();
+        profile.model = "capture-fixture".into();
+        deployment.profiles.insert("capture".into(), profile);
+        deployment.memory_capture = Some("capture".into());
+        let conversation = Arc::new(HealthProbeState::default());
+        let capture = Arc::new(HealthProbeState::default());
         let runtime = f
             .builder()
-            .with_minor_llm(GatedLlm(minor.clone()).service())
-            .with_major_llm(GatedLlm(major.clone()).service())
+            .with_llm(GatedLlm(conversation.clone()).service())
+            .with_memory_capture_llm(GatedLlm(capture.clone()).service())
             .build()
             .await
             .unwrap();
@@ -464,22 +398,26 @@ async fn http_health_has_one_total_budget_and_preserves_independent_same_name_in
         let url = format!("http://{}/health", runtime.http_addr());
         let serving = tokio::spawn(runtime.run());
         let result = AssertUnwindSafe(async {
+            let snapshot = state.modules.deployment.snapshot().unwrap();
             assert!(!Arc::ptr_eq(
-                &state.modules.minor_llm,
-                &state.modules.major_llm
+                &snapshot.conversation.client,
+                &snapshot.memory_capture.as_ref().unwrap().client
             ));
             let client = client();
             let started = Instant::now();
             let request = response(&client, &url);
             tokio::pin!(request);
             let entered = async {
-                tokio::join!(signalled(&minor.entered), signalled(&major.entered));
+                tokio::join!(
+                    signalled(&conversation.entered),
+                    signalled(&capture.entered)
+                );
             };
             tokio::select! {
                 _ = entered => {},
                 _ = &mut request => panic!("both independent probes must start"),
             }
-            for probe in [&minor, &major] {
+            for probe in [&conversation, &capture] {
                 assert_eq!(probe.active.load(Ordering::SeqCst), 1);
                 assert_eq!(probe.initialized.load(Ordering::SeqCst), 1);
                 assert_eq!(probe.started.load(Ordering::SeqCst), 1);
@@ -496,44 +434,44 @@ async fn http_health_has_one_total_budget_and_preserves_independent_same_name_in
                     .iter()
                     .filter(|report| report.applied == ["health.fixture.value"])
                     .count(),
-                2
+                0
             );
             let body = request.await;
             assert!(started.elapsed() >= Duration::from_millis(5500));
             assert!(started.elapsed() < Duration::from_secs(8));
-            for role in ["llm.minor", "llm.major"] {
+            for task in ["model.conversation", "model.memory_capture"] {
                 assert_eq!(
-                    body["modules"][role],
+                    body["modules"][task],
                     json!({
                         "status":"degraded", "message":"health check timed out after 6s"
                     })
                 );
             }
-            for key in ["stt", "tts", "router"] {
-                assert_eq!(body["modules"][key]["status"], "healthy");
+            for key in ["stt", "tts", "embedding", "router"] {
+                assert!(body["modules"].get(key).is_none());
             }
-            for probe in [&minor, &major] {
+            for probe in [&conversation, &capture] {
                 assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
                 assert_eq!(
                     probe.active.load(Ordering::SeqCst),
                     0,
                     "deadline retained a probe future"
                 );
-                assert_eq!(probe.settings.load(Ordering::SeqCst), 1);
+                assert_eq!(probe.settings.load(Ordering::SeqCst), 0);
                 probe.completed.store(true, Ordering::SeqCst);
             }
             let fresh = response(&client, &url).await;
-            for role in ["llm.minor", "llm.major"] {
-                assert_eq!(fresh["modules"][role]["status"], "healthy");
+            for task in ["model.conversation", "model.memory_capture"] {
+                assert_eq!(fresh["modules"][task]["status"], "healthy");
             }
-            for probe in [&minor, &major] {
+            for probe in [&conversation, &capture] {
                 assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
             }
         })
         .catch_unwind()
         .await;
         stop_runtime(&stop, serving).await;
-        for probe in [&minor, &major] {
+        for probe in [&conversation, &capture] {
             assert_eq!(probe.stopped.load(Ordering::SeqCst), 1);
             assert_eq!(probe.active.load(Ordering::SeqCst), 0);
         }
@@ -550,7 +488,7 @@ async fn stopping_http_health_drops_active_probes_before_runtime_join() {
         let probe = Arc::new(HealthProbeState::default());
         let runtime = f
             .builder()
-            .with_major_llm(GatedLlm(probe.clone()).service())
+            .with_llm(GatedLlm(probe.clone()).service())
             .build()
             .await
             .unwrap();
@@ -573,7 +511,7 @@ async fn stopping_http_health_drops_active_probes_before_runtime_join() {
                 .await
                 .expect("stopping must not wait for the health budget");
             assert_eq!(
-                body["modules"]["llm.major"],
+                body["modules"]["model.conversation"],
                 json!({
                     "status":"degraded", "message":"server is stopping"
                 })

@@ -217,6 +217,12 @@ async fn companion_shadow_http_has_durable_retry_and_erasure_without_side_effect
             assert_eq!(first, replayed);
             assert_eq!(client.get(format!("{url}/replay/{operation}")).bearer_auth(&other_token).send().await.unwrap().status(), 403);
             assert_eq!(client.post(format!("{url}/shadow")).bearer_auth(&token).json(&json!({"operation_id":operation,"appraisal_ids":[Uuid::new_v4()]})).send().await.unwrap().status(), 409);
+            // Check before erasure as well, so cleanup cannot hide a side effect.
+            for table in ["delivery_responses","deliveries","execution_effects","companion_admissions"] {
+                let row=state.db.query_one(Statement::from_string(DatabaseBackend::Postgres,format!("SELECT count(*) AS n FROM {table}"))).await.unwrap().unwrap();
+                assert_eq!(row.try_get::<i64>("","n").unwrap(),0,"{table}");
+            }
+            assert_eq!(calls.load(Ordering::SeqCst),0);
             state.modules.context.clear_relationship(owner, Uuid::new_v4(), 0).await.unwrap();
             let erased = client.get(format!("{url}/replay/{operation}")).bearer_auth(&token).send().await.unwrap();
             assert_eq!(erased.status(), 410);

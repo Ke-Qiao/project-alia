@@ -39,12 +39,22 @@ use uuid::Uuid;
 mod cache;
 mod context;
 mod memory_search;
+mod receipt_source;
+mod runner_voice;
+mod speech;
 mod text_delivery;
 
 #[derive(Default)]
 struct Conversation {
+    hold_at_request: Mutex<
+        Option<(
+            crate::modules::delivery::VoiceOutput,
+            Arc<tokio::sync::Notify>,
+        )>,
+    >,
     messages: Mutex<Vec<ChatMessage>>,
     events: Mutex<Vec<ConversationEventEntry>>,
+    persist_events: AtomicBool,
     source_times: Mutex<Vec<chrono::DateTime<chrono::Utc>>>,
     source_epochs: Mutex<Vec<i64>>,
     source_relationship_epochs: Mutex<Vec<i64>>,
@@ -139,7 +149,30 @@ impl ConversationStore for Conversation {
             .push(source_relationship_epoch);
         Ok(source)
     }
-    async fn append_event(&self, _: Uuid, event: ConversationEventEntry) -> anyhow::Result<()> {
+    async fn append_voice_source(
+        &self,
+        source: super::conversation::VoiceSource<'_>,
+    ) -> anyhow::Result<Uuid> {
+        super::conversation::ConversationService::with_database(self.db.clone().unwrap())
+            .append_voice_source(source)
+            .await
+    }
+    async fn append_event(
+        &self,
+        session: Uuid,
+        event: ConversationEventEntry,
+    ) -> anyhow::Result<()> {
+        if self.persist_events.load(Ordering::SeqCst) {
+            super::conversation::ConversationService::with_database(self.db.clone().unwrap())
+                .append_event(session, event.clone())
+                .await?;
+        }
+        if event.event_type == "llm_call"
+            && let Some((output, entered)) = self.hold_at_request.lock().unwrap().take()
+        {
+            assert!(output.explicit_wait(Uuid::new_v4(), 0)?);
+            entered.notify_one();
+        }
         let mut events = self.events.lock().unwrap();
         assert!(
             !events
@@ -150,6 +183,10 @@ impl ConversationStore for Conversation {
         events.push(event);
         Ok(())
     }
+}
+
+fn injected(model: Arc<LlmService>) -> Arc<crate::deployment::DeploymentManager> {
+    Arc::new(crate::deployment::DeploymentManager::injected(model))
 }
 
 struct ObservedLlm {
@@ -190,6 +227,9 @@ struct OutputChannel {
     streaming: bool,
     sequence: std::sync::atomic::AtomicU64,
     first_gate: Option<Arc<tokio::sync::Semaphore>>,
+    // None is the ordinary software-only submission adapter. A presentation
+    // fixture can instead report full playback or a cancelled prefix.
+    playback_fixture: Option<bool>,
     registration_entered: Option<Arc<tokio::sync::Semaphore>>,
     registration_release: Option<Arc<tokio::sync::Semaphore>>,
     backend: std::sync::OnceLock<alia_core::delivery::SubmissionBackend>,
@@ -207,6 +247,7 @@ struct OutputChannel {
     text_instance: std::sync::OnceLock<Uuid>,
     text_progress: Mutex<std::collections::HashMap<Uuid, TextProgress>>,
     audio: Mutex<Vec<AudioPayload>>,
+    first_audio_at: std::sync::OnceLock<std::time::Instant>,
 }
 impl OutputChannel {
     fn finish_text(
@@ -358,13 +399,24 @@ impl crate::modules::delivery::transport::DeliveryTransport for OutputChannel {
         _: CancellationToken,
     ) -> anyhow::Result<crate::modules::delivery::transport::AudioDeliveryReport> {
         use futures::StreamExt;
-        observer.start(24000, 1).await?;
+        let mut source_rate = None;
         let mut frames = 0u64;
         while let Some(payload) = audio.next().await {
             let payload = payload?;
-            let pcm = tts_bytes_to_pcm_payload(payload.data.clone())?;
+            use crate::modules::delivery::transport::AudioFormat;
+            let pcm = match payload.format {
+                AudioFormat::Wav => tts_bytes_to_pcm_payload(payload.data.clone())?,
+                AudioFormat::Pcm16 => payload.clone(),
+                AudioFormat::Opus => anyhow::bail!("test transport requires PCM or WAV"),
+            };
+            if source_rate.is_none() {
+                observer.start(pcm.sample_rate, pcm.channels).await?;
+                source_rate = Some(pcm.sample_rate);
+            }
+            assert_eq!(source_rate, Some(pcm.sample_rate));
             frames += pcm.data.len() as u64 / (u64::from(pcm.channels) * 2);
             observer.offered(frames).await?;
+            self.first_audio_at.get_or_init(std::time::Instant::now);
             self.audio.lock().unwrap().push(payload);
         }
         if identity.playback_sequence == 1 {
@@ -372,20 +424,30 @@ impl crate::modules::delivery::transport::DeliveryTransport for OutputChannel {
                 gate.acquire().await.unwrap().forget();
             }
         }
+        let (presented, end) = match self.playback_fixture {
+            Some(true) => (Some(frames), ObservationEnd::PresentedFinished),
+            Some(false) => (
+                Some(frames / 2),
+                ObservationEnd::Cancelled {
+                    reason: "synthetic barge-in".into(),
+                },
+            ),
+            None => (None, ObservationEnd::SubmissionFinished),
+        };
         let progress = alia_core::delivery::PlaybackProgress {
             identity,
             receipt_sequence: 1,
             accepted_source_frames: frames,
             submitted_source_frames: Some(frames),
-            presented_source_frames: None,
+            presented_source_frames: presented,
             end_accepted: true,
             backend: Some(self.backend()),
-            observation_end: Some(alia_core::delivery::ObservationEnd::SubmissionFinished),
+            observation_end: Some(end.clone()),
         };
         observer.progress(progress.clone()).await?;
         Ok(crate::modules::delivery::transport::AudioDeliveryReport {
             progress: Some(progress),
-            observation_end: alia_core::delivery::ObservationEnd::SubmissionFinished,
+            observation_end: end,
         })
     }
     fn reserve_text(&self, _: &DeliveryTarget, text_id: Uuid) -> anyhow::Result<TextIdentity> {
@@ -506,7 +568,7 @@ impl ChannelAdapter for OutputChannel {
     }
     fn capabilities(&self) -> crate::channels::adapter::ChannelCapabilities {
         crate::channels::adapter::ChannelCapabilities {
-            text: true,
+            text: self.playback_fixture.is_none(),
             streaming: self.streaming,
             voice_output: true,
             ..Default::default()
@@ -537,13 +599,25 @@ impl Fixture {
         let sensors = Arc::new(SensorRegistry::new(Default::default()));
         let output = Arc::new(OutputChannel::default());
         channels.register(output.clone()).await.unwrap();
+        let tools = Arc::new(crate::tools::BuiltinToolRegistry::new());
+        let execution = crate::modules::execution::ExecutionService::new(
+            crate::modules::execution::repository::ExecutionRepository::new(
+                sea_orm::DatabaseConnection::Disconnected,
+            ),
+            tools.clone(),
+            &config.policies.tools,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let modules = Arc::new(InteractionServices {
+            runner: crate::agent_runner::default_runner(),
             responses: Arc::new(super::response::ResponseCommitter::new(
                 sea_orm::DatabaseConnection::Disconnected,
             )),
             context: Arc::new(crate::modules::memory::context::ContextService::new(
                 sea_orm::DatabaseConnection::Disconnected,
-                Arc::new(crate::providers::embedding::NoopEmbedding),
+                Arc::new(crate::providers::embedding::DisabledEmbedding),
             )),
             delivery: crate::modules::delivery::DeliveryService::new(
                 crate::modules::delivery::repository::DeliveryRepository::new(
@@ -551,30 +625,16 @@ impl Fixture {
                 ),
                 &CancellationToken::new(),
             ),
-            llm: llm.clone(),
-            minor_llm: llm.clone(),
-            major_llm: llm,
-            memory_capture_llm: None,
-            sentence_expression_llm: None,
-            tts: Arc::new(crate::providers::tts::NoopTts),
-            embedding: Arc::new(crate::providers::embedding::NoopEmbedding),
+            deployment: injected(llm),
+            tts: Arc::new(crate::providers::tts::DisabledTts),
+            embedding: Arc::new(crate::providers::embedding::DisabledEmbedding),
             conversation: conversation.clone(),
             memory: Arc::new(crate::modules::memory::MemoryService::new()),
             cache: Arc::new(crate::modules::interaction::cache::CacheService::new()),
             skills: Arc::new(crate::modules::interaction::skills::SkillRegistry::new()),
             persona: Arc::new(crate::modules::interaction::persona::PersonaService::new()),
-            router: Arc::new(
-                super::routing::RouterService::new(
-                    super::routing::RouterConfig {
-                        timeout_sec: 1,
-                        minor_llm_enabled: false,
-                        major_llm_enabled: true,
-                    },
-                    None,
-                )
-                .unwrap(),
-            ),
-            tools: Arc::new(crate::tools::BuiltinToolRegistry::new()),
+            tools,
+            execution,
             expression: Arc::new(crate::expression::ExpressionRuntime::from_config(&config)),
         });
         let mut policy = InteractionPolicies::new(
@@ -599,9 +659,12 @@ impl Fixture {
 }
 fn input(text: &str) -> RecognizedVoiceInput {
     RecognizedVoiceInput {
+        audio: None,
+        live: None,
+        deployment: None,
         request_id: Uuid::new_v4(),
         output: None,
-        source_received_at: chrono::Utc::now() - chrono::Duration::hours(1),
+        source_received_at: chrono::Utc::now() - chrono::Duration::seconds(20),
         source_privacy_epoch: 41,
         source_relationship_epoch: 0,
         channel_id: "test".into(),
@@ -619,6 +682,7 @@ fn attach_output(
     channel: Arc<dyn ChannelAdapter>,
     input: &mut RecognizedVoiceInput,
 ) {
+    input.deployment = Some(modules.deployment.snapshot().unwrap());
     let producer = modules
         .delivery
         .begin_voice_output(
@@ -674,6 +738,7 @@ async fn prepared_voice_error_before_register_ack_keeps_original_context_and_res
         });
         let user = Uuid::from_u128(42).to_string();
         let mut turn = VoiceTurn::request(CancellationToken::new());
+    turn.deployment = Some(fixture.modules.deployment.snapshot().unwrap());
         turn.output_channel = Some(channel.clone());
         turn.source_privacy_epoch = Some(41);
         turn.source_relationship_epoch = Some(0);
@@ -686,7 +751,7 @@ async fn prepared_voice_error_before_register_ack_keeps_original_context_and_res
         turn.output = Some(fixture.modules.delivery.begin_voice_output(
             Uuid::from_u128(42), turn.id, scope, channel.clone(), turn.token.clone(), None,
         ).unwrap());
-        ensure_turn_context(&fixture.modules, &turn, "test", &user, "Read this answer")
+        ensure_turn_context(&fixture.modules, &turn, "test", &user, "Read this answer", Default::default())
             .await.unwrap();
         let mut prepare = Box::pin(delivery::prepare_response(
             &fixture.modules, Some(&turn), "test", &user, None, "assistant_response",
@@ -762,6 +827,7 @@ async fn missing_source_does_not_publish_completion_or_memory_capture() {
     };
     persist_text_interaction(
         &fixture.modules,
+        &VoiceTurn::request(CancellationToken::new()),
         pending,
         &fixture.policy.memory,
         &bus,
@@ -801,7 +867,7 @@ async fn response_commit_failure_suppresses_completion_and_memory_capture() {
                 source_privacy_epoch: 41,
                 source_relationship_epoch: 0,
             },
-            &fixture.modules, &fixture.channels, &fixture.sensors, &bus,
+            Some(fixture.modules.deployment.snapshot().unwrap()), &fixture.modules, &fixture.channels, &fixture.sensors, &bus,
             CancellationToken::new(), false, &fixture.policy.conversation,
             &fixture.policy.tools, &fixture.policy.cache, &fixture.policy.cache_policy,
             &fixture.policy.memory,
@@ -829,6 +895,7 @@ async fn failed_user_source_prevents_model_and_tool_processing() {
     fixture.conversation.fail_user.store(true, Ordering::SeqCst);
     let user = Uuid::new_v4().to_string();
     let mut turn = VoiceTurn::request(CancellationToken::new());
+    turn.deployment = Some(fixture.modules.deployment.snapshot().unwrap());
     turn.source_privacy_epoch = Some(0);
     turn.source_relationship_epoch = Some(0);
     let result = process_text(
@@ -866,6 +933,7 @@ async fn failed_user_source_prevents_model_and_tool_processing() {
 #[tokio::test]
 async fn recognized_speech_keeps_original_channel_and_rejects_same_name_replacement() {
     with_linked_fixture(|mut fixture| async move {
+        Arc::get_mut(&mut fixture.modules).unwrap().tts = Arc::new(runner_voice::Speech::default());
         let mut forged = input("same name cannot replace the original adapter");
         let mut input = input("Keep this exact recognized transcript.");
         input.user_id = Uuid::from_u128(42).to_string();
@@ -875,6 +943,7 @@ async fn recognized_speech_keeps_original_channel_and_rejects_same_name_replacem
             ..Default::default()
         });
         assert_eq!(replacement.channel_id(), fixture.output.channel_id());
+        forged.deployment = input.deployment.clone();
         forged.request_id = input.request_id;
         forged.user_id = input.user_id.clone();
         forged.session_id = input.session_id;
@@ -996,9 +1065,7 @@ async fn saturated_voice_queue_rejects_overflow_and_skips_cancelled_input() {
         })
         .service();
         let modules = Arc::get_mut(&mut fixture.modules).unwrap();
-        modules.llm = llm.clone();
-        modules.minor_llm = llm.clone();
-        modules.major_llm = llm;
+        modules.deployment = injected(llm);
         let channels = Arc::new(ChannelRegistry::new());
         for index in 0..=supervision::MAX_CONCURRENT_REQUESTS {
             channels
@@ -1017,7 +1084,9 @@ async fn saturated_voice_queue_rejects_overflow_and_skips_cancelled_input() {
             request.channel_id = channel_id;
             request
         };
-        let (ingress, receiver) = crate::modules::interaction::voice_input::channel();
+        let (ingress, receiver) = crate::modules::interaction::voice_input::channel_with_deployment(
+            fixture.modules.deployment.clone(),
+        );
         let shutdown = CancellationToken::new();
         let pipeline = spawn_interaction(
             &EventBus::new(8),
@@ -1264,7 +1333,9 @@ async fn run_sentence_budget_case(fail_tts: bool, pause_first_request: bool) {
                 self.second_started.add_permits(1);
             }
             anyhow::ensure!(!self.fail, "injected bounded TTS failure");
-            let result = budget.copy_from_slice(&[0; 400]).await;
+            let result = budget
+                .copy_from_slice(&speech::wave(24_000, &[0; 200]))
+                .await;
             if call == 0 {
                 self.first_completed.add_permits(1);
             }
@@ -1295,9 +1366,7 @@ async fn run_sentence_budget_case(fail_tts: bool, pause_first_request: bool) {
             Ok(Box::pin(futures::stream::iter([Ok("First sentence. ".into()), Ok("Second sentence.".into())])) as TextStream)
         }));
         let modules = Arc::get_mut(&mut fixture.modules).unwrap();
-        modules.llm = llm.clone();
-        modules.minor_llm = llm.clone();
-        modules.major_llm = llm;
+        modules.deployment = injected(llm);
         modules.tts = speech.clone();
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let output = Arc::new(OutputChannel {
@@ -1340,9 +1409,14 @@ async fn run_sentence_budget_case(fail_tts: bool, pause_first_request: bool) {
                 speech.second_started.acquire()).await.is_err(), "Held started another TTS request");
             assert!(output.audio.lock().unwrap().is_empty(), "Held emitted first in-flight result");
             assert_eq!(speech.calls.load(Ordering::SeqCst), 1);
-            assert!(control.request_resume(alia_core::playback_control::ResumeAuthorization {
+            assert!(!control.request_resume(alia_core::playback_control::ResumeAuthorization {
                 kind: alia_core::playback_control::ResumeKind::ExplicitContinue,
                 detection_id: Uuid::new_v4(), through_sequence: 0,
+            }).unwrap());
+            output.controls.lock().unwrap().get_mut(&scope).unwrap().observe_capture(1, true, 1).unwrap();
+            assert!(control.request_resume(alia_core::playback_control::ResumeAuthorization {
+                kind: alia_core::playback_control::ResumeKind::ExplicitContinue,
+                detection_id: Uuid::new_v4(), through_sequence: 1,
             }).unwrap());
             tokio::time::timeout(std::time::Duration::from_secs(3), control.wait_open()).await.unwrap().unwrap();
         }

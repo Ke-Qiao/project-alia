@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alia_core::capture::{CaptureWindow, MAX_FRAME_SAMPLES};
+use alia_core::capture::{CaptureSnapshot, CaptureWindow, MAX_FRAME_SAMPLES};
 use alia_core::delivery::VoiceScope;
 use alia_core::output_control::VOICE_CONTRACT_VERSION;
 use alia_core::playback_control::{MAX_HOLD_MS, ResumeAuthorization, ResumeKind};
@@ -27,11 +27,16 @@ use crate::modules::delivery::{DeliveryService, VoiceOutput};
 use crate::modules::interaction::initiative::VoiceInitiativeHandle;
 use crate::modules::interaction::turn_detector::{DetectionError, TurnDetector};
 use crate::modules::interaction::voice_input::{
-    RecognizedVoiceInput, RecognizedVoiceOutput, VoiceInputHandle,
+    CaptureOrigin, RecognizedVoiceInput, RecognizedVoiceOutput, VoiceClip, VoiceInputHandle,
 };
 use crate::modules::memory::context::ContextService;
 
+mod dialogue;
 mod initiative;
+mod intent;
+mod journal;
+mod live;
+use dialogue::VoiceTask;
 
 const STREAM_IDLE: Duration = Duration::from_secs(10);
 const MAX_SESSIONS: usize = 16;
@@ -43,7 +48,9 @@ type Sessions = Arc<std::sync::Mutex<HashMap<String, Arc<SessionSlot>>>>;
 struct SessionSlot {
     owner: Mutex<Option<(Uuid, CancellationToken)>>,
 }
-type Detection = Pin<Box<dyn Future<Output = Result<TurnObservation, DetectionError>> + Send>>;
+type Detection = Pin<
+    Box<dyn Future<Output = (CaptureSnapshot, Result<TurnObservation, DetectionError>)> + Send>,
+>;
 
 pub struct VoiceSessionService {
     auth: VoiceIngressAuth,
@@ -52,6 +59,7 @@ pub struct VoiceSessionService {
     delivery: Arc<DeliveryService>,
     hold_budget: Duration,
     barge_in_enabled: bool,
+    conversational: bool,
     shutdown: CancellationToken,
     runtime_tasks: Arc<crate::modules::platform::lifecycle::RuntimeTasks>,
     sessions: Sessions,
@@ -75,11 +83,17 @@ impl VoiceSessionService {
             delivery,
             hold_budget,
             barge_in_enabled: false,
+            conversational: false,
             shutdown,
             runtime_tasks,
             sessions: Arc::default(),
             initiatives: None,
         }
+    }
+
+    pub fn with_conversational(mut self, enabled: bool) -> Self {
+        self.conversational = enabled;
+        self
     }
 
     /// Ordinary replies are not interrupted by microphone input unless enabled.
@@ -100,6 +114,9 @@ impl VoiceSessionService {
 }
 
 struct OutputRuntime {
+    #[cfg(test)]
+    receipt_checks: Option<mpsc::UnboundedSender<(usize, usize)>>,
+    conversational: bool,
     delivery: Arc<DeliveryService>,
     hold_budget: Duration,
     barge_in_enabled: bool,
@@ -110,6 +127,8 @@ struct OutputRuntime {
 }
 
 struct CapturePolicy {
+    conversational: bool,
+    overlapped_reply: bool,
     barge_in_enabled: bool,
     wait_for_silence: bool,
 }
@@ -118,7 +137,10 @@ impl CapturePolicy {
     fn suppress(&mut self, output: Option<&VoiceOutput>, speech: bool) -> bool {
         let active = output.filter(|output| output.is_alive());
         // Proactive output retains its separate user-presence protection.
-        if self.barge_in_enabled || active.is_some_and(VoiceOutput::is_initiative) {
+        if self.conversational
+            || self.barge_in_enabled
+            || active.is_some_and(VoiceOutput::is_initiative)
+        {
             self.wait_for_silence = false;
             return false;
         }
@@ -149,43 +171,7 @@ fn negotiated_hold_limit(open: &voice::OpenSession) -> Result<u64, Status> {
     Ok(open.max_hold_ms)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum SemanticRequest {
-    Listen,
-    Pause,
-    Resume(ResumeKind),
-    Cancel,
-    Respond(String),
-}
-
-fn semantic_request(observation: &TurnObservation) -> SemanticRequest {
-    match observation.state {
-        TurnState::Incomplete => SemanticRequest::Listen,
-        TurnState::Wait => SemanticRequest::Pause,
-        TurnState::Backchannel => SemanticRequest::Resume(ResumeKind::FreshBackchannel),
-        TurnState::Complete => {
-            let transcript = observation.transcript.trim();
-            // Match the whole utterance only. A request such as "继续解释新的
-            // 问题" is a new turn, never permission to release an old hold.
-            let phrase = transcript
-                .trim_matches(|c: char| ".,!?;:，。！？；：".contains(c))
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase();
-            match phrase.as_str() {
-                "" => SemanticRequest::Listen,
-                "继续" | "继续说" | "接着说" | "请继续" | "继续吧" | "continue"
-                | "please continue" | "go on" | "resume" | "resume speaking" => {
-                    SemanticRequest::Resume(ResumeKind::ExplicitContinue)
-                }
-                "停止" | "停止播放" | "别说了" | "不用说了" | "不要继续" | "不要继续说了"
-                | "stop" | "stop speaking" | "cancel" | "cancel that" => SemanticRequest::Cancel,
-                _ => SemanticRequest::Respond(transcript.to_owned()),
-            }
-        }
-    }
-}
+use intent::{Listening, SemanticRequest, semantic_request};
 
 struct SessionLease {
     channel: String,
@@ -248,10 +234,6 @@ impl VoiceSession for VoiceSessionService {
         &self,
         request: Request<tonic::Streaming<DeviceFrame>>,
     ) -> Result<Response<Self::StreamStream>, Status> {
-        let detector = self
-            .detector
-            .clone()
-            .ok_or_else(|| Status::failed_precondition("server turn detector is not configured"))?;
         // Authenticate before waiting for client audio or allocating a model window.
         let mut auth_request = Request::new(());
         *auth_request.metadata_mut() = request.metadata().clone();
@@ -268,6 +250,25 @@ impl VoiceSession for VoiceSessionService {
             ));
         };
         let maximum_hold_ms = negotiated_hold_limit(&open)?;
+        let detector = if open.live {
+            if open.dialogue_tasks
+                || open.initiative_admission
+                || !self
+                    .input
+                    .snapshot_for_admission()
+                    .map_err(|_| Status::unavailable("deployment unavailable"))?
+                    .is_some_and(|s| s.live.is_some())
+            {
+                return Err(Status::failed_precondition(
+                    "manual Live session not configured or ambiguous",
+                ));
+            }
+            None
+        } else {
+            Some(self.detector.clone().ok_or_else(|| {
+                Status::failed_precondition("server turn detector is not configured")
+            })?)
+        };
         let claimed_channel = self
             .auth
             .authenticate_ingress(&auth_request, Some(&open.channel_id))
@@ -288,9 +289,12 @@ impl VoiceSession for VoiceSessionService {
         let auth = self.auth.clone();
         let input = self.input.clone();
         let output_runtime = OutputRuntime {
+            #[cfg(test)]
+            receipt_checks: None,
             delivery: self.delivery.clone(),
             hold_budget: self.hold_budget.min(Duration::from_millis(maximum_hold_ms)),
             barge_in_enabled: self.barge_in_enabled,
+            conversational: self.conversational && open.dialogue_tasks,
             maximum_hold_ms,
             initiatives: open
                 .initiative_admission
@@ -307,24 +311,41 @@ impl VoiceSession for VoiceSessionService {
         };
         self.runtime_tasks
             .try_spawn("voice_session", async move {
-                let result = run_session(
-                    stream,
-                    &tx,
-                    &lease,
-                    boot,
-                    detector,
-                    input,
-                    SessionCredentials {
-                        auth,
-                        request: auth_request,
-                        channel: lease.channel.clone(),
-                        source: None,
-                        last_frame_at: tokio::time::Instant::now(),
-                    },
-                    output_runtime,
-                    AUTH_RECHECK,
-                )
-                .await;
+                let credentials = SessionCredentials {
+                    auth,
+                    request: auth_request,
+                    channel: lease.channel.clone(),
+                    source: None,
+                    last_frame_at: tokio::time::Instant::now(),
+                };
+                let result = match detector {
+                    Some(detector) => {
+                        run_session(
+                            stream,
+                            &tx,
+                            &lease,
+                            boot,
+                            detector,
+                            input,
+                            credentials,
+                            output_runtime,
+                            AUTH_RECHECK,
+                        )
+                        .await
+                    }
+                    None => {
+                        live::run(
+                            stream,
+                            &tx,
+                            &lease,
+                            boot,
+                            input,
+                            credentials,
+                            output_runtime,
+                        )
+                        .await
+                    }
+                };
                 if let Err(error) = result {
                     let _ = tx.try_send(Err(error));
                 }
@@ -437,6 +458,10 @@ async fn accept_capture(
     credentials.last_frame_at = tokio::time::Instant::now();
     match frame.payload {
         Some(device_frame::Payload::Audio(frame)) => {
+            if window.is_idle() && frame.speech_active {
+                policy.overlapped_reply =
+                    output.is_some_and(|out| out.is_alive() && !out.is_initiative());
+            }
             let suppressed = policy.suppress(output, frame.speech_active);
             if suppressed {
                 window.finish_utterance();
@@ -457,9 +482,13 @@ async fn accept_capture(
             } else if frame.speech_active
                 && let Some(output) = output
             {
-                output
-                    .near_end_speech(frame.sequence)
-                    .map_err(|_| Status::unavailable("original output pause queue unavailable"))?;
+                if policy.conversational && !output.is_initiative() {
+                    output.observe_speech(frame.sequence);
+                } else {
+                    output.near_end_speech(frame.sequence).map_err(|_| {
+                        Status::unavailable("original output pause queue unavailable")
+                    })?;
+                }
             }
             Ok(true)
         }
@@ -594,6 +623,26 @@ where
         .initiatives
         .clone()
         .map(|(handle, context)| initiative::Session::new(handle, context, lease, boot));
+    let db = output_runtime.delivery.dialogue_db();
+    let journal::Recovered {
+        mut pending,
+        mut wait_for_continue,
+        mut watching,
+    } = if output_runtime.conversational {
+        journal::recover(
+            db,
+            owner_user_id,
+            &lease.channel,
+            source_privacy_epoch,
+            source_relationship_epoch,
+            input
+                .snapshot_for_admission()
+                .map_err(|_| Status::unavailable("voice deployment unavailable"))?,
+        )
+        .await?
+    } else {
+        Default::default()
+    };
     drop(initial_owner);
     send_event(
         tx,
@@ -601,6 +650,8 @@ where
         boot,
         1,
         session_event::Payload::Ready(voice::SessionReady {
+            dialogue_tasks: output_runtime.conversational,
+            live: false,
             protocol_version: VOICE_CONTRACT_VERSION,
             software_hold: true,
             max_hold_ms: output_runtime.maximum_hold_ms,
@@ -613,18 +664,33 @@ where
     )
     .await?;
     credentials.last_frame_at = tokio::time::Instant::now();
-    let mut window = CaptureWindow::default();
+    let mut window = CaptureWindow::with_extended_endpoint(output_runtime.conversational);
     let mut capture_policy = CapturePolicy {
         barge_in_enabled: output_runtime.barge_in_enabled,
+        conversational: output_runtime.conversational,
+        overlapped_reply: false,
         wait_for_silence: false,
     };
+    let origin = Arc::new(CaptureOrigin {
+        session: lease.id,
+        boot,
+        channel: channel.clone(),
+        owner: owner_user_id,
+        privacy: source_privacy_epoch,
+        relationship: source_relationship_epoch,
+        budget: input.audio_budget.clone(),
+    });
     let mut controller = TurnController::default();
     let mut detection: Option<Detection> = None;
-    let mut through_sequence = 0;
     let mut response_cancel = lease.cancel.child_token();
     let mut output: Option<VoiceOutput> = None;
+    let mut active: Option<VoiceTask> = None;
+    let mut listening = Listening::default();
+    let mut asked = std::collections::HashSet::new();
+    let mut receipts = journal::ReceiptWait::default();
     let mut retry_at: Option<tokio::time::Instant> = None;
     let mut busy_deadline: Option<tokio::time::Instant> = None;
+    let mut timed_out_revision = None;
     let mut auth_recheck = tokio::time::interval_at(
         tokio::time::Instant::now() + auth_recheck_interval,
         auth_recheck_interval,
@@ -634,27 +700,110 @@ where
         if lease.cancel.is_cancelled() || tx.is_closed() {
             return Ok(());
         }
+        if window.needs_restatement() && detection.is_none() {
+            // The bounded model window lost speech. No substring of it can
+            // become a new task. Only queue a fixed non-tool clarification.
+            credentials.revalidate().await?;
+            if !drain_pending(
+                &mut stream,
+                &mut window,
+                &mut credentials,
+                output.as_ref(),
+                &mut capture_policy,
+            )
+            .await?
+            {
+                return Ok(());
+            }
+            if !window.needs_restatement() {
+                continue;
+            }
+            let guard = lease.slot.owner.lock().await;
+            if lease.cancel.is_cancelled() || !guard.as_ref().is_some_and(|(id, _)| *id == lease.id)
+            {
+                return Ok(());
+            }
+            if !pending
+                .iter()
+                .any(|item| item.notice.as_deref() == Some(intent::RESTATE))
+            {
+                let received = window
+                    .source_received_at()
+                    .ok_or_else(|| Status::internal("missing long utterance source"))?;
+                dialogue::enqueue(VoiceTask::notice(intent::RESTATE, received), &mut pending);
+                journal::save(
+                    db,
+                    owner_user_id,
+                    &lease.channel,
+                    source_privacy_epoch,
+                    source_relationship_epoch,
+                    wait_for_continue,
+                    pending.iter(),
+                )
+                .await?;
+            }
+            listening = Listening::default();
+            window.finish_utterance();
+            retry_at = None;
+            busy_deadline = None;
+            continue;
+        }
         if detection.is_none()
             && retry_at.is_none()
             && let Some(audio) = window.take_ready()
         {
-            through_sequence = window.through_sequence();
-            let id = controller.begin_detection(window.revision());
+            // Check the original authority again before sending any bytes to the detector.
+            credentials.revalidate().await?;
+            let id = controller.begin_detection(audio.revision());
+            listening.detector_calls = listening.detector_calls.saturating_add(1);
             let detector = detector.clone();
             let cancel = lease.cancel.child_token();
             detection = Some(Box::pin(async move {
-                detector.detect(id, &audio, &cancel).await
+                let result = detector.detect(id, audio.pcm(), &cancel).await;
+                (audio, result)
             }));
         }
+        receipts.arm(db, &watching).await?;
         tokio::select! {
             _ = lease.cancel.cancelled() => return Ok(()),
             _ = tx.closed() => return Ok(()),
+            wake = receipts.wait(), if !watching.is_empty() && !wait_for_continue && active.is_none() && window.is_idle() && detection.is_none() => {
+                let now = wake?;
+                credentials.revalidate().await?;
+                let guard = lease.slot.owner.lock().await;
+                if lease.cancel.is_cancelled() || !guard.as_ref().is_some_and(|(id, _)| *id == lease.id) { return Ok(()); }
+                receipts.deadline = journal::queue_final_receipts(db, &mut watching, &mut pending, now).await?;
+                #[cfg(test)]
+                if let Some(checks) = &output_runtime.receipt_checks {
+                    let _ = checks.send((watching.len(), pending.len()));
+                }
+            }
+            _ = async { if let Some(old) = &output { old.wait_finished().await; } }, if !wait_for_continue && (pending.iter().any(|t|dialogue::ready(t,&asked)) || (output_runtime.conversational && active.is_some())) && window.has_frames() && window.is_idle() && detection.is_none() => {
+                credentials.revalidate().await?;
+                if !drain_pending(&mut stream, &mut window, &mut credentials, output.as_ref(), &mut capture_policy).await? { return Ok(()); }
+                if !window.is_idle() { continue; }
+                let guard = lease.slot.owner.lock().await;
+                if lease.cancel.is_cancelled() || !guard.as_ref().is_some_and(|(id, _)| *id == lease.id) { return Ok(()); }
+                if let Some(done) = active.take() { journal::release_output(db,&done,&mut watching).await?; }
+                let Some(index) = pending.iter().position(|t|dialogue::ready(t,&asked)) else {continue;};
+                let mut next=if dialogue::needs_time(&pending[index]) {
+                    asked.insert(pending[index].id);
+                    VoiceTask::notice(dialogue::TIME_PROMPT, std::time::SystemTime::now())
+                }else{let task=pending.remove(index).unwrap();asked.remove(&task.id);task};
+                response_cancel = lease.cancel.child_token();
+                let watermark = window.through_sequence();
+                let start = next.start(lease, boot, &mut controller, &channel, owner_user_id, source_privacy_epoch, source_relationship_epoch, &output_runtime, &input, response_cancel.clone());
+                let Some(started) = dialogue::capturing(start, &mut stream, &mut window, &mut credentials, &mut capture_policy, &lease.cancel).await? else { return Ok(()) };
+                output = Some(started);
+                send_event(tx, lease, boot, controller.generation_epoch(), next.admission(watermark)).await?;
+                active = Some(next);
+            }
             request = async { initiatives.as_mut().expect("select guard").receiver.recv().await }, if initiatives.is_some() => {
                 if let Some(request) = request {
                     initiatives.as_mut().expect("initiative receiver").handle(
                         request, &mut stream, tx, lease, &mut credentials, &mut window,
                         &mut capture_policy, &mut controller,
-                        detection.is_some() || retry_at.is_some() || busy_deadline.is_some(),
+                        detection.is_some() || retry_at.is_some() || busy_deadline.is_some() || !pending.is_empty() || wait_for_continue,
                         &mut output, &mut response_cancel, &output_runtime,
                     ).await;
                 }
@@ -673,8 +822,16 @@ where
                 let Some(frame) = frame else { return Ok(()); };
                 if !accept_capture(frame?, &mut window, &mut credentials, output.as_ref(), &mut capture_policy).await? { return Ok(()); }
             }
-            result = async { detection.as_mut().expect("select guard").await }, if detection.is_some() => {
+            (snapshot, result) = async { detection.as_mut().expect("select guard").await }, if detection.is_some() => {
                 detection = None;
+                if snapshot.revision() != window.revision() { continue; }
+                let through_sequence = snapshot.through_sequence();
+                if output_runtime.conversational && matches!(&result, Err(DetectionError::Timeout)) && timed_out_revision != Some(window.revision()) {
+                    timed_out_revision = Some(window.revision());
+                    window.retry_after_busy();
+                    retry_at = Some(tokio::time::Instant::now() + Duration::from_millis(100));
+                    continue;
+                }
                 if matches!(&result, Err(DetectionError::Busy)) {
                     let now = tokio::time::Instant::now();
                     let deadline = *busy_deadline.get_or_insert(now + Duration::from_secs(3));
@@ -698,7 +855,7 @@ where
                 if !drain_pending(&mut stream, &mut window, &mut credentials, output.as_ref(), &mut capture_policy).await? { return Ok(()); }
                 // Revalidation may revoke the original source but cannot replace
                 // it. Drain again after that await before consuming freshness.
-                if observation.state != TurnState::Incomplete {
+                if output_runtime.conversational || observation.state != TurnState::Incomplete {
                     credentials.revalidate().await?;
                     if !drain_pending(&mut stream, &mut window, &mut credentials, output.as_ref(), &mut capture_policy).await? { return Ok(()); }
                 }
@@ -707,9 +864,39 @@ where
                 if lease.cancel.is_cancelled() || !owner.as_ref().is_some_and(|(id, _)| *id == lease.id) {
                     return Ok(());
                 }
-                let (response_enqueued, output_decision) = match semantic_request(&observation) {
+                let ongoing = output_runtime.conversational && active.is_some() && output.as_ref().is_some_and(|out| !out.is_initiative() && (out.is_alive() || capture_policy.overlapped_reply));
+                let semantic = if output_runtime.conversational {
+                    let current = active.as_ref().filter(|_| ongoing).map(|task| task.text.as_str());
+                    listening.decide(&observation, &mut window, current, wait_for_continue, !watching.is_empty(), &pending)
+                } else {
+                    semantic_request(&observation)
+                };
+                let semantic = listening.freeze(
+                    semantic, &origin, snapshot, observation.id, &input, window.source_received_at()
+                )?;
+                let was_waiting = wait_for_continue;
+                let mut accepted_task_ids = Vec::new();
+                let mut clarification = String::new();
+                let (response_enqueued, output_decision) = match semantic {
+                    SemanticRequest::HoldCorrection => {
+                        let held = output.as_ref().unwrap().near_end_speech(through_sequence).map_err(|_| Status::unavailable("voice correction hold unavailable"))?;
+                        (false, if held { voice::OutputDecision::PauseRequested } else { voice::OutputDecision::Unchanged })
+                    },
                     SemanticRequest::Listen => (false, voice::OutputDecision::Unchanged),
+                    SemanticRequest::Ignore => {
+                        window.finish_utterance();
+                        (false, voice::OutputDecision::Unchanged)
+                    }
+                    SemanticRequest::Clarify(message) => {
+                        let received = window.source_received_at().ok_or_else(|| Status::internal("missing clarification source"))?;
+                        clarification = message.to_owned();
+                        dialogue::enqueue(VoiceTask::notice(message, received), &mut pending);
+                        journal::save(db,owner_user_id,&lease.channel,source_privacy_epoch,source_relationship_epoch,wait_for_continue,pending.iter()).await?;
+                        window.finish_utterance();
+                        (false, voice::OutputDecision::Unchanged)
+                    }
                     SemanticRequest::Pause => {
+                        wait_for_continue |= ongoing || !pending.is_empty() || !watching.is_empty();
                         let requested = output.as_ref().filter(|output| output.is_alive())
                             .map(|output| output.explicit_wait(observation.id.request_id, through_sequence))
                             .transpose().map_err(|_| Status::unavailable("original output pause queue unavailable"))?
@@ -718,6 +905,7 @@ where
                         (false, if requested { voice::OutputDecision::PauseRequested } else { voice::OutputDecision::Unchanged })
                     },
                     SemanticRequest::Resume(kind) => {
+                        let live_wait = output.as_ref().is_some_and(|out|out.is_alive() && out.is_held());
                         let requested = output.as_ref().filter(|output| output.is_alive())
                             .map(|output| output.request_resume(ResumeAuthorization {
                                 kind, detection_id: observation.id.request_id, through_sequence,
@@ -725,52 +913,84 @@ where
                             .transpose().map_err(|_| Status::unavailable("original output resume queue unavailable"))?
                             .unwrap_or(false);
                         window.finish_utterance();
+                        if kind == ResumeKind::ExplicitContinue && (!live_wait || requested) {
+                            wait_for_continue = false;
+                        }
                         // This is only a request. The supervised original owner
                         // waits for the exact receipt before releasing production.
                         (false, if requested { voice::OutputDecision::ResumeRequested } else { voice::OutputDecision::Unchanged })
                     },
                     SemanticRequest::Cancel => {
-                        if let Some(output) = output.take() { output.retire(); }
                         response_cancel.cancel();
-                        let generation_epoch = controller.invalidate().map_err(|_| Status::out_of_range("voice epoch exhausted"))?;
-                        fence_output(&channel,
-                            VoiceScope { session_id: lease.id, device_boot_id: boot, generation_epoch },
-                            false, "user_stopped_original_output").await?;
+                        if output_runtime.conversational {
+                            let mut cancelled: Vec<_> = watching.drain().collect();
+                            if let Some(stopped) = active.take() { cancelled.push(stopped.id); }
+                            // A callback can win the row lock just before Cancel.
+                            // Retire its queued notice too, leaving independent tasks intact.
+                            pending.retain(|task| {
+                                if task.lookup_attempt.is_some() {
+                                    cancelled.push(task.id);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            journal::cancel(db, cancelled).await?;
+                        }
+                        wait_for_continue = !pending.is_empty();
                         window.finish_utterance();
                         (false, voice::OutputDecision::Cancelled)
                     },
-                    SemanticRequest::Respond(transcript) => {
-                        if let Some(output) = output.take() { output.retire(); }
-                        response_cancel.cancel();
-                        let generation_epoch = controller.invalidate().map_err(|_| Status::out_of_range("voice epoch exhausted"))?;
-                        let scope = VoiceScope { session_id: lease.id, device_boot_id: boot, generation_epoch };
-                        fence_output(&channel, scope, false, "voice_turn_replaced").await?;
-                        if lease.cancel.is_cancelled() { return Ok(()); }
-                        response_cancel = lease.cancel.child_token();
-                        let request_id = Uuid::new_v4();
-                        let producer = output_runtime.delivery.begin_voice_output(
-                            owner_user_id, request_id, scope, channel.clone(), response_cancel.clone(),
-                            Some(output_runtime.hold_budget),
-                        ).map_err(|_| Status::resource_exhausted("voice output supervision unavailable"))?;
-                        let current_output = producer.output();
-                        input.try_submit(RecognizedVoiceInput {
-                            request_id, output: Some(RecognizedVoiceOutput { producer, channel: channel.clone() }),
-                            channel_id: lease.channel.clone(), user_id: owner_user_id.to_string(), transcript,
-                            session_id: lease.id, device_boot_id: boot, generation_epoch, cancel: response_cancel.clone(),
-                            source_received_at: window.source_received_at()
-                                .ok_or_else(|| Status::internal("complete utterance has no receiver timestamp"))?.into(),
-                            source_privacy_epoch,
-                            source_relationship_epoch,
-                        }).map_err(|_| Status::resource_exhausted("voice processing capacity reached"))?;
-                        // Retain only the control handle. The actual queue,
-                        // pipeline and media owners determine output lifetime.
-                        output = Some(current_output);
+                    SemanticRequest::Respond((mut task, addition)) => {
+                        let before: std::collections::HashMap<_,_> = pending.iter().map(|t| (t.id,t.revision)).collect();
+                        let next = if output_runtime.conversational && dialogue::resolve_time(&mut task, &mut pending) { None } else if output_runtime.conversational && (ongoing || !pending.is_empty() || wait_for_continue || dialogue::needs_time(&task)) {
+                            dialogue::schedule(task, ongoing, wait_for_continue, &mut active, output.as_ref(), &mut pending)
+                        } else { Some(task) };
+                        if let Some(addition) = addition { dialogue::enqueue(addition, &mut pending); }
+                        if output_runtime.conversational {
+                            journal::save(db,owner_user_id,&lease.channel,source_privacy_epoch,source_relationship_epoch,wait_for_continue,next.iter().chain(pending.iter())).await?;
+                            for item in next.iter().chain(pending.iter().filter(|item|before.get(&item.id)!=Some(&item.revision))) {
+                                if let Some(notice) = &item.notice {clarification=notice.clone();} else {accepted_task_ids.push(item.id.to_string()); if dialogue::needs_time(item){clarification=dialogue::TIME_PROMPT.into();}}
+                            }
+                        }
                         window.finish_utterance();
-                        (true, voice::OutputDecision::Unchanged)
+                        if wait_for_continue && let Some(revision) = next {
+                            // A correction invalidates the held reply, but
+                            // does not authorize speaking or dispatching its
+                            // replacement. Keep the same task at the front.
+                            pending.push_front(revision);
+                            (false, voice::OutputDecision::Cancelled)
+                        } else if let Some(mut task) = next {
+                            if output_runtime.conversational && !ongoing && let Some(done)=active.take(){journal::release_output(db,&done,&mut watching).await?;}
+                            if let Some(old) = output.take() { old.retire(); }
+                            response_cancel.cancel();
+                            response_cancel = lease.cancel.child_token();
+                            let start = task.start(lease, boot, &mut controller, &channel, owner_user_id, source_privacy_epoch, source_relationship_epoch, &output_runtime, &input, response_cancel.clone());
+                            let Some(started) = dialogue::capturing(start, &mut stream, &mut window, &mut credentials, &mut capture_policy, &lease.cancel).await? else { return Ok(()) };
+                            output = Some(started);
+                            if observation.state != TurnState::Complete {
+                                send_event(tx, lease, boot, controller.generation_epoch(), task.admission(through_sequence)).await?;
+                            }
+                            active = Some(task);
+                            (observation.state == TurnState::Complete, voice::OutputDecision::Unchanged)
+                        } else { (false, voice::OutputDecision::Unchanged) }
                     },
                 };
+                if output_runtime.conversational && was_waiting != wait_for_continue {
+                    journal::set_waiting(db,owner_user_id,&lease.channel,source_privacy_epoch,source_relationship_epoch,wait_for_continue).await?;
+                }
+                if output_decision == voice::OutputDecision::Cancelled {
+                    if let Some(output) = output.take() { output.retire(); }
+                    response_cancel.cancel();
+                    let generation_epoch = controller.invalidate().map_err(|_| Status::out_of_range("voice epoch exhausted"))?;
+                    let fence = fence_output(&channel,
+                        VoiceScope { session_id: lease.id, device_boot_id: boot, generation_epoch },
+                        false, "user_stopped_original_output");
+                    if dialogue::capturing(fence, &mut stream, &mut window, &mut credentials, &mut capture_policy, &lease.cancel).await?.is_none() { return Ok(()) }
+                }
                 drop(owner);
                 send_event(tx, lease, boot, controller.generation_epoch(), session_event::Payload::Evidence(voice::TurnEvidence {
+                    accepted_task_ids, clarification,
                     request_id: observation.id.request_id.to_string(), through_sequence,
                     transcript: observation.transcript, state: match observation.state {
                         TurnState::Complete => voice::TurnState::Complete,
@@ -786,7 +1006,13 @@ where
 }
 
 #[cfg(test)]
+pub(crate) use tests::test_device_input;
+
+#[cfg(test)]
 mod tests {
+    mod natural;
+    mod restart;
+
     use super::*;
     use crate::channels::ChannelRegistry;
     use crate::modules::delivery::repository::DeliveryRepository;
@@ -800,6 +1026,7 @@ mod tests {
     struct ModelCall(
         DetectionId,
         oneshot::Sender<Result<TurnObservation, DetectionError>>,
+        PcmWindow,
     );
     struct ControlledDetector(mpsc::Sender<ModelCall>);
     #[async_trait::async_trait]
@@ -807,12 +1034,12 @@ mod tests {
         async fn detect(
             &self,
             id: DetectionId,
-            _audio: &PcmWindow,
+            audio: &PcmWindow,
             cancel: &CancellationToken,
         ) -> Result<TurnObservation, DetectionError> {
             let (tx, rx) = oneshot::channel();
             self.0
-                .send(ModelCall(id, tx))
+                .send(ModelCall(id, tx, audio.clone()))
                 .await
                 .map_err(|_| DetectionError::Cancelled)?;
             tokio::select! {
@@ -929,7 +1156,116 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "turn-easy")]
+    async fn http_detector() -> (
+        Arc<dyn TurnDetector>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::adapters::easy_turn::{EasyTurnConfig, EasyTurnDetector};
+        use axum::{Json, Router, routing::post};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use serde_json::{Value, json};
+        let (tx, rx) = mpsc::unbounded_channel();
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = EasyTurnConfig {
+            endpoint: format!("http://{}", socket.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let route = Router::new().route("/v1/detect",post(move |Json(request): Json<Value>| async move {
+            let audio = &request["audio"];
+            assert_eq!(audio["encoding"], "pcm_s16le");
+            assert_eq!(audio["sample_rate_hz"],16_000);
+            assert_eq!(audio["channels"],1);
+            let bytes = STANDARD.decode(audio["data_base64"].as_str().unwrap()).unwrap();
+            tx.send(bytes).unwrap();
+            Json(json!({
+                "request_id":request["request_id"],"generation_epoch":request["generation_epoch"],
+                "transcript":"","state":"complete","inference_ms":1.0,
+                "model":{"source":"fixture","revision":"1","device":"loopback"}
+            }))
+        }));
+        let task = tokio::spawn(async move { axum::serve(socket, route).await.unwrap() });
+        (Arc::new(EasyTurnDetector::new(&config).unwrap()), rx, task)
+    }
+
+    /// Keep the returned guard alive through the local model call. Dropping
+    /// it disconnects the original actor and invalidates its audio lease.
+    pub(crate) async fn test_device_input(
+        delivery: Arc<DeliveryService>,
+        deployment: Arc<crate::deployment::DeploymentManager>,
+        owner: Uuid,
+        privacy: i64,
+        relationship: i64,
+        text: Arc<dyn crate::modules::delivery::transport::DeliveryTransport>,
+    ) -> (RecognizedVoiceInput, Vec<i16>, impl Drop) {
+        #[cfg(feature = "turn-easy")]
+        let (detector, mut requests, server) = http_detector().await;
+        let channel = Arc::new(AuthChannel {
+            owner,
+            privacy_epoch: privacy.into(),
+            relationship_epoch: relationship.into(),
+            deployment: Some(deployment),
+            text: Some(text),
+            #[cfg(feature = "turn-easy")]
+            detector: Some(detector),
+            ..Default::default()
+        });
+        let mut h = Harness::with_channel(
+            channel,
+            CancellationToken::new(),
+            delivery,
+            AUTH_RECHECK,
+            None,
+            false,
+        )
+        .await;
+        h.samples(false, 30000).await; // outside the 300 ms pre-roll
+        let mut expected = Vec::new();
+        for (speech, level) in [
+            (false, 101),
+            (false, 102),
+            (false, 103),
+            (true, 1050),
+            (false, 0),
+            (true, -1200),
+        ] {
+            h.samples(speech, level).await;
+            expected.extend(std::iter::repeat_n(level, 1600));
+        }
+        for _ in 0..7 {
+            h.silence().await;
+            expected.extend(std::iter::repeat_n(0, 1600));
+        }
+        #[cfg(not(feature = "turn-easy"))]
+        let pcm = {
+            let call = h.call().await;
+            let bytes = call.2.as_bytes().to_vec();
+            call.answer_text(TurnState::Complete, "");
+            bytes
+        };
+        assert!(evidence_payload(&h.event().await).response_enqueued);
+        #[cfg(feature = "turn-easy")]
+        let pcm = {
+            server.abort();
+            let bytes = requests.try_recv().expect("one Easy Turn request");
+            assert!(requests.try_recv().is_err());
+            bytes
+        };
+        assert!(
+            pcm.into_iter()
+                .eq(expected.iter().flat_map(|s| s.to_le_bytes()))
+        );
+        let input = h.input.recv().await.unwrap();
+        (input, expected, h)
+    }
+
     struct AuthChannel {
+        owner: Uuid,
+        detector: Option<Arc<dyn TurnDetector>>,
+        text: Option<Arc<dyn crate::modules::delivery::transport::DeliveryTransport>>,
+        conversational: bool,
+        deployment: Option<Arc<crate::deployment::DeploymentManager>>,
         revoked: std::sync::atomic::AtomicBool,
         privacy_epoch: std::sync::atomic::AtomicI64,
         relationship_epoch: std::sync::atomic::AtomicI64,
@@ -941,7 +1277,12 @@ mod tests {
     impl Default for AuthChannel {
         fn default() -> Self {
             Self {
+                owner: Uuid::from_u128(7),
+                detector: None,
+                text: None,
                 revoked: false.into(),
+                conversational: false,
+                deployment: None,
                 privacy_epoch: 7.into(),
                 relationship_epoch: 11.into(),
                 required_token: Default::default(),
@@ -973,16 +1314,73 @@ mod tests {
     #[async_trait::async_trait]
     impl crate::modules::delivery::transport::DeliveryTransport for AuthChannel {
         fn owner_user_id(&self) -> Option<Uuid> {
-            Some(Uuid::from_u128(7))
+            Some(self.owner)
         }
         fn channel_id(&self) -> &str {
-            "device"
+            self.text.as_ref().map_or("device", |t| t.channel_id())
+        }
+
+        fn reserve_text(
+            &self,
+            target: &crate::modules::delivery::transport::DeliveryTarget,
+            id: Uuid,
+        ) -> anyhow::Result<alia_core::text_delivery::TextIdentity> {
+            self.text.as_ref().unwrap().reserve_text(target, id)
+        }
+        async fn deliver_text(
+            &self,
+            target: &crate::modules::delivery::transport::DeliveryTarget,
+            id: alia_core::text_delivery::TextIdentity,
+            text: crate::modules::delivery::transport::TextPayloadStream,
+            observer: Arc<dyn crate::modules::delivery::transport::TextObserver>,
+            cancel: CancellationToken,
+        ) -> anyhow::Result<crate::modules::delivery::transport::TextDeliveryReport> {
+            self.text
+                .as_ref()
+                .unwrap()
+                .deliver_text(target, id, text, observer, cancel)
+                .await
+        }
+        async fn cancel_text(
+            &self,
+            id: alia_core::text_delivery::TextIdentity,
+            reason: &str,
+        ) -> anyhow::Result<alia_core::text_delivery::TextProgress> {
+            self.text.as_ref().unwrap().cancel_text(id, reason).await
+        }
+
+        async fn register_output(
+            &self,
+            binding: alia_core::output_control::OutputBinding,
+        ) -> anyhow::Result<alia_core::output_control::OutputRegistration> {
+            self.text.as_ref().unwrap().register_output(binding).await
+        }
+
+        async fn control_output(
+            &self,
+            command: &alia_core::output_control::BoundControlCommand,
+        ) -> anyhow::Result<alia_core::output_control::BoundControlReceipt> {
+            self.text.as_ref().unwrap().control_output(command).await
+        }
+
+        async fn observe_output_control(
+            &self,
+            command: &alia_core::output_control::BoundControlCommand,
+        ) -> anyhow::Result<alia_core::output_control::BoundControlReceipt> {
+            self.text
+                .as_ref()
+                .unwrap()
+                .observe_output_control(command)
+                .await
         }
 
         async fn retire_voice_output(
             &self,
             request: &alia_core::output_control::OutputRetirementRequest,
         ) -> anyhow::Result<alia_core::output_control::OutputRetirementReceipt> {
+            if let Some(transport) = &self.text {
+                return transport.retire_voice_output(request).await;
+            }
             request.validate()?;
             anyhow::ensure!(
                 request.binding.is_none() && request.expected_backend.is_none(),
@@ -998,7 +1396,7 @@ mod tests {
             );
             self.retire_model_scope(
                 &crate::modules::delivery::transport::DeliveryTarget {
-                    user_id: Uuid::from_u128(7).to_string(),
+                    user_id: self.owner.to_string(),
                     voice: Some(request.scope),
                 },
                 "original actor output ended",
@@ -1026,14 +1424,18 @@ mod tests {
         }
 
         async fn authenticated_owner(&self) -> anyhow::Result<Uuid> {
-            Ok(Uuid::from_u128(7))
+            Ok(self.owner)
         }
 
         fn channel_type(&self) -> &'static str {
             "embedded"
         }
         fn capabilities(&self) -> crate::channels::adapter::ChannelCapabilities {
-            Default::default()
+            crate::channels::adapter::ChannelCapabilities {
+                text: self.text.is_some(),
+                voice_input: true,
+                ..Default::default()
+            }
         }
 
         async fn execute_action(
@@ -1053,7 +1455,7 @@ mod tests {
             alia_transport::verify_auth_token(
                 token,
                 key.verifying_key().as_bytes(),
-                "device",
+                self.channel_id(),
                 alia_transport::EMBEDDED_INGRESS_SCOPE,
                 alia_transport::DEFAULT_AUTH_MAX_SKEW,
             )?;
@@ -1074,24 +1476,27 @@ mod tests {
         }
     }
     fn token(revision: u64) -> String {
+        token_for("device", revision)
+    }
+    fn token_for(channel: &str, revision: u64) -> String {
         alia_transport::mint_auth_token(
             &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
-            "device",
+            channel,
             alia_transport::EMBEDDED_INGRESS_SCOPE,
             Duration::from_secs(900 + revision),
         )
         .unwrap()
     }
-    fn credentials(channels: Arc<ChannelRegistry>) -> SessionCredentials {
+    fn credentials(channels: Arc<ChannelRegistry>, channel: &str) -> SessionCredentials {
         let mut request = Request::new(());
         request.metadata_mut().insert(
             "authorization",
-            format!("Bearer {}", token(0)).parse().unwrap(),
+            format!("Bearer {}", token_for(channel, 0)).parse().unwrap(),
         );
         SessionCredentials {
             auth: VoiceIngressAuth::new(channels),
             request,
-            channel: "device".into(),
+            channel: channel.into(),
             source: None,
             last_frame_at: tokio::time::Instant::now(),
         }
@@ -1118,12 +1523,7 @@ mod tests {
                 .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
                 .await
                 .unwrap();
-            let mut options = ConnectOptions::new(url);
-            options
-                .max_connections(4)
-                .sqlx_logging(false)
-                .set_schema_search_path(format!("{schema},public"));
-            let db = Database::connect(options).await.unwrap();
+            let db = Self::connect_schema(url, &schema).await;
             let database = Self {
                 db,
                 admin,
@@ -1134,7 +1534,28 @@ mod tests {
                 database.cleanup().await;
                 panic!("voice actor migrations failed: {error:#}");
             }
+            database.db.execute_unprepared("INSERT INTO users(id,email,name,password_hash,role,status) VALUES('00000000-0000-0000-0000-000000000007','voice@example.test','Voice fixture','disabled','user','active')").await.unwrap();
+            database.db.execute_unprepared("INSERT INTO memory_privacy_state(user_id,privacy_epoch) VALUES('00000000-0000-0000-0000-000000000007',7) ON CONFLICT(user_id) DO UPDATE SET privacy_epoch=7; INSERT INTO relationship_authority(owner_id,relationship_epoch) VALUES('00000000-0000-0000-0000-000000000007',11) ON CONFLICT(owner_id) DO UPDATE SET relationship_epoch=11").await.unwrap();
             database
+        }
+
+        async fn connect_schema(url: String, schema: &str) -> DatabaseConnection {
+            let mut options = ConnectOptions::new(url);
+            options
+                .max_connections(4)
+                .sqlx_logging(false)
+                .set_schema_search_path(format!("{schema},public"));
+            let db = Database::connect(options).await.unwrap();
+            let row = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT current_schema() AS name",
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.try_get::<String>("", "name").unwrap(), schema);
+            db
         }
         async fn cleanup(self) {
             self.db.close().await.unwrap();
@@ -1147,10 +1568,13 @@ mod tests {
     }
 
     struct Harness {
+        delivery: Arc<DeliveryService>,
         audio: mpsc::Sender<Result<DeviceFrame, Status>>,
         events: mpsc::Receiver<Result<SessionEvent, Status>>,
         calls: mpsc::Receiver<ModelCall>,
         input: mpsc::Receiver<RecognizedVoiceInput>,
+        clip_budget: Arc<tokio::sync::Semaphore>,
+        receipt_checks: mpsc::UnboundedReceiver<(usize, usize)>,
         cancel: CancellationToken,
         task: Option<tokio::task::JoinHandle<Result<(), Status>>>,
         sequence: u64,
@@ -1218,7 +1642,7 @@ mod tests {
                     VoiceInitiativeHandle::default(),
                     Arc::new(ContextService::new(
                         database.db.clone(),
-                        Arc::new(crate::providers::embedding::NoopEmbedding),
+                        Arc::new(crate::providers::embedding::DisabledEmbedding),
                     )),
                 )
             });
@@ -1259,7 +1683,7 @@ mod tests {
             );
             let context = Arc::new(ContextService::new(
                 DatabaseConnection::Disconnected,
-                Arc::new(crate::providers::embedding::NoopEmbedding),
+                Arc::new(crate::providers::embedding::DisabledEmbedding),
             ));
             Self::with_channel(
                 Arc::new(AuthChannel::default()),
@@ -1280,19 +1704,29 @@ mod tests {
             initiatives: Option<(VoiceInitiativeHandle, Arc<ContextService>)>,
             barge_in_enabled: bool,
         ) -> Self {
-            let lease = SessionLease::acquire(Arc::default(), "device".into(), &cancel)
+            let lease = SessionLease::acquire(Arc::default(), channel.channel_id().into(), &cancel)
                 .await
                 .unwrap();
             let (audio, rx) = mpsc::channel(32);
             let (tx, events) = mpsc::channel(8);
             let (call_tx, calls) = mpsc::channel(2);
-            let detector = Arc::new(ControlledDetector(call_tx));
-            let (input_handle, input) = voice_input::channel();
+            let detector = channel
+                .detector
+                .clone()
+                .unwrap_or_else(|| Arc::new(ControlledDetector(call_tx)));
+            let (input_handle, input) = match &channel.deployment {
+                Some(manager) => voice_input::channel_with_deployment(manager.clone()),
+                None => voice_input::channel(),
+            };
+            let clip_budget = input_handle.audio_budget.clone();
             let channels = Arc::new(ChannelRegistry::new());
             channels.register(channel.clone()).await.unwrap();
-            let auth = credentials(channels.clone());
+            let auth = credentials(channels.clone(), channel.channel_id());
+            let (checks, receipt_checks) = mpsc::unbounded_channel();
             let output_runtime = OutputRuntime {
+                receipt_checks: Some(checks),
                 delivery: delivery.clone(),
+                conversational: channel.conversational,
                 hold_budget: Duration::from_secs(60),
                 barge_in_enabled,
                 maximum_hold_ms: MAX_HOLD_MS,
@@ -1316,10 +1750,13 @@ mod tests {
                 .await
             });
             let mut harness = Self {
+                delivery,
                 audio,
                 events,
                 calls,
                 input,
+                clip_budget,
+                receipt_checks,
                 cancel,
                 task: Some(task),
                 sequence: 0,
@@ -1333,43 +1770,25 @@ mod tests {
             harness
         }
         async fn speech(&mut self) {
-            for speech in [true, false, false, false, false, false, false, false] {
-                self.audio
-                    .send(Ok(DeviceFrame {
-                        payload: Some(device_frame::Payload::Audio(voice::CaptureFrame {
-                            sequence: self.sequence,
-                            sample_offset: self.sequence * 1600,
-                            pcm_s16le: vec![0; 3200],
-                            speech_active: speech,
-                        })),
-                    }))
-                    .await
-                    .unwrap();
-                self.sequence += 1;
+            self.speech_frame().await;
+            for _ in 0..7 {
+                self.silence().await;
             }
         }
         async fn silence(&mut self) {
-            self.audio
-                .send(Ok(DeviceFrame {
-                    payload: Some(device_frame::Payload::Audio(voice::CaptureFrame {
-                        sequence: self.sequence,
-                        sample_offset: self.sequence * 1600,
-                        pcm_s16le: vec![0; 3200],
-                        speech_active: false,
-                    })),
-                }))
-                .await
-                .unwrap();
-            self.sequence += 1;
+            self.samples(false, 0).await;
         }
         async fn speech_frame(&mut self) {
+            self.samples(true, 0).await;
+        }
+        async fn samples(&mut self, speech_active: bool, level: i16) {
             self.audio
                 .send(Ok(DeviceFrame {
                     payload: Some(device_frame::Payload::Audio(voice::CaptureFrame {
                         sequence: self.sequence,
                         sample_offset: self.sequence * 1600,
-                        pcm_s16le: vec![0; 3200],
-                        speech_active: true,
+                        pcm_s16le: level.to_le_bytes().repeat(1600),
+                        speech_active,
                     })),
                 }))
                 .await
@@ -1763,6 +2182,814 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "turn-easy")]
+    #[ignore = "requires local Easy-Turn and four 16 kHz mono s16le conversation clips"]
+    async fn conversational_real_easy_turn_chinese_audio() {
+        let clips = std::path::PathBuf::from(
+            std::env::var_os("ALIA_DIALOGUE_PCM")
+                .expect("directory containing 1.raw through 4.raw"),
+        );
+        let mut config = crate::adapters::easy_turn::EasyTurnConfig::default();
+        if let Ok(url) = std::env::var("ALIA_EASY_TURN_URL") {
+            config.endpoint = url;
+        }
+        let detector = crate::adapters::easy_turn::EasyTurnDetector::new(&config).unwrap();
+        let channel = Arc::new(AuthChannel {
+            conversational: true,
+            ..Default::default()
+        });
+        with_harness(channel, |mut h| async move {
+            let mut admitted = Vec::new();
+            let mut decisions = Vec::new();
+            for index in 1..=4 {
+                let pcm = std::fs::read(clips.join(format!("{index}.raw"))).unwrap();
+                assert!(!pcm.is_empty() && pcm.len() % 2 == 0);
+                for part in pcm.chunks(3200) {
+                    let mut bytes = part.to_vec();
+                    bytes.resize(3200, 0);
+                    h.audio
+                        .send(Ok(DeviceFrame {
+                            payload: Some(device_frame::Payload::Audio(voice::CaptureFrame {
+                                sequence: h.sequence,
+                                sample_offset: h.sequence * 1600,
+                                pcm_s16le: bytes,
+                                speech_active: true,
+                            })),
+                        }))
+                        .await
+                        .unwrap();
+                    h.sequence += 1;
+                }
+                for _ in 0..7 {
+                    h.silence().await;
+                }
+                loop {
+                    let call = h.call().await;
+                    let observed = detector.detect(call.0, &call.2, &h.cancel).await;
+                    if let Ok(result) = &observed {
+                        println!(
+                            "clip={index} state={:?} inference_ms={:.3}",
+                            result.state, result.inference_ms
+                        );
+                    }
+                    let retrying = matches!(
+                        observed,
+                        Err(DetectionError::Busy | DetectionError::Timeout)
+                    );
+                    call.1.send(observed).unwrap();
+                    if !retrying {
+                        break;
+                    }
+                    h.silence().await;
+                }
+                let event = loop {
+                    let event = h.event().await;
+                    if matches!(event.payload, Some(session_event::Payload::Evidence(_))) {
+                        break event;
+                    }
+                };
+                decisions.push(event.generation_epoch);
+                if let Ok(input) = h.input.try_recv() {
+                    admitted.push(input);
+                }
+            }
+            println!("epochs={decisions:?} inputs={}", admitted.len());
+            assert_eq!(decisions[0], 2);
+            assert_eq!(decisions[1], decisions[2], "附和不得替换原答");
+            assert_eq!(decisions[3], 3, "稳定转写后必须恰好修订一次");
+            assert_eq!(admitted.len(), 2);
+            assert!(admitted[0].cancel.is_cancelled());
+            assert!(admitted[1].transcript.contains("后天"));
+            assert!(
+                admitted[1]
+                    .audio
+                    .as_ref()
+                    .unwrap()
+                    .validate(&admitted[1])
+                    .is_ok()
+            );
+            assert!(admitted[0].audio.as_ref().unwrap().wav().is_err());
+            assert!(!admitted[1].transcript.contains("身份证"));
+            assert!(!admitted[1].cancel.is_cancelled());
+            drop(admitted);
+            let added = tokio::time::timeout(Duration::from_secs(2), h.input.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(added.transcript == dialogue::TIME_PROMPT);
+            h.finish().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn conversational_reconnect_reads_effect_and_requires_fresh_followup() {
+        booking_recovery(BookingScenario::Early).await;
+    }
+
+    #[tokio::test]
+    async fn two_reconnects_with_late_booking_receipt() {
+        booking_recovery(BookingScenario::Late).await;
+    }
+
+    #[tokio::test]
+    async fn booking_partial_receipts_and_disconnect_during_final_playback() {
+        booking_recovery(BookingScenario::Interrupted).await;
+    }
+
+    #[tokio::test]
+    async fn voice_recovery_distinguishes_rejection_from_missing_and_earlier_receipts() {
+        booking_recovery(BookingScenario::RejectedOnly).await;
+        booking_recovery(BookingScenario::RejectedAfterSuccess).await;
+    }
+
+    #[derive(PartialEq)]
+    enum BookingScenario {
+        RejectedOnly,
+        RejectedAfterSuccess,
+        Early,
+        Late,
+        Interrupted,
+    }
+
+    async fn booking_recovery(scenario: BookingScenario) {
+        let database = TestDatabase::new().await;
+        let stop = CancellationToken::new();
+        let delivery = DeliveryService::new(DeliveryRepository::new(database.db.clone()), &stop);
+        delivery.start().await.unwrap();
+        let channel = Arc::new(AuthChannel {
+            conversational: true,
+            ..Default::default()
+        });
+        let connect = || {
+            Harness::with_channel(
+                channel.clone(),
+                stop.child_token(),
+                delivery.clone(),
+                AUTH_RECHECK,
+                None,
+                true,
+            )
+        };
+        let mut first = connect().await;
+        first.speech().await;
+        first
+            .call()
+            .await
+            .answer_text(TurnState::Complete, "预订车票");
+        first.event().await;
+        let booking = first.input.recv().await.unwrap();
+        let producer = &booking.output.as_ref().unwrap().producer;
+        if scenario == BookingScenario::RejectedAfterSuccess {
+            producer.claim_tool_admission("earlier").await.unwrap();
+            producer
+                .record_tool_rejection("earlier", "invalid_input")
+                .await
+                .unwrap();
+        }
+        producer.claim_tool_admission("booking").await.unwrap();
+        let request = booking.request_id;
+        if scenario != BookingScenario::RejectedOnly {
+            database.db.execute(sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO execution_effects(effect_id,user_id,request_id,invocation_key,model_call_id,source_received_at,source,tool_name,arguments,tool_digest,policy_digest,catalog_digest,intent_digest,requires_confirmation,status,approved_by,approval_kind,approved_at,approval_expires_at,claim_id,worker_id,deadline_at) VALUES(gen_random_uuid(),$1,$2,'booking','call',now(),'fixture','book_ticket','{}',repeat('a',64),repeat('b',64),repeat('c',64),repeat('d',64),false,'dispatched',$1,'automatic',now(),now(),gen_random_uuid(),gen_random_uuid(),now())", [Uuid::from_u128(7).into(),request.into()])).await.unwrap();
+        }
+        if matches!(
+            scenario,
+            BookingScenario::RejectedOnly | BookingScenario::RejectedAfterSuccess
+        ) {
+            let key = if scenario == BookingScenario::RejectedAfterSuccess {
+                database.db.execute(sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres,
+                    "UPDATE execution_effects SET status='succeeded',completion='{}' WHERE request_id=$1",
+                    [request.into()])).await.unwrap();
+                producer.claim_tool_admission("later").await.unwrap();
+                "later"
+            } else {
+                "booking"
+            };
+            first.events.close();
+            first.join().await.unwrap();
+            let recover = || async {
+                journal::recover(&database.db, Uuid::from_u128(7), "device", 7, 11, None)
+                    .await
+                    .map(|recovered| recovered.pending)
+            };
+            let pending = recover().await.unwrap().pop_front().unwrap();
+            assert!(pending.awaiting_receipt);
+            assert!(
+                pending
+                    .notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("最近一次工具提交尚待确认")
+            );
+            let mut watching = std::collections::HashSet::from([pending.id]);
+            let mut ready = Default::default();
+            journal::queue_final_receipts(
+                &database.db,
+                &mut watching,
+                &mut ready,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                ready.is_empty(),
+                "an earlier completed call settled a later submission"
+            );
+            producer
+                .record_tool_rejection(key, "unauthorized")
+                .await
+                .unwrap();
+            journal::queue_final_receipts(
+                &database.db,
+                &mut watching,
+                &mut ready,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ready.len(), 1);
+            assert!(ready[0].notice.as_deref().unwrap().contains("没有执行权限"));
+            for _ in 0..2 {
+                let done = recover().await.unwrap().pop_front().unwrap();
+                let message = done.notice.as_deref().unwrap();
+                assert!(!done.awaiting_receipt && message.contains("没有执行权限"));
+                assert_eq!(
+                    message.contains("book_ticket：成功"),
+                    scenario == BookingScenario::RejectedAfterSuccess
+                );
+                assert_eq!(
+                    message.contains("参数不符合要求"),
+                    scenario == BookingScenario::RejectedAfterSuccess
+                );
+                assert!(producer.claim_tool_admission("retry").await.is_err());
+            }
+            journal::release_output(&database.db, &ready[0], &mut watching)
+                .await
+                .unwrap();
+            assert!(recover().await.unwrap().is_empty());
+            println!(
+                "voice_admission previous_succeeded={} before_rejection=unconfirmed first_notification=blocked after_rejection=denied reconnect_checks=2 resubmissions=0",
+                scenario == BookingScenario::RejectedAfterSuccess
+            );
+            stop.cancel();
+            delivery.shutdown().await.unwrap();
+            database.cleanup().await;
+            return;
+        }
+        if scenario != BookingScenario::Early {
+            use sea_orm::{DatabaseBackend, Statement};
+            let original = producer.dialogue_task.unwrap().0;
+            let effect = database
+                .db
+                .query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT effect_id FROM execution_effects WHERE request_id=$1",
+                    [request.into()],
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get::<Uuid>("", "effect_id")
+                .unwrap();
+            println!(
+                "session=initial id={} booking_task={original} request={request} effect={effect} simulated_dispatches=1 receipt=absent",
+                booking.session_id
+            );
+            first.events.close();
+            first.join().await.unwrap();
+            let mut second = connect().await;
+            second.silence().await;
+            let lookup = tokio::time::timeout(Duration::from_secs(3), second.input.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let reader = &lookup.output.as_ref().unwrap().producer;
+            assert_eq!(reader.dialogue_task.unwrap().0, original);
+            assert!(
+                reader
+                    .dialogue_notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("已发出，等待结果")
+            );
+            assert!(
+                reader.claim_tool_admission("booking").await.is_err()
+                    && producer.claim_tool_admission("booking").await.is_err()
+            );
+            second.event().await;
+            second.speech().await;
+            second
+                .call()
+                .await
+                .answer_text(TurnState::Complete, "还有，提醒我带身份证");
+            let intake = second.event().await;
+            let admitted = &evidence_payload(&intake).accepted_task_ids;
+            assert_eq!(admitted.len(), 1);
+            let added = Uuid::parse_str(&admitted[0]).unwrap();
+            println!(
+                "session=reconnect1 id={} booking_task={original} status=dispatched receipt=absent old_and_lookup_dispatch_denied=true added={added}",
+                lookup.session_id
+            );
+            drop(lookup);
+            let prompt = tokio::time::timeout(Duration::from_secs(3), second.input.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(prompt.transcript, dialogue::TIME_PROMPT);
+            second.events.close();
+            second.join().await.unwrap();
+            drop(prompt);
+            let mut third = connect().await;
+            third.silence().await;
+            let mut notice = tokio::time::timeout(Duration::from_secs(3), third.input.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            third.event().await;
+            let queried_again = notice
+                .output
+                .as_ref()
+                .unwrap()
+                .producer
+                .dialogue_task
+                .unwrap()
+                .0
+                == original;
+            if queried_again {
+                let reader = &notice.output.as_ref().unwrap().producer;
+                assert!(
+                    reader
+                        .dialogue_notice
+                        .as_deref()
+                        .unwrap()
+                        .contains("已发出，等待结果")
+                );
+                assert!(reader.claim_tool_admission("booking").await.is_err());
+                drop(notice);
+                notice = tokio::time::timeout(Duration::from_secs(3), third.input.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                third.event().await;
+            }
+            assert_eq!(notice.transcript, journal::RESTORE_PROMPT);
+            let restored = &notice.output.as_ref().unwrap().producer;
+            assert_eq!(restored.dialogue_task, Some((added, 1)));
+            assert!(
+                restored
+                    .claim_tool_admission("stale-followup")
+                    .await
+                    .is_err()
+            );
+            assert!(notice.audio.is_none());
+            third.speech().await;
+            third
+                .call()
+                .await
+                .answer_text(TurnState::Complete, "明早八点提醒我带身份证");
+            let fresh = evidence_payload(&third.event().await)
+                .accepted_task_ids
+                .clone();
+            assert_eq!(fresh.len(), 1);
+            let fresh = Uuid::parse_str(&fresh[0]).unwrap();
+            assert_ne!(fresh, added);
+            drop(notice);
+            let reminder = tokio::time::timeout(Duration::from_secs(3), third.input.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                reminder.output.as_ref().unwrap().producer.dialogue_task,
+                Some((fresh, 1))
+            );
+            assert!(reminder.audio.as_ref().unwrap().validate(&reminder).is_ok());
+            assert!(
+                reminder.transcript.contains("带身份证")
+                    && reminder.transcript.contains("明早八点")
+            );
+            let stored = database
+                .db
+                .query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT count(*) AS n FROM voice_todos WHERE id=$1 AND notice IS NULL AND revision=1",
+                    [fresh.into()],
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get::<i64>("", "n")
+                .unwrap();
+            assert_eq!(stored, 1);
+            println!(
+                "session=reconnect2 id={} original_queried_again={queried_again} stale_task_reused=false revision=1 matching_todos={stored}",
+                reminder.session_id
+            );
+            let session = reminder.session_id;
+            if scenario == BookingScenario::Interrupted {
+                database.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+                    "INSERT INTO execution_effects(effect_id,user_id,request_id,invocation_key,model_call_id,source_received_at,source,tool_name,arguments,tool_digest,policy_digest,catalog_digest,intent_digest,requires_confirmation,status) SELECT gen_random_uuid(),user_id,request_id,'receipt','receipt',source_received_at,source,'receipt_email',arguments,tool_digest,policy_digest,catalog_digest,intent_digest,false,'proposed' FROM execution_effects WHERE effect_id=$1",[effect.into()])).await.unwrap();
+            }
+            let tail = reminder
+                .output
+                .as_ref()
+                .unwrap()
+                .producer
+                .output()
+                .simulated_playback_tail();
+            third.event().await;
+            drop(reminder);
+            let updated=database.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,"UPDATE execution_effects SET status='succeeded',completion='{}' WHERE effect_id=$1 AND request_id=$2 AND status='dispatched'",[effect.into(),request.into()])).await.unwrap();
+            assert_eq!(updated.rows_affected(), 1);
+            let row=database.db.query_one(Statement::from_sql_and_values(DatabaseBackend::Postgres,"SELECT (SELECT count(*) FROM execution_effects WHERE tool_name='book_ticket') AS effects, EXISTS(SELECT 1 FROM execution_effects e JOIN voice_todos t ON e.request_id IN(t.lookup_attempt,t.attempt) AND e.user_id=t.owner_id WHERE e.effect_id=$1 AND t.id=$2 AND e.status='succeeded') AS linked",[effect.into(),original.into()])).await.unwrap().unwrap();
+            let count = row.try_get::<i64>("", "effects").unwrap();
+            let linked = row.try_get::<bool>("", "linked").unwrap();
+            assert_eq!(count, 1);
+            println!(
+                "late_receipt=succeeded matched_effect={effect} matched_request={request} booking_effect_rows={count} linked_to_original_voice_task={linked}"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1250), third.input.recv())
+                    .await
+                    .is_err()
+            );
+            println!(
+                "receipt arrived while reminder playback held; no overlap; releasing playback; no user input or reconnect follows"
+            );
+            drop(tail);
+            if scenario == BookingScenario::Interrupted {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(2200), third.input.recv())
+                        .await
+                        .is_err()
+                );
+                let update=database.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,"UPDATE execution_effects SET status='cancelled' WHERE request_id=$1 AND invocation_key='receipt' AND status='proposed'",[request.into()])).await.unwrap();
+                assert_eq!(update.rows_affected(), 1);
+                println!(
+                    "one success plus pending: no premature final announcement; second effect now cancelled"
+                );
+            }
+            let announced = tokio::time::timeout(Duration::from_secs(3), third.input.recv())
+                .await
+                .expect("late receipt was not announced in the still-open session")
+                .unwrap();
+            assert_eq!(announced.session_id, session);
+            let reader = &announced.output.as_ref().unwrap().producer;
+            assert_eq!(reader.dialogue_task.unwrap().0, original);
+            let spoken = reader.dialogue_notice.as_deref().unwrap();
+            assert!(spoken.contains("成功") || spoken.contains("succeeded"));
+            assert!(reader.claim_tool_admission("booking").await.is_err());
+            println!(
+                "online_result session={session} original_task={original} spoken={spoken:?} tool_dispatch_denied=true"
+            );
+            third.event().await;
+            if scenario == BookingScenario::Interrupted {
+                assert!(spoken.contains("已取消"));
+                let tail = reader.output().simulated_playback_tail();
+                drop(announced);
+                third.events.close();
+                third.join().await.unwrap();
+                drop(tail);
+                third = connect().await;
+                third.silence().await;
+                let replay = tokio::time::timeout(Duration::from_secs(3), third.input.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(replay.session_id, session);
+                let reader = &replay.output.as_ref().unwrap().producer;
+                assert_eq!(reader.dialogue_task.unwrap().0, original);
+                let spoken = reader.dialogue_notice.as_deref().unwrap();
+                assert!(
+                    spoken.contains("成功")
+                        && spoken.contains("已取消")
+                        && !spoken.contains("预订车票"),
+                    "{spoken}"
+                );
+                assert!(reader.claim_tool_admission("booking").await.is_err());
+                println!(
+                    "result interrupted with playback outstanding; new session={} original_task={original} result_only={spoken:?}",
+                    replay.session_id
+                );
+                third.event().await;
+                drop(replay);
+            } else {
+                drop(announced);
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(2200), third.input.recv())
+                    .await
+                    .is_err()
+            );
+            let row=database.db.query_one(Statement::from_sql_and_values(DatabaseBackend::Postgres,"SELECT (SELECT count(*) FROM execution_effects WHERE tool_name='book_ticket') AS bookings, (SELECT count(*) FROM voice_todos WHERE id=$1) AS remaining",[original.into()])).await.unwrap().unwrap();
+            assert_eq!(row.try_get::<i64>("", "bookings").unwrap(), 1);
+            assert_eq!(row.try_get::<i64>("", "remaining").unwrap(), 0);
+            println!("completed_announcements=1 booking_effects=1 original_todos_remaining=0");
+            third.finish().await;
+            if scenario == BookingScenario::Interrupted {
+                let mut clean = connect().await;
+                clean.silence().await;
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(2200), clean.input.recv())
+                        .await
+                        .is_err()
+                );
+                println!("reconnect after completed result: no replay; booking_effects=1");
+                clean.finish().await;
+            }
+            drop(booking);
+            stop.cancel();
+            delivery.shutdown().await.unwrap();
+            database.cleanup().await;
+            assert!(
+                queried_again && linked,
+                "pending external operation must remain queryable by its original voice task after both reconnects"
+            );
+            return;
+        }
+        first.speech().await;
+        first
+            .call()
+            .await
+            .answer_text(TurnState::Complete, "还有，提醒我带身份证");
+        let intake = first.event().await;
+        let task = evidence_payload(&intake).accepted_task_ids[0].clone();
+        assert_eq!(
+            evidence_payload(&intake).clarification,
+            dialogue::TIME_PROMPT
+        );
+        assert!(!booking.cancel.is_cancelled());
+        first.events.close();
+        first.join().await.unwrap();
+        database.db.execute(sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres,"UPDATE execution_effects SET status='succeeded',completion='{}' WHERE request_id=$1",[request.into()])).await.unwrap();
+        let mut second = connect().await;
+        second.silence().await;
+        let result = second.input.recv().await.unwrap();
+        assert_ne!(result.session_id, booking.session_id);
+        let receipt = &result.output.as_ref().unwrap().producer;
+        assert!(
+            receipt
+                .dialogue_notice
+                .as_deref()
+                .unwrap()
+                .contains("book_ticket：成功")
+        );
+        assert!(receipt.claim_tool_admission("booking").await.is_err());
+        assert!(producer.claim_tool_admission("booking").await.is_err());
+        second.event().await;
+        drop(result);
+        let prompt = second.input.recv().await.unwrap();
+        second.event().await;
+        assert_eq!(prompt.transcript, journal::RESTORE_PROMPT);
+        assert!(prompt.audio.is_none());
+        assert_eq!(
+            prompt
+                .output
+                .as_ref()
+                .unwrap()
+                .producer
+                .dialogue_task
+                .unwrap()
+                .0
+                .to_string(),
+            task
+        );
+        second.speech().await;
+        second
+            .call()
+            .await
+            .answer_text(TurnState::Complete, "明早八点提醒我带身份证");
+        let reply = second.event().await;
+        let fresh = &evidence_payload(&reply).accepted_task_ids;
+        assert_eq!(fresh.len(), 1);
+        assert_ne!(fresh[0], task);
+        drop(prompt);
+        let reminder = second.input.recv().await.unwrap();
+        assert!(reminder.audio.as_ref().unwrap().validate(&reminder).is_ok());
+        assert_eq!(
+            reminder
+                .output
+                .as_ref()
+                .unwrap()
+                .producer
+                .dialogue_task
+                .unwrap()
+                .0
+                .to_string(),
+            fresh[0]
+        );
+        assert!(
+            reminder.transcript.contains("带身份证") && reminder.transcript.contains("明早八点")
+        );
+        let count = database
+            .db
+            .query_one(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*) AS n FROM execution_effects WHERE request_id=$1",
+                [request.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "n")
+            .unwrap();
+        assert_eq!(count, 1);
+        println!(
+            "actor disconnect before simulated booking receipt; old_session={} new_session={}; original_request={request}; ledger_rows={count}; lookup=succeeded; old_dispatch_rejected=true; lookup_dispatch_rejected=true; retained_task=false; fresh_input=1",
+            booking.session_id, reminder.session_id
+        );
+        second.finish().await;
+        drop((reminder, booking));
+        stop.cancel();
+        delivery.shutdown().await.unwrap();
+        database.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn conversational_timeout_retries_without_admitting_twice_and_stop_holds_pending() {
+        let channel = Arc::new(AuthChannel {
+            conversational: true,
+            ..Default::default()
+        });
+        with_harness(channel, |mut h| async move {
+            h.speech().await;
+            h.call().await.1.send(Err(DetectionError::Timeout)).unwrap();
+            h.call().await.answer_text(TurnState::Complete, "查车票");
+            h.event().await;
+            let original = h.input.recv().await.unwrap();
+            h.speech().await;
+            h.call().await.answer_text(TurnState::Complete, "另外查天气");
+            h.event().await;
+            h.speech().await;
+            h.call().await.answer_text(TurnState::Complete, "别说了");
+            h.event().await;
+            assert!(original.cancel.is_cancelled());
+            h.speech().await;
+            h.call().await.answer_text(TurnState::Complete, "嗯嗯");
+            h.event().await;
+            assert!(h.input.try_recv().is_err());
+            h.speech().await;
+            h.call().await.answer_text(TurnState::Complete, "继续");
+            h.event().await;
+            let admission = h.event().await;
+            assert!(matches!(admission.payload, Some(session_event::Payload::TaskAdmitted(_))));
+            assert_eq!(h.input.recv().await.unwrap().transcript, "另外查天气");
+            println!("one detector timeout: admitted once; stop + acknowledgement: pending task silent; explicit continue: pending task admitted");
+            h.finish().await;
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn conversational_ambiguous_revision_never_guesses_or_repeats_tool() {
+        let channel = Arc::new(AuthChannel {
+            conversational: true,
+            ..Default::default()
+        });
+        with_harness(channel, |mut h| async move {
+            h.speech().await;
+            h.call()
+                .await
+                .answer_text(TurnState::Complete, "预订明天的车票");
+            h.event().await;
+            let first = h.input.recv().await.unwrap();
+            let guard = first.output.as_ref().unwrap().producer.output();
+            guard.mark_tool_started().await.unwrap();
+            for text in [
+                "不，是后天",
+                "还有，提醒我带证件",
+                "换周五",
+                "把提醒改到周六",
+            ] {
+                h.speech().await;
+                h.call().await.answer_text(TurnState::Complete, text);
+                assert!(!evidence_payload(&h.event().await).response_enqueued);
+                assert!(!first.cancel.is_cancelled());
+            }
+            drop(first);
+            for expected in ["你想改哪一件事", "原任务已经开始调用工具", "把提醒改到周六"]
+            {
+                let admitted = h.event().await;
+                assert!(matches!(
+                    admitted.payload,
+                    Some(session_event::Payload::TaskAdmitted(_))
+                ));
+                let input = h.input.recv().await.unwrap();
+                let output = &input.output.as_ref().unwrap().producer;
+                let result = output
+                    .dialogue_notice
+                    .as_deref()
+                    .unwrap_or(&input.transcript);
+                assert!(result.starts_with(expected));
+                println!(
+                    "task decision: {:?}; fixed_notice={}",
+                    result,
+                    output.dialogue_notice.is_some()
+                );
+            }
+            h.finish().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn conversational_revision_addition_and_backchannel_share_one_session() {
+        let channel = Arc::new(AuthChannel {
+            conversational: true,
+            ..Default::default()
+        });
+        with_harness(channel, |mut h| async move {
+            h.speech().await;
+            h.call()
+                .await
+                .answer_text(TurnState::Complete, "查明天去上海的车票");
+            h.event().await;
+            let original = h.input.recv().await.unwrap();
+            println!(
+                "epoch={} accepted={}",
+                original.generation_epoch, original.transcript
+            );
+            h.speech().await;
+            h.call()
+                .await
+                .answer_text(TurnState::Backchannel, "嗯，不是明天，是后天");
+            let Some(session_event::Payload::TaskAdmitted(task)) = h.event().await.payload else {
+                panic!("missing revised task")
+            };
+            assert_eq!(task.revision, 2);
+            h.event().await;
+            let revised = h.input.recv().await.unwrap();
+            let original_task = original
+                .output
+                .as_ref()
+                .unwrap()
+                .producer
+                .dialogue_task
+                .unwrap();
+            assert_eq!(
+                revised.output.as_ref().unwrap().producer.dialogue_task,
+                Some((original_task.0, 2))
+            );
+            assert!(original.cancel.is_cancelled());
+            assert_eq!(revised.transcript, "嗯，不是明天，是后天");
+            assert!(
+                original
+                    .output
+                    .as_ref()
+                    .unwrap()
+                    .producer
+                    .wait_open()
+                    .await
+                    .is_err()
+            );
+            println!(
+                "epoch={} correction={:?} old_output_closed=true",
+                revised.generation_epoch, revised.transcript
+            );
+            h.speech().await;
+            let detection = h.call().await;
+            let output = revised.output.as_ref().unwrap().producer.output();
+            assert!(!output.is_held());
+            detection.answer_text(TurnState::Complete, "嗯嗯");
+            assert_eq!(h.event().await.generation_epoch, revised.generation_epoch);
+            assert!(!output.is_held());
+            println!("backchannel=嗯嗯 paused=false");
+            h.speech().await;
+            h.call()
+                .await
+                .answer_text(TurnState::Complete, "还有，提醒我带身份证");
+            let event = h.event().await;
+            let evidence = evidence_payload(&event);
+            assert_eq!(evidence.clarification, dialogue::TIME_PROMPT);
+            let added = evidence.accepted_task_ids[0].clone();
+            h.speech().await;
+            h.call().await.answer_text(TurnState::Complete, "明早八点");
+            assert_eq!(
+                evidence_payload(&h.event().await).accepted_task_ids,
+                [added]
+            );
+            println!("原回答仍在生成：追加已持久受理，立即收到澄清；明早八点合入同一待办");
+            assert!(h.input.try_recv().is_err());
+            assert!(!revised.cancel.is_cancelled());
+            drop(revised);
+            let next = tokio::time::timeout(Duration::from_secs(2), h.input.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.transcript, "还有，提醒我带身份证，明早八点");
+            assert_eq!(next.session_id, original.session_id);
+            let facts = next.audio.as_ref().unwrap().facts();
+            assert_eq!(facts["intervals"].as_array().unwrap().len(), 2);
+            assert_eq!(facts["detector_calls"], 2);
+            println!(
+                "epoch={} addition={} original_task_preserved=true",
+                next.generation_epoch, next.transcript
+            );
+            h.finish().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn recognized_speech_bypasses_stt_and_backchannel_preserves_generation() {
         with_harness(Arc::new(AuthChannel::default()), |mut h| async move {
             h.speech().await;
@@ -2083,9 +3310,20 @@ mod tests {
             old.answer(TurnState::Complete);
             let current = h.call().await;
             assert!(h.input.try_recv().is_err());
+            let detector_id = current.0.request_id;
+            let detector_bytes = current.2.clone();
             current.answer(TurnState::Complete);
             assert_eq!(h.event().await.generation_epoch, 2);
             let input = h.input.recv().await.unwrap();
+            let audio = input.audio.as_ref().unwrap();
+            assert_eq!(&audio.wav().unwrap()[44..], detector_bytes.as_bytes());
+            let facts = audio.facts();
+            assert_eq!(facts["detector_calls"], 2);
+            assert_eq!(facts["intervals"][0]["revision"], 2);
+            assert_eq!(
+                facts["intervals"][0]["detector_request_id"],
+                detector_id.to_string()
+            );
             assert!(input.source_received_at >= received_after);
             assert!(input.source_received_at <= received_before);
             assert_eq!(input.source_privacy_epoch, 7);

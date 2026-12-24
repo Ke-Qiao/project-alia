@@ -22,7 +22,7 @@ use crate::state::AppState;
 
 use super::settings::{commit_policy_update, current_policy, prepare_policy_update};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct MemoryInfo {
     pub id: String,
     pub memory_layer: String,
@@ -71,7 +71,7 @@ struct CreateMemoryRequest {
     importance: f32,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct UpdateMemoryRequest {
     content: Option<String>,
     metadata: Option<serde_json::Value>,
@@ -86,7 +86,7 @@ struct SearchMemoriesRequest {
     layers: Option<Vec<String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct MemoryPrivacyUpdateRequest {
     enabled: Option<bool>,
     automatic_capture_enabled: Option<bool>,
@@ -95,7 +95,7 @@ struct MemoryPrivacyUpdateRequest {
     clear_pause: Option<bool>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 struct MemoryPrivacyResponse {
     enabled: bool,
     capture_mode: MemoryCaptureMode,
@@ -126,6 +126,12 @@ fn default_importance() -> f32 {
     0.5
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/memories", tag = "memories", operation_id = "list_memories",
+    security(("bearer" = [])),
+    params(("layer" = Option<String>, Query), ("limit" = Option<u32>, Query)),
+    responses((status = 200, description = "Successful response", body = Vec<MemoryInfo>))
+)]
 async fn list_memories(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -212,6 +218,13 @@ async fn get_memory(
     Ok(Json(memory_info(memory)))
 }
 
+#[utoipa::path(
+    patch, path = "/api/v1/memories/{id}", tag = "memories", operation_id = "update_memory",
+    security(("bearer" = [])),
+    params(("id" = String, Path)),
+    request_body = UpdateMemoryRequest,
+    responses((status = 200, description = "Successful response", body = MemoryInfo))
+)]
 async fn update_memory(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -269,6 +282,12 @@ async fn update_memory(
     Ok(Json(memory_info(memory)))
 }
 
+#[utoipa::path(
+    delete, path = "/api/v1/memories/{id}", tag = "memories", operation_id = "delete_memory",
+    security(("bearer" = [])),
+    params(("id" = String, Path)),
+    responses((status = 200, description = "Successful response", body = serde_json::Value))
+)]
 async fn delete_memory(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -473,6 +492,11 @@ async fn explain_suppressed_memory(
     Ok(Json(explanation))
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/memories/export", tag = "memories", operation_id = "export_memories",
+    security(("bearer" = [])),
+    responses((status = 200, description = "Successful response", body = MemoryExport))
+)]
 async fn export_memories(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -499,6 +523,11 @@ async fn consolidate_memories(
     Ok(Json(result))
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/memories/privacy", tag = "memories", operation_id = "get_memory_privacy",
+    security(("bearer" = [])),
+    responses((status = 200, description = "Successful response", body = MemoryPrivacyResponse))
+)]
 async fn get_memory_privacy(
     State(state): State<AppState>,
     _auth: AuthUser,
@@ -514,6 +543,12 @@ async fn get_memory_capabilities(
     Ok(Json(state.modules.memory.memory_capabilities().await))
 }
 
+#[utoipa::path(
+    patch, path = "/api/v1/memories/privacy", tag = "memories", operation_id = "update_memory_privacy",
+    security(("bearer" = [])),
+    request_body = MemoryPrivacyUpdateRequest,
+    responses((status = 200, description = "Successful response", body = MemoryPrivacyResponse))
+)]
 async fn update_memory_privacy(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -563,7 +598,7 @@ async fn update_memory_privacy(
     let policy = if updates.is_empty() {
         current
     } else {
-        commit_policy_update(&state, &auth, current.version, next, None).await?
+        commit_policy_update(&state, &auth, current.version, next).await?
     };
     // Privacy fields belong to committed SQL policy, never settings.toml.
     let projection = crate::settings::context_policy::projection(&policy.policy);

@@ -802,7 +802,7 @@ fn reference_clock(
     rate: u32,
     channels: u16,
 ) -> (
-    crate::module::context::AudioReferenceBus,
+    std::cell::RefCell<crate::module::context::AudioReferenceReader>,
     crate::module::context::AudioStreamClock,
 ) {
     use alia_core::audio_clock::*;
@@ -814,15 +814,16 @@ fn reference_clock(
             channels,
         },
     );
+    let mut reader = bus.try_claim_reader().unwrap();
     clock.probe.activate();
-    bus.try_claim_reader().unwrap().try_read();
-    (bus, clock)
+    reader.try_read().unwrap();
+    (std::cell::RefCell::new(reader), clock)
 }
 fn reference_data(
-    bus: &crate::module::context::AudioReferenceBus,
+    bus: &std::cell::RefCell<crate::module::context::AudioReferenceReader>,
 ) -> Vec<crate::module::context::AudioReferenceBlock> {
     let mut out = vec![];
-    let mut reader = bus.try_claim_reader().unwrap();
+    let mut reader = bus.borrow_mut();
     while let Some(block) = reader.try_read() {
         if block.sample_count > 0 {
             out.push(block);
@@ -954,7 +955,7 @@ fn callback_contention_writes_and_references_silence_without_consuming_media() {
     assert_eq!(output, [0; 4]);
     assert_eq!(lock.len(), 4);
     drop(lock);
-    let state = bus.snapshot(AudioDirection::Playback).unwrap();
+    let state = bus.borrow().snapshot(AudioDirection::Playback).unwrap();
     assert_eq!(
         state.last_fault,
         Some(AudioDiscontinuity::CallbackBufferUnavailable)

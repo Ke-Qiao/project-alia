@@ -7,7 +7,7 @@ use alia_server::{
         memory::{context::*, source::capture_source_epochs},
         platform::migrations,
     },
-    providers::embedding::NoopEmbedding,
+    providers::embedding::DisabledEmbedding,
 };
 use futures::FutureExt;
 use sea_orm::{
@@ -70,7 +70,10 @@ impl Fixture {
                     migration.version == "m20260920_000012_appraisal_memory_erasure.sql"
                 })
                 .unwrap();
-            migrations::apply(&f.db, &migrations::MIGRATIONS[..next]).await
+            // Withhold just the erasure SQL. Production reads must still run
+            // against the current persona, focus and ownership schema.
+            migrations::apply(&f.db, &migrations::MIGRATIONS[..next]).await.unwrap();
+            migrations::apply(&f.db, &migrations::MIGRATIONS[next + 1..]).await
         } else {
             migrations::run(&f.db).await
         };
@@ -105,7 +108,7 @@ impl Fixture {
         }
     }
     fn service(&self) -> ContextService {
-        ContextService::new(self.db.clone(), Arc::new(NoopEmbedding))
+        ContextService::new(self.db.clone(), Arc::new(DisabledEmbedding))
     }
     async fn runtime(&self) -> ExpressionRuntime {
         let config = ServerConfig::load(
@@ -798,7 +801,6 @@ mod privacy_erasure {
     };
     use async_trait::async_trait;
     use serde_json::json;
-    use std::collections::BTreeMap;
 
     struct Embedding;
     impl Embedding {
@@ -825,10 +827,7 @@ mod privacy_erasure {
         async fn embed(&self, _: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
             anyhow::bail!("erasure fixture requires the actual request profile")
         }
-        async fn preview_profile_settings(
-            &self,
-            _: &BTreeMap<String, serde_json::Value>,
-        ) -> anyhow::Result<Option<EmbeddingProfile>> {
+        async fn embedding_profile(&self) -> anyhow::Result<Option<EmbeddingProfile>> {
             Ok(Some(Self::profile()))
         }
         async fn embed_profiled(

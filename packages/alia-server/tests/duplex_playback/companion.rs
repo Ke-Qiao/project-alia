@@ -26,9 +26,11 @@ use tokio_stream::wrappers::ReceiverStream;
 pub(super) fn binding_service(
     binding: Arc<BindingManager>,
     directory: &std::path::Path,
+    device_id: &str,
+    device_key: ed25519_dalek::VerifyingKey,
 ) -> alia_embedded::grpc::DeviceBindingService {
     let mut config = alia_embedded::config::EmbeddedConfig::default();
-    config.identity.device_id = "companion-paired-device".into();
+    config.identity.device_id = device_id.into();
     config.config_path = directory.join("embedded.toml");
     alia_embedded::grpc::DeviceBindingService::new(
         binding,
@@ -43,10 +45,7 @@ pub(super) fn binding_service(
         Arc::new(alia_embedded::settings::EmbeddedSettingsManager::new(
             &config,
         )),
-        ed25519_dalek::SigningKey::from_bytes(&[19; 32])
-            .verifying_key()
-            .to_bytes()
-            .to_vec(),
+        device_key.to_bytes().to_vec(),
     )
 }
 
@@ -470,17 +469,13 @@ impl CompanionFixture {
         config.server.discovery_enabled = false;
         config.server.shutdown_grace_ms = 5000;
         config.channels.clear();
-        config.modules.stt = "noop".into();
-        config.modules.tts = "noop".into();
-        config.llm.roles.minor = "noop".into();
-        config.llm.roles.major = "noop".into();
-        config.llm.roles.default = "noop".into();
-        config.llm.roles.embedding = "noop".into();
-        config.llm.roles.memory_capture = None;
-        config.llm.roles.sentence_expression = None;
+        #[cfg(not(feature = "harness-rig"))]
+        {
+            config.modules.runner = Some("noop".into());
+        }
         config.policies.insights.enabled = false;
         config.plugins.home_assistant.enabled = false;
-        config.providers.easy_turn.enabled = false;
+        config.deployment.easy_turn.enabled = false;
         let tts = FixedTts {
             calls: Arc::new(AtomicUsize::new(0)),
             entered: Arc::new(Semaphore::new(0)),
@@ -628,6 +623,8 @@ async fn complete_invitation(scenario: Scenario) {
             let (tx,rx)=mpsc::channel(8);
             let boot=Uuid::new_v4();
             tx.send(voice::DeviceFrame{payload:Some(device_frame::Payload::Open(voice::OpenSession{
+                dialogue_tasks:false,
+                live: false,
                 protocol_version:VOICE_CONTRACT_VERSION,device_boot_id:boot.to_string(),channel_id:"test-device".into(),software_hold:true,max_hold_ms:MAX_HOLD_MS,initiative_admission:true,initiative_capture_gate_version:INITIATIVE_CAPTURE_GATE_VERSION,
             }))}).await.unwrap();
             let key=ed25519_dalek::SigningKey::from_bytes(&[19;32]);
@@ -737,6 +734,16 @@ async fn complete_invitation(scenario: Scenario) {
                 let records=s.service.list_deliveries(s.f.user,response_id).await.unwrap();
                 submitted(&records[0],160);
                 assert_eq!(count(&s,"chat_messages").await,2);
+                let linked=s.f.db.query_one(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+                    "SELECT count(*) AS linked FROM companion_admissions a
+                     JOIN delivery_responses r ON r.request_id=a.initiative_request_id AND r.user_id=a.owner_id
+                         AND r.output_key=a.output_key AND r.conversation_id=a.conversation_id
+                     JOIN chat_messages u ON u.id=r.source_event_id AND u.role='user' AND u.session_id=a.conversation_id
+                     JOIN chat_messages m ON m.id=r.assistant_message_id AND m.role='assistant' AND m.session_id=a.conversation_id
+                     JOIN deliveries d ON d.response_id=r.response_id
+                     WHERE a.owner_id=$1 AND u.id=$2 AND r.response_id=$3 AND d.submitted_frames=160",
+                    [s.f.user.into(),source.into(),response_id.into()])).await.unwrap().unwrap();
+                assert_eq!(linked.try_get::<i64>("","linked").unwrap(),1);
                 assert_eq!(s.wire.pushes.load(Ordering::SeqCst),1);
                 assert_eq!(s.device.submissions.lock().unwrap().len(),1);
             }

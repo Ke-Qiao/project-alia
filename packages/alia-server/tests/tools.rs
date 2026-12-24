@@ -176,17 +176,15 @@ fn test_fetch_definition() {
 
 #[test]
 fn test_to_openai_functions() {
-    let tools = vec![ToolDefinition {
-        function: rig_core::completion::ToolDefinition::new(
-            rig_core::message::ToolName::new("test_tool".to_string()).unwrap(),
-            "A test tool".to_string(),
+    let tools = vec![
+        ToolDefinition::new(
+            "test_tool",
+            "A test tool",
             serde_json::json!({"type": "object"}),
-        ),
-        routing_hints: Vec::new(),
-        source: "builtin".to_string(),
-        require_confirmation: false,
-        required_role: None,
-    }];
+            "builtin",
+        )
+        .unwrap(),
+    ];
 
     let functions = to_openai_functions(&tools);
     assert_eq!(functions.len(), 1);

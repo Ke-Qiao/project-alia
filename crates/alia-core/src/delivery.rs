@@ -181,14 +181,16 @@ impl PlaybackProgress {
         match self.observation_end {
             Some(ObservationEnd::SubmissionFinished) => {
                 require(
-                    self.end_accepted
+                    self.accepted_source_frames > 0
+                        && self.end_accepted
                         && self.submitted_source_frames == Some(self.accepted_source_frames),
                     "submission finished without complete evidence",
                 )?;
             }
             Some(ObservationEnd::PresentedFinished) => {
                 require(
-                    self.end_accepted
+                    self.accepted_source_frames > 0
+                        && self.end_accepted
                         && self.presented_source_frames == Some(self.accepted_source_frames),
                     "presentation finished without complete evidence",
                 )?;
@@ -203,6 +205,7 @@ impl PlaybackProgress {
             self.observation_end,
             Some(ObservationEnd::PresentedFinished)
         ) && self.end_accepted
+            && self.accepted_source_frames > 0
             && self.presented_source_frames == Some(self.accepted_source_frames)
             && self.submitted_source_frames == Some(self.accepted_source_frames)
             && self.backend.is_some()
@@ -213,6 +216,18 @@ impl PlaybackProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_completed_empty_stream_is_never_playback_evidence() {
+        let mut item = receipt();
+        item.accepted_source_frames = 0;
+        item.submitted_source_frames = Some(0);
+        item.presented_source_frames = Some(0);
+        item.observation_end = Some(ObservationEnd::PresentedFinished);
+        assert!(item.validate(None, 0).is_err());
+        assert!(!item.presentation_finished());
+        item.observation_end = Some(ObservationEnd::SubmissionFinished);
+        assert!(item.validate(None, 0).is_err());
+    }
 
     fn receipt() -> PlaybackProgress {
         PlaybackProgress {

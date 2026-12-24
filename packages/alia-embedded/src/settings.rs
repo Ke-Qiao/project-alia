@@ -23,6 +23,34 @@ pub struct EmbeddedSettingsManager {
     settings: RwLock<EmbeddedRuntimeSettings>,
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn playback_limits_cannot_be_bypassed_by_a_remote_settings_patch() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = EmbeddedConfig {
+        config_path: root.path().join("node.toml"),
+        ..Default::default()
+    };
+    config.audio.playback_limits.muted = true;
+    config.audio.playback_limits.max_gain = 0.5;
+    let settings = EmbeddedSettingsManager::new(&config);
+    for patch in [
+        serde_json::json!({"audio":{"playback_limits":{"muted":false}}}),
+        serde_json::json!({"audio":{"playback_limits":{"max_gain":8.0}}}),
+    ] {
+        assert!(settings.update_from_value(patch).await.is_err());
+    }
+    let updated = settings
+        .update_from_value(serde_json::json!({"audio":{"playback_volume":0.3}}))
+        .await
+        .unwrap();
+    assert_eq!(
+        updated.settings.audio.playback_limits,
+        config.audio.playback_limits
+    );
+    assert_eq!(updated.settings.audio.playback_volume, 0.3);
+}
+
 impl EmbeddedSettingsManager {
     pub fn new(config: &EmbeddedConfig) -> Self {
         Self {
@@ -83,6 +111,10 @@ impl EmbeddedSettingsManager {
 
         let merged: EmbeddedRuntimeSettings =
             serde_json::from_value(current).context("validating embedded settings patch")?;
+        ensure!(
+            merged.audio.playback_limits == before.audio.playback_limits,
+            "playback limits are local-only; edit local configuration and restart"
+        );
         ensure!(
             merged.motion.approved_animations == before.motion.approved_animations,
             "approved animation catalog is local-only; edit local configuration and restart"

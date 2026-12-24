@@ -316,6 +316,16 @@
               }
             }
           },
+          "403": {
+            "description": "Installation has not been claimed locally",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "409": {
             "description": "Email already registered",
             "content": {
@@ -841,6 +851,99 @@
             "bearer": []
           }
         ]
+      },
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "create_conversation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateConversationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created a private web conversation for the authenticated user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Conversation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Title is empty or too long",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Expected application/json",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid body fields",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Conversation database failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
       }
     },
     "/api/v1/conversations/{id}": {
@@ -1055,12 +1158,31 @@
           {
             "name": "limit",
             "in": "query",
-            "description": "Maximum records to return; zero is accepted. The endpoint clamps larger values.",
+            "description": "Defaults to 1000 and clamps to 5000.",
             "required": false,
             "schema": {
               "type": "integer",
               "format": "int64",
               "minimum": 0
+            }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "description": "Select the newest records, returned in chronological order.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Fetch the preceding page, excluding this message or event UUID from the same thread.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
             }
           }
         ],
@@ -1266,6 +1388,368 @@
         ]
       }
     },
+    "/api/v1/conversations/{id}/media": {
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "upload_media",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "preview_only",
+            "in": "query",
+            "description": "Allow owner preview only. Forbids sending this object to any model.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "history",
+            "in": "query",
+            "description": "Explicitly allow reuse in later model context in this thread.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/pdf": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/mpeg": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/wav": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/jpeg": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/png": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/webp": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "video/mp4": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Verified immutable file, valid for 15 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadedMedia"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid file, permissions or framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Upload not permitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Conversation unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "File exceeds 2,359,296 bytes"
+          },
+          "429": {
+            "description": "Storage or concurrent upload limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Model binding unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/conversations/{id}/media/{media_id}": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "preview_media",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "media_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Original file for the owner",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "audio/wav": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "audio/mpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "video/mp4": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Preview not permitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Conversation unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "revoke_media",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "media_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Reference unavailable"
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not owner",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Conversation unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/conversations/{id}/messages": {
       "get": {
         "tags": [
@@ -1286,12 +1770,31 @@
           {
             "name": "limit",
             "in": "query",
-            "description": "Maximum records to return; zero is accepted. The endpoint clamps larger values.",
+            "description": "Defaults to 1000 and clamps to 5000.",
             "required": false,
             "schema": {
               "type": "integer",
               "format": "int64",
               "minimum": 0
+            }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "description": "Select the newest records, returned in chronological order.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Fetch the preceding page, excluding this message or event UUID from the same thread.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
             }
           }
         ],
@@ -1361,6 +1864,154 @@
           },
           "503": {
             "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "send_conversation_message",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Owned web conversation",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendConversationMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The assistant reply is committed to this conversation. Repeating a completed request returns the same message.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "Turn completed silently without an assistant message"
+          },
+          "400": {
+            "description": "Invalid parts, request ID or channel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only the owner may send messages",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Conversation or previously committed message was removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Request ID already admitted without a committed reply or reused with different parts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request exceeds 4 MiB",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Expected application/json",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid body fields",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Conversation database failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Interaction service busy, stopped, or could not commit a reply; refresh history before retrying",
             "content": {
               "application/json": {
                 "schema": {
@@ -1574,6 +2225,391 @@
                       "$ref": "#/components/schemas/ErrorResponse"
                     }
                   ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/deployment": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "get_deployment",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "publish_deployment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublishDeployment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/device": {
+      "get": {
+        "tags": [
+          "device"
+        ],
+        "operationId": "get_bound_device",
+        "parameters": [
+          {
+            "name": "channel_id",
+            "in": "query",
+            "description": "Select an accessible embedded channel",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeviceInfo"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/device/posture": {
+      "get": {
+        "tags": [
+          "device"
+        ],
+        "operationId": "get_bound_device_posture",
+        "parameters": [
+          {
+            "name": "channel_id",
+            "in": "query",
+            "description": "Select an accessible embedded channel",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Measured head pitch, yaw and roll in degrees with device sample time. Stale samples are labeled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevicePosture"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Channel selection is ambiguous or invalid"
+          },
+          "401": {
+            "description": "Login required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Channel is owned by another account"
+          },
+          "404": {
+            "description": "No accessible embedded channel"
+          },
+          "503": {
+            "description": "Device posture cannot be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/device/status": {
+      "get": {
+        "tags": [
+          "device"
+        ],
+        "operationId": "get_bound_device_status",
+        "parameters": [
+          {
+            "name": "channel_id",
+            "in": "query",
+            "description": "Select an accessible embedded channel",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/device/unbind": {
+      "post": {
+        "tags": [
+          "device"
+        ],
+        "operationId": "unbind_device",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnbindDeviceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -2111,6 +3147,869 @@
         ]
       }
     },
+    "/api/v1/graphs": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "get_graphs",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphWorkspace"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "save_graph",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveGraph"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphWorkspace"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/graphs/preview": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "preview_graph",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewGraph"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphWorkspace"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/graphs/publish": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "publish_graph",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublishGraph"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphWorkspace"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/graphs/replace": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "replace_graph",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplaceGraph"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Replacement"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/graphs/turns": {
+      "get": {
+        "tags": [
+          "graphs"
+        ],
+        "operationId": "list_graph_turns",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/GraphTurn"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/graphs/turns/{session}/{turn}": {
+      "get": {
+        "tags": [
+          "graphs"
+        ],
+        "operationId": "get_graph_replay",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "turn",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphReplay"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/memories": {
+      "get": {
+        "tags": [
+          "memories"
+        ],
+        "operationId": "list_memories",
+        "parameters": [
+          {
+            "name": "layer",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MemoryInfo"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/memories/export": {
+      "get": {
+        "tags": [
+          "memories"
+        ],
+        "operationId": "export_memories",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryExport"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/memories/privacy": {
+      "get": {
+        "tags": [
+          "memories"
+        ],
+        "operationId": "get_memory_privacy",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryPrivacyResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "memories"
+        ],
+        "operationId": "update_memory_privacy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemoryPrivacyUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryPrivacyResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/memories/{id}": {
+      "delete": {
+        "tags": [
+          "memories"
+        ],
+        "operationId": "delete_memory",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "memories"
+        ],
+        "operationId": "update_memory",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateMemoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryInfo"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/motion-deliveries/{id}": {
       "get": {
         "tags": [
@@ -2192,6 +4091,522 @@
                       "$ref": "#/components/schemas/ErrorResponse"
                     }
                   ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/personas": {
+      "get": {
+        "tags": [
+          "personas"
+        ],
+        "summary": "GET /personas — list all enabled personas",
+        "operationId": "list_personas",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PersonaInfo"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/personas/drafts": {
+      "get": {
+        "tags": [
+          "personas"
+        ],
+        "operationId": "list_persona_drafts",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PersonaDraftInfo"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/personas/drafts/{id}": {
+      "put": {
+        "tags": [
+          "personas"
+        ],
+        "operationId": "save_persona_draft",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SavePersonaDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonaDraftInfo"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Staff required"
+          },
+          "404": {
+            "description": "Unavailable draft or base version"
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/personas/drafts/{id}/publish": {
+      "post": {
+        "tags": [
+          "personas"
+        ],
+        "operationId": "publish_persona_draft",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublishPersonaDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonaPublication"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Staff required"
+          },
+          "404": {
+            "description": "Unavailable draft"
+          },
+          "409": {
+            "description": "A newer version was already published"
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/personas/me": {
+      "get": {
+        "tags": [
+          "personas"
+        ],
+        "summary": "GET /personas/me — get the user's effective persona (base + overrides merged)",
+        "operationId": "get_my_persona",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EffectivePersona"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No enabled persona available"
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "personas"
+        ],
+        "summary": "PATCH /personas/me — set active persona and/or apply user overrides",
+        "operationId": "update_my_persona",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserOverrideRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EffectivePersona"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No enabled persona available"
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/personas/versions": {
+      "get": {
+        "tags": [
+          "personas"
+        ],
+        "operationId": "get_persona_catalog",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonaCatalog"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/personas/{id}": {
+      "get": {
+        "tags": [
+          "personas"
+        ],
+        "operationId": "get_persona",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonaInfo"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unavailable persona"
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/personas/{id}/versions": {
+      "get": {
+        "tags": [
+          "personas"
+        ],
+        "operationId": "list_persona_versions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PersonaVersionInfo"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No visible published versions"
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -3159,6 +5574,199 @@
         ]
       }
     },
+    "/api/v1/settings": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "list_instance_settings",
+        "parameters": [
+          {
+            "name": "prefix",
+            "in": "query",
+            "description": "Optional namespace prefix filter (e.g. \"core.ai\", \"plugin.zigbee\")",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Instance settings matching the optional prefix; ETag carries the context policy version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/SettingEntry"
+                  },
+                  "propertyNames": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Administrator role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Settings read failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "settings"
+        ],
+        "operationId": "update_instance_settings",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "Context policy version when modifying policy-owned settings",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": {},
+                "propertyNames": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Read success and errors to confirm persistence; requires_restart lists deferred keys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsUpdateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid setting or revision",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token, or inactive account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Administrator role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Context policy version changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Settings update failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/skills": {
       "get": {
         "tags": [
@@ -3247,6 +5855,55 @@
           },
           "404": {
             "description": "Skill not found"
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tools": {
+      "get": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "List all available tools",
+        "operationId": "list_tools",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ToolDefinition"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "503": {
             "description": "Account verification temporarily unavailable",
@@ -3357,6 +6014,365 @@
                       "$ref": "#/components/schemas/ErrorResponse"
                     }
                   ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tools/mcp/services": {
+      "get": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "MCP manages configured services only; executable paths/endpoints and\ncredentials cannot be supplied by an API request or a model argument.",
+        "operationId": "list_mcp",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/McpStatus"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Unavailable to this account"
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tools/mcp/services/{id}/authorization": {
+      "post": {
+        "tags": [
+          "tools"
+        ],
+        "operationId": "start_mcp_authorization",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorizationStart"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tools/mcp/services/{id}/authorization/finish": {
+      "post": {
+        "tags": [
+          "tools"
+        ],
+        "operationId": "finish_mcp_authorization",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthorizationFinish"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tools/mcp/services/{id}/restart": {
+      "post": {
+        "tags": [
+          "tools"
+        ],
+        "operationId": "restart_mcp",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tools/mcp/services/{id}/stop": {
+      "post": {
+        "tags": [
+          "tools"
+        ],
+        "operationId": "stop_mcp",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "409": {
+            "description": ""
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tools/{name}": {
+      "get": {
+        "tags": [
+          "tools"
+        ],
+        "summary": "Get a specific tool definition",
+        "operationId": "get_tool",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Registered tool name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolDefinition"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Tool unavailable to the current member"
+          },
+          "503": {
+            "description": "Account verification temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -3946,6 +6962,41 @@
           }
         }
       },
+      "AuthorizationFinish": {
+        "type": "object",
+        "required": [
+          "browser_key",
+          "receipt"
+        ],
+        "properties": {
+          "browser_key": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "receipt": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false
+      },
+      "AuthorizationStart": {
+        "type": "object",
+        "required": [
+          "authorization_url",
+          "browser_key"
+        ],
+        "properties": {
+          "authorization_url": {
+            "type": "string"
+          },
+          "browser_key": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Proof held by the tab that initiated this flow."
+          }
+        }
+      },
       "BudgetSnapshot": {
         "type": "object",
         "required": [
@@ -4256,6 +7307,50 @@
         },
         "additionalProperties": false
       },
+      "CompiledGraph": {
+        "type": "object",
+        "required": [
+          "digest",
+          "mode",
+          "profile",
+          "steps",
+          "scope",
+          "budget"
+        ],
+        "properties": {
+          "budget": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "digest": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "steps": {
+            "type": "object",
+            "description": "Host operation -> stable path within the graph, including nested groups.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "Completion": {
         "oneOf": [
           {
@@ -4354,6 +7449,18 @@
           },
           "updated_at": {
             "type": "string"
+          }
+        }
+      },
+      "CreateConversationRequest": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 120
           }
         }
       },
@@ -4719,6 +7826,334 @@
           "unknown"
         ]
       },
+      "DeploymentConfig": {
+        "type": "object",
+        "required": [
+          "version",
+          "conversation",
+          "providers",
+          "profiles"
+        ],
+        "properties": {
+          "cache_review": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "conversation": {
+            "type": "string"
+          },
+          "easy_turn": {
+            "$ref": "#/components/schemas/EasyTurnSection"
+          },
+          "embedding": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gpt_sovits": {
+            "$ref": "#/components/schemas/GptSovitsProviderSection"
+          },
+          "insights": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "live": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LiveConfig",
+                "description": "Separate, opt-in voice transport. Never inferred from a chat profile."
+              }
+            ]
+          },
+          "maintenance": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "memory_capture": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profiles": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/LlmProfileSection"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "providers": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/LlmProviderProfileSection"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "stt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tts": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "whisper_cpp": {
+            "$ref": "#/components/schemas/WhisperCppProviderSection"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DeploymentStatus": {
+        "type": "object",
+        "properties": {
+          "active_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "committed_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "deployment": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DeploymentConfig",
+                "description": "Complete, validated declaration. Credentials are environment references only."
+              }
+            ]
+          },
+          "generation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "last_failure": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "DeviceInfo": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "bind_required": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "device_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "endpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provisioning_mode": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "DevicePosture": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "sample": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PostureSample"
+              }
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/PostureStatus"
+          }
+        }
+      },
+      "DeviceStatus": {
+        "type": "object",
+        "required": [
+          "device_id",
+          "online"
+        ],
+        "properties": {
+          "cpu_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "memory_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "online": {
+            "type": "boolean"
+          },
+          "temperature_c": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          }
+        }
+      },
+      "Diagnostic": {
+        "type": "object",
+        "required": [
+          "code",
+          "path",
+          "port",
+          "expected",
+          "actual",
+          "fix"
+        ],
+        "properties": {
+          "actual": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "expected": {
+            "type": "string"
+          },
+          "fix": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "port": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "EasyTurnSection": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": false
+          },
+          "endpoint": {
+            "type": "string",
+            "default": "http://127.0.0.1:8091"
+          },
+          "max_concurrency": {
+            "type": "integer",
+            "default": 1,
+            "minimum": 0
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "format": "int64",
+            "default": 5000,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "Edge": {
+        "type": "object",
+        "required": [
+          "id",
+          "from",
+          "out",
+          "to",
+          "input"
+        ],
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "input": {
+            "type": "string"
+          },
+          "out": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "EffectKey": {
         "type": "object",
         "required": [
@@ -4926,6 +8361,64 @@
           "cancelled"
         ]
       },
+      "EffectivePersona": {
+        "type": "object",
+        "required": [
+          "version_id",
+          "version",
+          "follows_latest",
+          "fallback",
+          "persona_id",
+          "name",
+          "display_name",
+          "personality_traits",
+          "voice_config",
+          "has_overrides"
+        ],
+        "properties": {
+          "behavior_guidelines": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "fallback": {
+            "type": "boolean"
+          },
+          "follows_latest": {
+            "type": "boolean"
+          },
+          "greeting": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "has_overrides": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "persona_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "personality_traits": {},
+          "version": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "version_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "voice_config": {}
+        }
+      },
       "ErrorCode": {
         "type": "string",
         "enum": [
@@ -5071,10 +8564,6 @@
           "turn_id"
         ],
         "properties": {
-          "sentence_expression_llm": {
-            "type": "array",
-            "items": {}
-          },
           "session_id": {
             "type": [
               "string",
@@ -5134,6 +8623,432 @@
           }
         }
       },
+      "GptSovitsProviderSection": {
+        "type": "object",
+        "properties": {
+          "endpoint": {
+            "type": "string"
+          },
+          "max_fragment_interval": {
+            "type": "number",
+            "format": "float"
+          },
+          "max_pitch_shift_semitones": {
+            "type": "number",
+            "format": "float"
+          },
+          "max_repetition_penalty": {
+            "type": "number",
+            "format": "float"
+          },
+          "max_speed_factor": {
+            "type": "number",
+            "format": "float"
+          },
+          "max_temperature": {
+            "type": "number",
+            "format": "float"
+          },
+          "max_top_p": {
+            "type": "number",
+            "format": "float"
+          },
+          "min_fragment_interval": {
+            "type": "number",
+            "format": "float"
+          },
+          "min_repetition_penalty": {
+            "type": "number",
+            "format": "float"
+          },
+          "min_speed_factor": {
+            "type": "number",
+            "format": "float"
+          },
+          "min_temperature": {
+            "type": "number",
+            "format": "float"
+          },
+          "min_top_p": {
+            "type": "number",
+            "format": "float"
+          },
+          "request_timeout_sec": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "sample_rate_pitch_fallback_enabled": {
+            "type": "boolean"
+          },
+          "stream_idle_timeout_sec": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "GraphDefinition": {
+        "type": "object",
+        "required": [
+          "nodes",
+          "edges",
+          "entry",
+          "result",
+          "groups",
+          "budget",
+          "confirmed"
+        ],
+        "properties": {
+          "budget": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Edge"
+            }
+          },
+          "entry": {
+            "type": "string"
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Group"
+            }
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            }
+          },
+          "result": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "GraphEvent": {
+        "type": "object",
+        "required": [
+          "sequence",
+          "at",
+          "phase",
+          "edges"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "elapsed_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "input_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "output_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phase": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sequence": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source_ordinal": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "GraphReplay": {
+        "type": "object",
+        "required": [
+          "version",
+          "generation",
+          "graph",
+          "events"
+        ],
+        "properties": {
+          "completed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "dispatched": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GraphEvent"
+            }
+          },
+          "generation": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "graph": {
+            "$ref": "#/components/schemas/TraceGraph"
+          },
+          "model_requests": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "presented_frames": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "submitted_frames": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "GraphTurn": {
+        "type": "object",
+        "required": [
+          "session_id",
+          "turn_id",
+          "version",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "turn_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "GraphVersion": {
+        "type": "object",
+        "description": "Everything needed to reopen one published graph without consulting the current catalog.\nOn admission the plan is independently compiled and checked, never trusted from storage.",
+        "required": [
+          "version",
+          "graph",
+          "layout",
+          "plan"
+        ],
+        "properties": {
+          "conversion_destination": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Confirmation of lossy conversion is specific to its destination."
+          },
+          "graph": {
+            "$ref": "#/components/schemas/GraphDefinition"
+          },
+          "layout": {
+            "$ref": "#/components/schemas/Layout"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/CompiledGraph"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "GraphWorkspace": {
+        "type": "object",
+        "required": [
+          "version",
+          "revision",
+          "graph",
+          "layout",
+          "active",
+          "history",
+          "catalog",
+          "templates",
+          "profiles",
+          "diagnostics"
+        ],
+        "properties": {
+          "active": {
+            "$ref": "#/components/schemas/GraphVersion"
+          },
+          "catalog": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeSpec"
+            }
+          },
+          "diagnostics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Diagnostic"
+            }
+          },
+          "graph": {
+            "$ref": "#/components/schemas/GraphDefinition"
+          },
+          "history": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GraphVersion"
+            }
+          },
+          "layout": {
+            "$ref": "#/components/schemas/Layout"
+          },
+          "live": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GraphVersion"
+              }
+            ]
+          },
+          "plan": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CompiledGraph"
+              }
+            ]
+          },
+          "preview_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "templates": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/GraphDefinition"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "Group": {
+        "type": "object",
+        "description": "A subgraph is a region in the same graph, never a callable copy. Edges\ncrossing its boundary define its interface with the same IDs on both sides.",
+        "required": [
+          "id",
+          "members"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "HealthResponse": {
         "type": "object",
         "required": [
@@ -5159,6 +9074,231 @@
           }
         }
       },
+      "HistoryPart": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "text",
+              "type"
+            ],
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "text"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "media_id",
+              "mime_type",
+              "available",
+              "derived",
+              "type"
+            ],
+            "properties": {
+              "available": {
+                "type": "boolean"
+              },
+              "derived": {
+                "type": "boolean"
+              },
+              "media_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "mime_type": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "image"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "media_id",
+              "mime_type",
+              "available",
+              "derived",
+              "audio_track",
+              "type"
+            ],
+            "properties": {
+              "audio_track": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "available": {
+                "type": "boolean"
+              },
+              "derived": {
+                "type": "boolean"
+              },
+              "end_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "media_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "mime_type": {
+                "type": "string"
+              },
+              "start_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "video"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "media_id",
+              "mime_type",
+              "available",
+              "derived",
+              "type"
+            ],
+            "properties": {
+              "available": {
+                "type": "boolean"
+              },
+              "derived": {
+                "type": "boolean"
+              },
+              "end_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "media_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "mime_type": {
+                "type": "string"
+              },
+              "start_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "audio"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "media_id",
+              "mime_type",
+              "available",
+              "derived",
+              "type"
+            ],
+            "properties": {
+              "available": {
+                "type": "boolean"
+              },
+              "derived": {
+                "type": "boolean"
+              },
+              "end_page": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "media_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "mime_type": {
+                "type": "string"
+              },
+              "start_page": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "document"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
+      "Impact": {
+        "type": "object",
+        "required": [
+          "item",
+          "status",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "item": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "IngestRequest": {
         "type": "object",
         "required": [
@@ -5175,6 +9315,359 @@
           },
           "value": {}
         }
+      },
+      "InputPart": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "text",
+              "type"
+            ],
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "text"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "media_id",
+              "type"
+            ],
+            "properties": {
+              "audio_track": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "end_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "end_page": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "media_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "sheet": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "start_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "start_page": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "media"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
+      "Layout": {
+        "type": "object",
+        "required": [
+          "positions",
+          "zoom",
+          "collapsed",
+          "notes"
+        ],
+        "properties": {
+          "collapsed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "notes": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "positions": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Position"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "zoom": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "additionalProperties": false
+      },
+      "LiveConfig": {
+        "type": "object",
+        "required": [
+          "provider",
+          "model",
+          "combination"
+        ],
+        "properties": {
+          "combination": {
+            "type": "string",
+            "description": "Verified on this endpoint and model together. No translation or automatic VAD."
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProfileKind": {
+        "type": "string",
+        "enum": [
+          "chat",
+          "embedding"
+        ]
+      },
+      "LlmProfileSection": {
+        "type": "object",
+        "required": [
+          "provider",
+          "model"
+        ],
+        "properties": {
+          "combinations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "dimensions": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LlmProfileKind"
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "provider_specific": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "request": {
+            "$ref": "#/components/schemas/LlmRequestOptionsSection"
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProviderProfileSection": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "credential_env",
+              "base_url",
+              "type"
+            ],
+            "properties": {
+              "api_family": {
+                "type": "string",
+                "enum": [
+                  "chat_completions",
+                  "responses"
+                ]
+              },
+              "base_url": {
+                "type": "string"
+              },
+              "credential_env": {
+                "type": "string"
+              },
+              "health_probe_enabled": {
+                "type": "boolean"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "openai"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "credential_env",
+              "base_url",
+              "type"
+            ],
+            "properties": {
+              "base_url": {
+                "type": "string"
+              },
+              "credential_env": {
+                "type": "string"
+              },
+              "health_probe_enabled": {
+                "type": "boolean"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "anthropic"
+                ]
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "credential_env",
+              "base_url",
+              "type"
+            ],
+            "properties": {
+              "base_url": {
+                "type": "string"
+              },
+              "credential_env": {
+                "type": "string"
+              },
+              "health_probe_enabled": {
+                "type": "boolean"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "gemini"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
+      "LlmRequestOptionsSection": {
+        "type": "object",
+        "properties": {
+          "frequency_penalty": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "json_mode": {
+            "type": "boolean"
+          },
+          "json_schema": {},
+          "json_schema_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_output_tokens": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 65536,
+            "minimum": 1
+          },
+          "presence_penalty": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "stop_sequences": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "temperature": {
+            "type": "number",
+            "format": "float"
+          },
+          "tool_choice": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "top_p": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          }
+        },
+        "additionalProperties": false
       },
       "LoginRequest": {
         "type": "object",
@@ -5202,18 +9695,404 @@
           }
         }
       },
+      "McpStatus": {
+        "type": "object",
+        "required": [
+          "catalog",
+          "state_since",
+          "id",
+          "display_name",
+          "can_reauthorize",
+          "can_manage",
+          "usable_tools",
+          "require_confirmation",
+          "state",
+          "tools"
+        ],
+        "properties": {
+          "can_manage": {
+            "type": "boolean"
+          },
+          "can_reauthorize": {
+            "type": "boolean"
+          },
+          "catalog": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpToolSummary"
+            }
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "require_confirmation": {
+            "type": "boolean"
+          },
+          "required_role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string"
+          },
+          "state_since": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "tools": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "usable_tools": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "McpToolSummary": {
+        "type": "object",
+        "required": [
+          "name",
+          "title",
+          "description"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "MemoryCaptureMode": {
+        "type": "string",
+        "enum": [
+          "none",
+          "explicit_tool_only",
+          "llm_selected"
+        ]
+      },
+      "MemoryExport": {
+        "type": "object",
+        "required": [
+          "memories",
+          "suppressed"
+        ],
+        "properties": {
+          "memories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryNode"
+            }
+          },
+          "suppressed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SuppressedMemory"
+            }
+          }
+        }
+      },
+      "MemoryInfo": {
+        "type": "object",
+        "required": [
+          "id",
+          "memory_layer",
+          "node_type",
+          "kind",
+          "scope",
+          "content",
+          "importance",
+          "confidence",
+          "salience",
+          "visibility",
+          "sensitive",
+          "status",
+          "topic_tags",
+          "affect_tags",
+          "metadata"
+        ],
+        "properties": {
+          "affect_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "confidence": {
+            "type": "number",
+            "format": "float"
+          },
+          "content": {
+            "type": "string"
+          },
+          "evidence_summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "importance": {
+            "type": "number",
+            "format": "float"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "memory_layer": {
+            "type": "string"
+          },
+          "metadata": {},
+          "node_type": {
+            "type": "string"
+          },
+          "salience": {
+            "type": "number",
+            "format": "float"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "sensitive": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string"
+          },
+          "topic_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "visibility": {
+            "type": "string"
+          }
+        }
+      },
+      "MemoryNode": {
+        "type": "object",
+        "required": [
+          "memory_layer",
+          "node_type",
+          "content",
+          "metadata",
+          "importance"
+        ],
+        "properties": {
+          "affect_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "confidence": {
+            "type": "number",
+            "format": "float"
+          },
+          "content": {
+            "type": "string"
+          },
+          "evidence": {},
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "importance": {
+            "type": "number",
+            "format": "float"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "memory_layer": {
+            "type": "string"
+          },
+          "metadata": {},
+          "node_type": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "salience": {
+            "type": "number",
+            "format": "float"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "sensitive": {
+            "type": "boolean"
+          },
+          "source_event_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "status": {
+            "type": "string"
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "superseded_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "visibility": {
+            "type": "string"
+          }
+        }
+      },
+      "MemoryPrivacyResponse": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "capture_mode",
+          "automatic_capture_enabled",
+          "explicit_memory_enabled",
+          "sensitive_auto_capture_allowed",
+          "sensitive_direct_entry_allowed",
+          "supported_capture_modes"
+        ],
+        "properties": {
+          "automatic_capture_enabled": {
+            "type": "boolean"
+          },
+          "capture_mode": {
+            "$ref": "#/components/schemas/MemoryCaptureMode"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "explicit_memory_enabled": {
+            "type": "boolean"
+          },
+          "paused_until": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sensitive_auto_capture_allowed": {
+            "type": "boolean"
+          },
+          "sensitive_direct_entry_allowed": {
+            "type": "boolean"
+          },
+          "supported_capture_modes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryCaptureMode"
+            }
+          }
+        }
+      },
+      "MemoryPrivacyUpdateRequest": {
+        "type": "object",
+        "properties": {
+          "automatic_capture_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "capture_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MemoryCaptureMode"
+              }
+            ]
+          },
+          "clear_pause": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "pause_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "Message": {
         "type": "object",
         "required": [
           "id",
           "role",
-          "content",
+          "parts",
           "created_at"
         ],
         "properties": {
-          "content": {
-            "type": "string"
-          },
           "created_at": {
             "type": "string"
           },
@@ -5221,14 +10100,68 @@
             "type": "string",
             "format": "uuid"
           },
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HistoryPart"
+            }
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The Web client intent, scoped to owner and conversation."
+          },
           "role": {
             "type": "string"
+          },
+          "source_event_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The persisted user message that caused the assistant reply."
+          },
+          "turn_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The server turn used to correlate events and effects."
           },
           "user_id": {
             "type": [
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "ModuleSettingsApplyReport": {
+        "type": "object",
+        "required": [
+          "module",
+          "applied"
+        ],
+        "properties": {
+          "applied": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "module": {
+            "type": "string"
           }
         }
       },
@@ -5290,6 +10223,70 @@
             ]
           }
         }
+      },
+      "Node": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "scope"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A deployment reference. Absent on a request model means conversation."
+          },
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "NodeSpec": {
+        "type": "object",
+        "required": [
+          "kind",
+          "label",
+          "ports",
+          "accepts_profile",
+          "scope_options"
+        ],
+        "properties": {
+          "accepts_profile": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PortSpec"
+            }
+          },
+          "scope_options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
       },
       "OpportunitySnapshot": {
         "type": "object",
@@ -5421,6 +10418,221 @@
           "bound_owner"
         ]
       },
+      "PersonaCatalog": {
+        "type": "object",
+        "required": [
+          "example_question",
+          "versions"
+        ],
+        "properties": {
+          "example_question": {
+            "type": "string"
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PersonaVersionInfo"
+            }
+          }
+        }
+      },
+      "PersonaDraftFields": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "example": {
+            "type": "string"
+          },
+          "greeting": {
+            "type": "string"
+          },
+          "guidance": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "voice": {
+            "type": "string"
+          }
+        }
+      },
+      "PersonaDraftInfo": {
+        "type": "object",
+        "required": [
+          "id",
+          "fields"
+        ],
+        "properties": {
+          "base_version_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "fields": {
+            "$ref": "#/components/schemas/PersonaDraftFields"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "PersonaInfo": {
+        "type": "object",
+        "required": [
+          "latest_version",
+          "id",
+          "name",
+          "display_name",
+          "is_system",
+          "personality_traits",
+          "voice_config",
+          "sort_order",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "behavior_guidelines": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "greeting": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "is_system": {
+            "type": "boolean"
+          },
+          "latest_version": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          },
+          "personality_traits": {},
+          "sort_order": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "voice_config": {}
+        }
+      },
+      "PersonaPublication": {
+        "type": "object",
+        "required": [
+          "published"
+        ],
+        "properties": {
+          "current": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PersonaVersionInfo"
+              }
+            ]
+          },
+          "published": {
+            "$ref": "#/components/schemas/PersonaVersionInfo"
+          }
+        }
+      },
+      "PersonaVersionInfo": {
+        "type": "object",
+        "required": [
+          "id",
+          "persona_id",
+          "version",
+          "fields",
+          "visibility",
+          "published_at"
+        ],
+        "properties": {
+          "change_note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "example": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fields": {
+            "$ref": "#/components/schemas/PersonaDraftFields"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "persona_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "published_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "visibility": {
+            "type": "string"
+          }
+        }
+      },
+      "PersonaVisibility": {
+        "type": "string",
+        "enum": [
+          "all",
+          "staff"
+        ]
+      },
       "PolicyRequest": {
         "type": "object",
         "required": [
@@ -5457,6 +10669,208 @@
           }
         },
         "additionalProperties": false
+      },
+      "PortSpec": {
+        "type": "object",
+        "required": [
+          "id",
+          "direction",
+          "kind",
+          "data_type",
+          "required",
+          "many",
+          "limits"
+        ],
+        "properties": {
+          "data_type": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "limits": {
+            "type": "string"
+          },
+          "many": {
+            "type": "boolean"
+          },
+          "required": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Position": {
+        "type": "object",
+        "required": [
+          "x",
+          "y"
+        ],
+        "properties": {
+          "x": {
+            "type": "number",
+            "format": "double"
+          },
+          "y": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "additionalProperties": false
+      },
+      "PostureSample": {
+        "type": "object",
+        "description": "Angles from one physical head sensor sample in degrees.",
+        "required": [
+          "pitch",
+          "yaw",
+          "roll",
+          "sensor_id",
+          "sampled_at",
+          "quality",
+          "age_ms"
+        ],
+        "properties": {
+          "age_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "pitch": {
+            "type": "number",
+            "format": "double"
+          },
+          "quality": {
+            "type": "number",
+            "format": "double"
+          },
+          "roll": {
+            "type": "number",
+            "format": "double"
+          },
+          "sampled_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sensor_id": {
+            "type": "string"
+          },
+          "yaw": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "PostureStatus": {
+        "type": "string",
+        "enum": [
+          "fresh",
+          "stale",
+          "no_sample",
+          "sensor_missing",
+          "invalid_sample"
+        ]
+      },
+      "PreviewGraph": {
+        "type": "object",
+        "required": [
+          "expected_version",
+          "expected_revision"
+        ],
+        "properties": {
+          "expected_revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "expected_version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "rollback_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "PublishDeployment": {
+        "type": "object",
+        "required": [
+          "expected_version",
+          "deployment"
+        ],
+        "properties": {
+          "deployment": {
+            "$ref": "#/components/schemas/DeploymentConfig",
+            "description": "The complete deployment object from the base configuration, with version incremented by one."
+          },
+          "expected_version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "PublishGraph": {
+        "type": "object",
+        "required": [
+          "expected_version",
+          "expected_revision",
+          "preview_digest"
+        ],
+        "properties": {
+          "expected_revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "expected_version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "preview_digest": {
+            "type": "string"
+          },
+          "rollback_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "PublishPersonaDraft": {
+        "type": "object",
+        "required": [
+          "visibility"
+        ],
+        "properties": {
+          "change_note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/PersonaVisibility"
+          }
+        }
       },
       "RefreshRequest": {
         "type": "object",
@@ -5513,6 +10927,75 @@
             "type": "string"
           }
         }
+      },
+      "ReplaceGraph": {
+        "type": "object",
+        "required": [
+          "expected_version",
+          "graph",
+          "selected",
+          "target"
+        ],
+        "properties": {
+          "expected_version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "graph": {
+            "$ref": "#/components/schemas/GraphDefinition"
+          },
+          "selected": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Replacement": {
+        "type": "object",
+        "required": [
+          "diagnostics",
+          "impacts",
+          "mapping"
+        ],
+        "properties": {
+          "diagnostics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Diagnostic"
+            }
+          },
+          "graph": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/GraphDefinition"
+              }
+            ]
+          },
+          "impacts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Impact"
+            }
+          },
+          "mapping": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Edge"
+            },
+            "description": "The proposed boundary edges. Match to the source graph by edge ID."
+          }
+        },
+        "additionalProperties": false
       },
       "ResponseKey": {
         "type": "object",
@@ -5627,6 +11110,76 @@
           "interrupted",
           "discarded"
         ]
+      },
+      "SaveGraph": {
+        "type": "object",
+        "required": [
+          "expected_version",
+          "expected_revision",
+          "graph",
+          "layout"
+        ],
+        "properties": {
+          "expected_revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "expected_version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "graph": {
+            "$ref": "#/components/schemas/GraphDefinition"
+          },
+          "layout": {
+            "$ref": "#/components/schemas/Layout"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SavePersonaDraft": {
+        "type": "object",
+        "required": [
+          "fields"
+        ],
+        "properties": {
+          "base_version_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "fields": {
+            "$ref": "#/components/schemas/PersonaDraftFields"
+          }
+        }
+      },
+      "SendConversationMessageRequest": {
+        "type": "object",
+        "required": [
+          "request_id",
+          "parts"
+        ],
+        "properties": {
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InputPart"
+            },
+            "description": "Ordered, nonempty input. Attachments alone are valid. Text totals at most\n16,000 characters, including newlines between parts.",
+            "maxItems": 16,
+            "minItems": 1
+          },
+          "request_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Reuse this UUID only when retrying the same intent in the same conversation."
+          }
+        },
+        "additionalProperties": false
       },
       "SensorDefinition": {
         "type": "object",
@@ -5783,6 +11336,130 @@
           }
         }
       },
+      "SettingEntry": {
+        "type": "object",
+        "description": "A single setting value with metadata.",
+        "required": [
+          "value"
+        ],
+        "properties": {
+          "schema": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SettingSchema"
+              }
+            ]
+          },
+          "value": {}
+        }
+      },
+      "SettingSchema": {
+        "type": "object",
+        "description": "Schema metadata for a setting, used by the frontend to render forms.",
+        "required": [
+          "label",
+          "type"
+        ],
+        "properties": {
+          "default": {
+            "description": "Default value"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Longer description"
+          },
+          "label": {
+            "type": "string",
+            "description": "Human-readable label"
+          },
+          "options": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Allowed values for \"select\" type"
+          },
+          "requires_restart": {
+            "type": "boolean",
+            "description": "Whether this setting requires a restart to take effect"
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Whether the value should be masked in UI (passwords, keys)"
+          },
+          "type": {
+            "type": "string",
+            "description": "Value type hint: \"string\", \"number\", \"bool\", \"select\", \"secret\""
+          }
+        }
+      },
+      "SettingsUpdateResponse": {
+        "type": "object",
+        "required": [
+          "success",
+          "context_policy_version",
+          "changed",
+          "applied",
+          "requires_restart",
+          "ignored_runtime",
+          "module_reports",
+          "errors"
+        ],
+        "properties": {
+          "applied": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "context_policy_version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ignored_runtime": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "module_reports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModuleSettingsApplyReport"
+            }
+          },
+          "requires_restart": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "success": {
+            "type": "boolean"
+          }
+        }
+      },
       "ShadowDecision": {
         "type": "object",
         "required": [
@@ -5936,6 +11613,21 @@
           }
         }
       },
+      "SuppressedMemory": {
+        "type": "object",
+        "required": [
+          "memory_id",
+          "reason"
+        ],
+        "properties": {
+          "memory_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
       "TextChunkRecord": {
         "type": "object",
         "required": [
@@ -5996,6 +11688,99 @@
           },
           "refresh_token": {
             "type": "string"
+          }
+        }
+      },
+      "ToolDefinition": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ToolFunctionDefinition"
+          },
+          {
+            "type": "object",
+            "required": [
+              "source",
+              "require_confirmation"
+            ],
+            "properties": {
+              "require_confirmation": {
+                "type": "boolean"
+              },
+              "required_role": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "routing_hints": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "source": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "Function definition plus host policy. There is only one copy of the schema."
+      },
+      "ToolFunctionDefinition": {
+        "type": "object",
+        "description": "Framework-neutral function signature shared across runners and catalogs.",
+        "required": [
+          "name",
+          "description",
+          "parameters"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "parameters": {}
+        }
+      },
+      "TraceGraph": {
+        "type": "object",
+        "required": [
+          "digest",
+          "mode",
+          "steps",
+          "edges",
+          "entry",
+          "result"
+        ],
+        "properties": {
+          "digest": {
+            "type": "string"
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Edge"
+            }
+          },
+          "entry": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "result": {
+            "type": "string"
+          },
+          "steps": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
@@ -6096,6 +11881,42 @@
           "wait"
         ]
       },
+      "UnbindDeviceRequest": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "UpdateMemoryRequest": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "importance": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "metadata": {}
+        }
+      },
       "UpdateUserRequest": {
         "type": "object",
         "properties": {
@@ -6116,6 +11937,27 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "UploadedMedia": {
+        "type": "object",
+        "required": [
+          "media_id",
+          "mime_type",
+          "size"
+        ],
+        "properties": {
+          "media_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },
@@ -6144,6 +11986,46 @@
           "status": {
             "type": "string"
           }
+        }
+      },
+      "UserOverrideRequest": {
+        "type": "object",
+        "properties": {
+          "behavior_guidelines": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "greeting": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "persona_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "personality_traits": {},
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "version_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "voice_config": {}
         }
       },
       "UserResponse": {
@@ -6187,6 +12069,23 @@
             "type": "string"
           }
         }
+      },
+      "WhisperCppProviderSection": {
+        "type": "object",
+        "properties": {
+          "endpoint": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "request_timeout_sec": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       }
     },
     "securitySchemes": {

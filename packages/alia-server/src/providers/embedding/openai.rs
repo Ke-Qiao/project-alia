@@ -1,23 +1,17 @@
-//! OpenAI Embedding Adapter
-//!
-//! Implements EmbeddingAdapter for OpenAI embedding models.
-//! Supports text-embedding-3-small, text-embedding-3-large, text-embedding-ada-002.
+//! OpenAI embeddings. A client owns one vector space for its entire lifetime.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tokio::sync::RwLock;
 
-use crate::config::{LlmProfileKind, LlmProfileSection, OpenAiProviderSection};
+use crate::config::{LlmProfileSection, LlmProviderProfileRef, OpenAiProviderSection};
 use crate::modules::platform::lifecycle::{ModuleHealth, ModuleLifecycle};
+use crate::providers::Credential;
 use crate::providers::adapter::{
-    EmbeddingAdapter, EmbeddingProfile, EmbeddingVector, ProfiledEmbeddings,
-    embedding_model_dimension, embedding_text_digest,
+    EmbeddingAdapter, EmbeddingProfile, EmbeddingVector, ProfiledEmbeddings, embedding_text_digest,
 };
 
 /// OpenAI embedding request
@@ -25,8 +19,7 @@ use crate::providers::adapter::{
 struct EmbedRequest {
     model: String,
     input: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dimensions: Option<usize>,
+    dimensions: usize,
 }
 
 /// OpenAI embedding response
@@ -47,121 +40,35 @@ struct EmbeddingData {
 pub struct OpenAiEmbedding {
     client: Client,
     request_timeout: Duration,
-    profile_id: String,
-    config: Arc<RwLock<OpenAiEmbedConfig>>,
-}
-
-#[derive(Debug, Clone)]
-struct OpenAiEmbedConfig {
-    provider_id: String,
-    api_key: String,
-    base_url: String,
-    model: String,
-    dimension: usize,
+    profile: EmbeddingProfile,
+    credential: Credential,
 }
 
 impl OpenAiEmbedding {
     pub fn new(
-        profile_id: impl Into<String>,
+        id: &str,
         profile: &LlmProfileSection,
         provider: &OpenAiProviderSection,
     ) -> anyhow::Result<Self> {
-        let profile_id = profile_id.into();
-        anyhow::ensure!(
-            profile.kind == LlmProfileKind::Embedding,
-            "LLM profile '{}' is not an OpenAI embedding profile",
-            profile_id
-        );
+        let source = LlmProviderProfileRef::OpenAi(provider);
+        crate::config::validate_provider(
+            &format!("deployment.providers.{}", profile.provider),
+            source,
+        )?;
+        crate::config::validate_profile(&format!("deployment.profiles.{id}"), profile, source)?;
         Ok(Self {
-            client: Client::new(),
+            client: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()?,
             request_timeout: Duration::from_secs(30),
-            profile_id,
-            config: Arc::new(RwLock::new(OpenAiEmbedConfig {
-                provider_id: profile.provider.clone(),
-                api_key: provider.api_key.clone(),
-                base_url: provider.base_url.clone(),
-                model: profile.model.clone(),
-                dimension: profile
-                    .dimensions
-                    .unwrap_or_else(|| openai_embedding_dimension(&profile.model)),
-            })),
+            profile: EmbeddingProfile::openai(profile, provider)?,
+            credential: Credential::resolve(&provider.credential_env).with_context(|| {
+                format!("deployment.providers.{}.credential_env", profile.provider)
+            })?,
         })
     }
-}
-
-impl OpenAiEmbedding {
-    fn profile(config: &OpenAiEmbedConfig) -> anyhow::Result<EmbeddingProfile> {
-        let endpoint = config.base_url.trim_end_matches('/');
-        let url = reqwest::Url::parse(endpoint)?;
-        anyhow::ensure!(
-            url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-                && matches!(url.scheme(), "http" | "https"),
-            "invalid embedding endpoint identity"
-        );
-        let profile = EmbeddingProfile {
-            provider: config.provider_id.clone(),
-            endpoint: endpoint.to_string(),
-            model: config.model.clone(),
-            revision: "request-config.v1".into(),
-            dimensions: config.dimension,
-            distance: "cosine".into(),
-            vector_type: "vector".into(),
-        };
-        profile.validate()?;
-        Ok(profile)
-    }
-
-    fn update_config(
-        &self,
-        config: &mut OpenAiEmbedConfig,
-        updates: &BTreeMap<String, Value>,
-    ) -> anyhow::Result<Vec<String>> {
-        let mut applied = Vec::new();
-        let api_key = format!("core.providers.llm.{}.api_key", config.provider_id);
-        if let Some(value) = updates.get(&api_key) {
-            config.api_key = value
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("{api_key} must be a string"))?
-                .to_owned();
-            applied.push(api_key);
-        }
-        let base_url = format!("core.providers.llm.{}.base_url", config.provider_id);
-        if let Some(value) = updates.get(&base_url) {
-            config.base_url = value
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("{base_url} must be a string"))?
-                .to_owned();
-            applied.push(base_url);
-        }
-        let model = format!("core.profiles.llm.{}.model", self.profile_id);
-        if let Some(value) = updates.get(&model) {
-            let value = value
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("{model} must be a string"))?;
-            if value != config.model {
-                config.dimension = openai_embedding_dimension(value);
-            }
-            config.model = value.to_owned();
-            applied.push(model);
-        }
-        let dimensions = format!("core.profiles.llm.{}.dimensions", self.profile_id);
-        if let Some(value) = updates.get(&dimensions) {
-            config.dimension = usize::try_from(
-                value
-                    .as_u64()
-                    .ok_or_else(|| anyhow::anyhow!("{dimensions} must be a positive integer"))?,
-            )?;
-            applied.push(dimensions);
-        }
-        Ok(applied)
-    }
-}
-
-fn openai_embedding_dimension(model: &str) -> usize {
-    embedding_model_dimension(model)
 }
 
 #[async_trait]
@@ -170,44 +77,12 @@ impl ModuleLifecycle for OpenAiEmbedding {
         "openai_embedding"
     }
 
-    async fn init(&mut self) -> anyhow::Result<()> {
-        let config = self.config.read().await;
-        if config.api_key.is_empty() {
-            tracing::warn!("OpenAI API key not configured for embedding");
-        }
-
-        tracing::info!(
-            profile = %self.profile_id,
-            provider = %config.provider_id,
-            model = %config.model,
-            dimension = config.dimension,
-            "OpenAI Embedding initialized"
-        );
-        Ok(())
-    }
-
     async fn health_check(&self) -> ModuleHealth {
-        let config = self.config.read().await;
-        if config.api_key.is_empty() {
-            ModuleHealth::Unhealthy("API key not configured".to_string())
+        if self.credential.check().is_err() {
+            ModuleHealth::Unhealthy("embedding credential unavailable".into())
         } else {
             ModuleHealth::Healthy
         }
-    }
-
-    async fn apply_settings(
-        &self,
-        updates: &BTreeMap<String, Value>,
-    ) -> anyhow::Result<Vec<String>> {
-        let mut current = self.config.write().await;
-        let mut next = current.clone();
-        let applied = self.update_config(&mut next, updates)?;
-        Self::profile(&next)?;
-        *current = next;
-        if !applied.is_empty() {
-            tracing::info!(module = self.name(), applied = ?applied, "runtime settings applied");
-        }
-        Ok(applied)
     }
 }
 
@@ -232,40 +107,28 @@ impl EmbeddingAdapter for OpenAiEmbedding {
             return Ok(None);
         }
 
-        // The request and descriptor share one immutable configuration snapshot.
-        // Drop the settings lock before awaiting any network operation.
-        let config = self.config.read().await.clone();
-        let profile = Self::profile(&config)?;
-        let endpoint = &profile.endpoint;
-
+        self.credential.check()?;
+        let profile = &self.profile;
         let request = EmbedRequest {
-            model: config.model.clone(),
+            model: profile.model.clone(),
             input: texts.to_vec(),
-            dimensions: if config.model.starts_with("text-embedding-3") {
-                Some(config.dimension)
-            } else {
-                None
-            },
+            dimensions: profile.dimensions,
         };
-
-        let response = self
+        let mut builder = self
             .client
-            .post(format!("{endpoint}/embeddings"))
-            // Covers connection, response headers and the entire response body.
-            .timeout(self.request_timeout)
-            .header("Authorization", format!("Bearer {}", config.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("OpenAI embedding API error {}: {}", status, body);
+            .post(format!("{}/embeddings", profile.endpoint))
+            .timeout(self.request_timeout);
+        if !self.credential.value.is_empty() {
+            builder = builder.bearer_auth(&self.credential.value);
         }
-
+        let response = builder.json(&request).send().await?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "embedding request failed ({})",
+            response.status()
+        );
         let mut embed_response: EmbedResponse = response.json().await?;
+        self.credential.check()?;
         anyhow::ensure!(
             embed_response
                 .model
@@ -291,27 +154,22 @@ impl EmbeddingAdapter for OpenAiEmbedding {
                     input_digest: embedding_text_digest(&texts[index]),
                     values: row.embedding,
                 };
-                vector.validate(&profile)?;
+                vector.validate(profile)?;
                 Ok(vector)
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(Some(ProfiledEmbeddings { profile, vectors }))
+        Ok(Some(ProfiledEmbeddings {
+            profile: profile.clone(),
+            vectors,
+        }))
     }
 
-    async fn preview_profile_settings(
-        &self,
-        updates: &BTreeMap<String, Value>,
-    ) -> anyhow::Result<Option<EmbeddingProfile>> {
-        let mut next = self.config.read().await.clone();
-        self.update_config(&mut next, updates)?;
-        Ok(Some(Self::profile(&next)?))
+    async fn embedding_profile(&self) -> anyhow::Result<Option<EmbeddingProfile>> {
+        Ok(Some(self.profile.clone()))
     }
 
     fn dimension(&self) -> usize {
-        self.config
-            .try_read()
-            .map(|config| config.dimension)
-            .unwrap_or(1536)
+        self.profile.dimensions
     }
 }
 
@@ -324,7 +182,8 @@ mod tests {
         response::{IntoResponse, Response},
     };
     use futures::StreamExt;
-    use serde_json::json;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::{Mutex, Notify};
     use tokio_util::sync::CancellationToken;
@@ -336,15 +195,23 @@ mod tests {
         requests: Arc<Mutex<Vec<Value>>>,
         hold: bool,
     }
-    fn test_embedding() -> OpenAiEmbedding {
+    fn build(endpoint: &str, model: &str, dimensions: usize) -> anyhow::Result<OpenAiEmbedding> {
         OpenAiEmbedding::new(
             "embedding",
-            crate::config::ProfilesSection::default()
-                .llm_profile("embedding")
-                .unwrap(),
-            &OpenAiProviderSection::default(),
+            &LlmProfileSection {
+                kind: crate::config::LlmProfileKind::Embedding,
+                provider: "local".to_owned(),
+                model: model.to_owned(),
+                request: Default::default(),
+                combinations: Vec::new(),
+                provider_specific: Default::default(),
+                dimensions: Some(dimensions),
+            },
+            &OpenAiProviderSection {
+                base_url: endpoint.to_owned(),
+                ..Default::default()
+            },
         )
-        .unwrap()
     }
 
     async fn response(State(state): State<Endpoint>, Json(request): Json<Value>) -> Response {
@@ -403,25 +270,18 @@ mod tests {
         });
         (format!("http://{address}"), stop, task)
     }
-    async fn adapter(endpoint: &str) -> Arc<OpenAiEmbedding> {
-        let adapter = Arc::new(test_embedding());
-        {
-            let mut config = adapter.config.write().await;
-            config.base_url = endpoint.into();
-            config.dimension = 3;
-            config.api_key = "test".into();
-        }
-        adapter
+    fn adapter(endpoint: &str) -> Arc<OpenAiEmbedding> {
+        Arc::new(build(endpoint, "vector-a", 3).unwrap())
     }
 
     #[tokio::test]
-    async fn held_request_keeps_its_original_profile_and_settings_do_not_wait_for_network() {
+    async fn interleaved_clients_have_distinct_immutable_vector_spaces() {
         let endpoint = Endpoint {
             hold: true,
             ..Default::default()
         };
         let (url, stop, server) = server(endpoint.clone()).await;
-        let adapter = adapter(&url).await;
+        let adapter = adapter(&url);
         let worker = adapter.clone();
         let request = tokio::spawn(async move {
             worker
@@ -433,35 +293,14 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), endpoint.entered.notified())
             .await
             .unwrap();
-        let updates = BTreeMap::from([
-            (
-                "core.profiles.llm.embedding.model".into(),
-                json!("text-embedding-3-large"),
-            ),
-            ("core.profiles.llm.embedding.dimensions".into(), json!(4)),
-        ]);
-        let preview = adapter
-            .preview_profile_settings(&updates)
-            .await
-            .unwrap()
-            .unwrap();
+        let next = build(&url, "vector-b", 4).unwrap();
+        let original = adapter.embedding_profile().await.unwrap().unwrap();
+        let preview = next.embedding_profile().await.unwrap().unwrap();
         assert_eq!(preview.dimensions, 4);
-        assert_eq!(
-            adapter
-                .preview_profile_settings(&BTreeMap::new())
-                .await
-                .unwrap()
-                .unwrap()
-                .dimensions,
-            3
-        );
-        tokio::time::timeout(Duration::from_millis(500), adapter.apply_settings(&updates))
-            .await
-            .expect("a held HTTP request must not hold the configuration lock")
-            .unwrap();
+        assert_eq!(original.dimensions, 3);
         endpoint.release.notify_one();
         let batch = request.await.unwrap();
-        assert_eq!(batch.profile.model, "text-embedding-3-small");
+        assert_eq!(batch.profile.model, "vector-a");
         assert_eq!(batch.profile.dimensions, 3);
         assert_ne!(batch.profile.id().unwrap(), preview.id().unwrap());
         assert_eq!(
@@ -474,18 +313,16 @@ mod tests {
             embedding_text_digest("second input")
         );
         assert_eq!(batch.vectors[1].values, vec![2.0; 3]);
+        assert_eq!(endpoint.requests.lock().await[0]["model"], "vector-a");
         assert_eq!(
-            endpoint.requests.lock().await[0]["model"],
-            "text-embedding-3-small"
+            adapter.embedding_profile().await.unwrap().unwrap(),
+            original
         );
-        assert_eq!(
-            adapter
-                .preview_profile_settings(&BTreeMap::new())
-                .await
-                .unwrap()
-                .unwrap(),
-            preview
-        );
+        endpoint.release.notify_one();
+        let second = next.embed_profiled(&["new".into()]).await.unwrap().unwrap();
+        assert_eq!(second.profile, preview);
+        assert_eq!(second.vectors[0].values, vec![1.0; 4]);
+        assert_eq!(endpoint.requests.lock().await[1]["model"], "vector-b");
         stop.cancel();
         server.await.unwrap();
     }
@@ -493,7 +330,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_provider_replies_never_acquire_a_profile() {
         let (url, stop, server) = server(Endpoint::default()).await;
-        let adapter = adapter(&url).await;
+        let adapter = adapter(&url);
         for input in [
             "wrong model",
             "wrong dimensions",
@@ -517,7 +354,7 @@ mod tests {
     async fn total_request_deadline_covers_a_stalled_body_and_next_request_recovers() {
         let endpoint = Endpoint::default();
         let (url, stop, server) = server(endpoint.clone()).await;
-        let mut adapter = adapter(&url).await;
+        let mut adapter = adapter(&url);
         Arc::get_mut(&mut adapter).unwrap().request_timeout = Duration::from_millis(100);
         let error = tokio::time::timeout(
             Duration::from_secs(2),
@@ -545,96 +382,22 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn preview_is_pure_and_credential_rotation_does_not_change_vector_identity() {
-        let adapter = adapter("https://api.openai.com/v1").await;
-        let original = adapter
-            .preview_profile_settings(&BTreeMap::new())
-            .await
-            .unwrap()
-            .unwrap();
-        let reaffirm = BTreeMap::from([(
-            "core.profiles.llm.embedding.model".into(),
-            json!(original.model),
-        )]);
-        assert_eq!(
-            adapter
-                .preview_profile_settings(&reaffirm)
-                .await
-                .unwrap()
-                .unwrap(),
-            original,
-            "reaffirming the current model must preserve explicit dimensions"
-        );
-        adapter.apply_settings(&reaffirm).await.unwrap();
-        let credentials =
-            BTreeMap::from([("core.providers.llm.openai.api_key".into(), json!("rotated"))]);
-        assert_eq!(
-            adapter
-                .preview_profile_settings(&credentials)
-                .await
-                .unwrap()
-                .unwrap()
-                .id()
-                .unwrap(),
-            original.id().unwrap()
-        );
-        let invalid = BTreeMap::from([(
-            "core.providers.llm.openai.base_url".into(),
-            json!("https://user:secret@example.test?key=secret"),
-        )]);
-        assert!(adapter.preview_profile_settings(&invalid).await.is_err());
-        assert!(adapter.apply_settings(&invalid).await.is_err());
-        assert_eq!(
-            adapter
-                .preview_profile_settings(&BTreeMap::new())
-                .await
-                .unwrap()
-                .unwrap(),
-            original
-        );
-    }
-
-    #[tokio::test]
-    async fn identified_settings_reject_wrong_types_and_leave_configuration_unchanged() {
-        let adapter = test_embedding();
-        let original = adapter
-            .preview_profile_settings(&BTreeMap::new())
-            .await
-            .unwrap()
-            .unwrap();
-        for (key, value) in [
-            ("core.profiles.llm.embedding.model", json!(true)),
-            ("core.providers.llm.openai.base_url", json!(false)),
-            ("core.providers.llm.openai.api_key", Value::Null),
-            ("core.profiles.llm.embedding.dimensions", json!(-1)),
-            ("core.profiles.llm.embedding.dimensions", json!("1536")),
-            ("core.profiles.llm.embedding.dimensions", json!(0)),
+    #[test]
+    fn descriptor_binds_protocol_endpoint_model_and_dimensions_without_secrets() {
+        let first = build("http://127.0.0.1:1234/v1", "vector-a", 3).unwrap();
+        let id = first.profile.id().unwrap();
+        for second in [
+            build("http://127.0.0.1:1235/v1", "vector-a", 3),
+            build("http://127.0.0.1:1234/v1", "vector-b", 3),
+            build("http://127.0.0.1:1234/v1", "vector-a", 4),
         ] {
-            let updates = BTreeMap::from([(key.to_string(), value)]);
-            assert!(
-                adapter.preview_profile_settings(&updates).await.is_err(),
-                "{key}"
-            );
-            assert!(adapter.apply_settings(&updates).await.is_err(), "{key}");
-            assert_eq!(
-                adapter
-                    .preview_profile_settings(&BTreeMap::new())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                original
-            );
+            assert_ne!(id, second.unwrap().profile.id().unwrap());
         }
-        let unrelated = BTreeMap::from([("unrelated.module.setting".into(), json!(true))]);
-        assert_eq!(
-            adapter
-                .preview_profile_settings(&unrelated)
-                .await
-                .unwrap()
-                .unwrap(),
-            original
-        );
-        assert!(adapter.apply_settings(&unrelated).await.unwrap().is_empty());
+        let mut altered = first.profile.clone();
+        altered.revision = "other-protocol".into();
+        assert_ne!(id, altered.id().unwrap());
+        assert!(build("https://user:secret@example.test?key=secret", "vector-a", 3).is_err());
+        assert!(build("http://127.0.0.1:1234/v1", "vector-a", 0).is_err());
+        assert!(build("http://127.0.0.1:1234/v1", "vector-a", 16_001).is_err());
     }
 }

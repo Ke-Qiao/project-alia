@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS insight_logs (
     nodes_merged INTEGER NOT NULL DEFAULT 0,
     edges_created INTEGER NOT NULL DEFAULT 0,
     model_used VARCHAR(50),
+    model_steps JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(model_steps)='array'),
     duration_ms INTEGER,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

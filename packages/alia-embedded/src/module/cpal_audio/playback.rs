@@ -16,7 +16,8 @@ use alia_core::delivery::{ObservationEnd, PlaybackIdentity, SubmissionBackend, V
 use alia_core::playback_control::{ControlCommand, ControlPhase, ControlReceipt, RetiredReason};
 use anyhow::{Context, Result, ensure};
 
-mod resampler;
+mod ducking;
+use alia_core::resampler;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 const MAX_RENDERED_BYTES: usize = 2 * 1024 * 1024;
@@ -956,6 +957,9 @@ struct PlaybackLane {
     current: Arc<AtomicU64>,
     control: Option<Arc<PlaybackControl>>,
     held_channels: usize,
+    level: ducking::VoiceLevel,
+    #[cfg(any(target_os = "linux", test))]
+    offered_overlap: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -975,6 +979,9 @@ impl PlaybackLane {
             current,
             control: None,
             held_channels: 0,
+            level: Default::default(),
+            #[cfg(any(target_os = "linux", test))]
+            offered_overlap: false,
         }
     }
 
@@ -1041,6 +1048,7 @@ impl PlaybackLane {
         self.blocks.clear();
         self.retired.clear();
         self.held_channels = 0;
+        self.level = Default::default();
     }
 
     fn discard_invalid(&mut self) {
@@ -1095,11 +1103,15 @@ impl PlaybackLane {
                         }
                     };
                     block.output_write = Some(lease);
+                    if block.source == MixerSource::Voice {
+                        let overlap = block.submission.control().is_some_and(|c| c.overlap());
+                        self.level.advance(&block.submission, overlap, 1);
+                    }
                 }
             }
             // Finish an already acquired interleaved frame even if a fence is
             // applied between its channels. The next identity starts aligned.
-            write(block.samples[block.cursor]);
+            write(self.level.scale(block.samples[block.cursor]));
             block.cursor += 1;
             if block.cursor % block.channels == 0 {
                 if let Some(lease) = block.output_write.take() {
@@ -1129,10 +1141,20 @@ impl PlaybackLane {
             Some(lease)
         };
         let count = (block.samples.len() - block.cursor).min(max_frames * block.channels);
-        (
-            block.samples[block.cursor..block.cursor + count].to_vec(),
-            lease,
-        )
+        let mut samples = block.samples[block.cursor..block.cursor + count].to_vec();
+        if block.source == MixerSource::Voice {
+            // ALSA can take only a prefix. Preview this offer and advance
+            // the real envelope only for the frames actually submitted.
+            self.offered_overlap = block.submission.control().is_some_and(|c| c.overlap());
+            let mut preview = self.level;
+            for frame in samples.chunks_exact_mut(block.channels) {
+                preview.advance(&block.submission, self.offered_overlap, 1);
+                for sample in frame {
+                    *sample = preview.scale(*sample);
+                }
+            }
+        }
+        (samples, lease)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -1142,6 +1164,10 @@ impl PlaybackLane {
         };
         let count = frames * block.channels;
         assert!(count <= block.samples.len() - block.cursor);
+        if block.source == MixerSource::Voice {
+            self.level
+                .advance(&block.submission, self.offered_overlap, frames);
+        }
         block.cursor += count;
         if block.cursor == block.samples.len() {
             self.blocks.pop_front();

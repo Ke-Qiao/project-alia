@@ -304,6 +304,7 @@ impl ContextLease {
 pub struct ContextHistoryMessage {
     pub(super) id: Uuid,
     pub(super) message: ChatMessage,
+    pub(crate) has_media: bool,
 }
 impl ContextHistoryMessage {
     pub fn id(&self) -> Uuid {
@@ -314,10 +315,32 @@ impl ContextHistoryMessage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusMaterializeOpts {
+    pub enabled: bool,
+    pub max_messages: usize,
+    pub idle_reset_seconds: u64,
+    pub skip_idle_reset: bool,
+}
+
+impl Default for FocusMaterializeOpts {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_messages: MAX_HISTORY_MESSAGES,
+            idle_reset_seconds: 600,
+            skip_idle_reset: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GenerationContext {
     pub(super) policy: super::ContextPolicy,
     pub(super) lease: ContextLease,
+    pub(super) base_dependencies: Vec<ContextEvidence>,
+    pub(super) base_valid_until: Option<DateTime<Utc>>,
+    pub(crate) persona_scope: String,
     pub(super) source_text: String,
     pub(super) extensions: Vec<serde_json::Value>,
     pub(super) memory: MemoryContextPack,

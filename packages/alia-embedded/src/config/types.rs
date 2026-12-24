@@ -274,6 +274,9 @@ pub struct SpeechConfig {
     pub channel_id: String,
     pub pre_roll_ms: u32,
     pub upload_queue_frames: usize,
+    /// Locally soften ordinary voice playback during sustained overlap.
+    /// Requires negotiation of dialogue tasks. Never grants pause or resume.
+    pub duck_during_overlap: bool,
 }
 
 impl Default for SpeechConfig {
@@ -283,6 +286,7 @@ impl Default for SpeechConfig {
             channel_id: "embedded".into(),
             pre_roll_ms: 200,
             upload_queue_frames: 32,
+            duck_during_overlap: false,
         }
     }
 }
@@ -293,6 +297,8 @@ pub enum SpeechTrigger {
     #[default]
     Wakeword,
     System,
+    /// Explicit device-local grants and manual Begin/End on VoiceSession.
+    LiveManual,
 }
 
 impl SpeechConfig {
@@ -411,6 +417,27 @@ fn default_vad_num_threads() -> i32 {
     1
 }
 
+/// Local ceilings cannot be raised by a model or a remote volume change.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlaybackLimits {
+    pub muted: bool,
+    pub max_gain: f32,
+    pub night_mode: bool,
+    pub night_max_gain: f32,
+}
+
+impl Default for PlaybackLimits {
+    fn default() -> Self {
+        Self {
+            muted: false,
+            max_gain: 8.0,
+            night_mode: false,
+            night_max_gain: 0.25,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioConfig {
     #[serde(default)]
@@ -436,6 +463,8 @@ pub struct AudioConfig {
     pub playback_channels: u16,
     #[serde(default = "default_audio_volume")]
     pub playback_volume: f32,
+    #[serde(default)]
+    pub playback_limits: PlaybackLimits,
     #[serde(default = "default_playback_buffer_ms")]
     pub playback_buffer_ms: u32,
     #[serde(default = "default_playback_target_buffer_ms")]
@@ -475,6 +504,7 @@ impl Default for AudioConfig {
             playback_sample_rate: default_playback_sample_rate(),
             playback_channels: default_channels(),
             playback_volume: default_audio_volume(),
+            playback_limits: PlaybackLimits::default(),
             playback_buffer_ms: default_playback_buffer_ms(),
             playback_target_buffer_ms: default_playback_target_buffer_ms(),
             playback_max_buffer_ms: default_playback_max_buffer_ms(),

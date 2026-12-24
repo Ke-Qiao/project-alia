@@ -119,48 +119,28 @@ impl Drop for Fixture {
     }
 }
 
-fn assert_example_roles(config: &ServerConfig) {
-    config.validate_llm_roles().unwrap();
-    assert_eq!(config.llm.roles.routing, "legacy");
-    let decision = config.profiles.llm_profile("jev").unwrap();
-    assert_eq!(decision.kind, LlmProfileKind::Decision);
-    assert_eq!(decision.model, "jev-1.14.0");
+fn assert_example_deployment(config: &ServerConfig) {
+    config.validate_deployment().unwrap();
+    let deployment = &config.deployment;
+    assert_eq!(deployment.version, 1);
+    assert_eq!(deployment.providers.len(), 1);
+    assert_eq!(deployment.profiles.len(), 1);
+    let chat = deployment.llm_profile(&deployment.conversation).unwrap();
+    assert_eq!(chat.model, "qwen2.5-7b-instruct");
+    assert_eq!(chat.kind, LlmProfileKind::Chat);
+    assert_eq!(chat.combinations, ["text", "text_stream", "text_tools"]);
     assert!(matches!(
-        config.llm_provider_profile(&decision.provider).unwrap(),
-        crate::config::LlmProviderProfileRef::TypeSafe(_)
+        deployment.llm_provider_profile(&chat.provider).unwrap(),
+        crate::config::LlmProviderProfileRef::OpenAi(p) if p.credential_env.is_empty()
     ));
-    let major = config
-        .profiles
-        .llm_profile(&config.llm.roles.major)
-        .unwrap();
-    assert_eq!(major.provider, "local_openai");
-    assert_eq!(major.model, "qwen2.5-7b-instruct");
-    assert_eq!(
-        config.llm.roles.sentence_expression.as_deref(),
-        Some("sentence_expression")
-    );
-    for id in [
-        "minor",
-        "major",
-        "memory_capture",
-        "sentence_expression",
-        "embedding",
-    ] {
-        let profile = config.profiles.llm_profile(id).unwrap();
-        config.llm_provider_profile(&profile.provider).unwrap();
-        assert_eq!(
-            profile.kind,
-            if id == "embedding" {
-                LlmProfileKind::Embedding
-            } else {
-                LlmProfileKind::Chat
-            }
-        );
-    }
+    assert!(deployment.memory_capture.is_none() && deployment.maintenance.is_none());
+    assert!(deployment.insights.is_none() && deployment.cache_review.is_none());
+    assert!(deployment.embedding.is_none() && deployment.stt.is_none() && deployment.tts.is_none());
+    assert!(!deployment.easy_turn.enabled);
 }
 
 #[tokio::test]
-async fn generated_http_template_loads_all_example_roles_without_external_fragments() {
+async fn generated_http_template_loads_complete_deployment_without_external_fragments() {
     let f = Fixture::new().await;
     let template = f.template().await;
     let target = f.directory.join("nested/server.toml");
@@ -170,7 +150,7 @@ async fn generated_http_template_loads_all_example_roles_without_external_fragme
     assert!(!target.with_extension("d").exists());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), template);
     let config = ServerConfig::load(&target).unwrap();
-    assert_example_roles(&config);
+    assert_example_deployment(&config);
     assert_eq!(
         config.config_dir,
         target.parent().unwrap().canonicalize().unwrap()
@@ -179,21 +159,21 @@ async fn generated_http_template_loads_all_example_roles_without_external_fragme
 }
 
 #[tokio::test]
-async fn missing_role_profiles_leave_original_config_and_setup_state_unchanged() {
+async fn missing_task_profiles_leave_original_config_and_setup_state_unchanged() {
     let f = Fixture::new().await;
     let original = f.template().await;
     let target = f.directory.join("server.toml");
     std::fs::write(&target, &original).unwrap();
     for role in [
-        "minor",
-        "major",
-        "default",
+        "conversation",
         "memory_capture",
-        "sentence_expression",
+        "maintenance",
+        "insights",
+        "cache_review",
         "embedding",
     ] {
         let mut config: toml::Value = toml::from_str(&original).unwrap();
-        config["llm"]["roles"]
+        config["deployment"]
             .as_table_mut()
             .unwrap()
             .insert(role.into(), "missing-profile".into());
@@ -208,12 +188,12 @@ async fn missing_role_profiles_leave_original_config_and_setup_state_unchanged()
         assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
         f.assert_no_temporary_files();
     }
-    assert_example_roles(&ServerConfig::load(&target).unwrap());
+    assert_example_deployment(&ServerConfig::load(&target).unwrap());
     f.close().await;
 }
 
 #[tokio::test]
-async fn wrong_role_kind_or_provider_is_rejected_before_publication() {
+async fn wrong_task_kind_or_provider_is_rejected_before_publication() {
     let f = Fixture::new().await;
     let template = f.template().await;
     let target = f.directory.join("server.toml");
@@ -224,20 +204,38 @@ async fn wrong_role_kind_or_provider_is_rejected_before_publication() {
         "unsupported_embedding_provider",
     ] {
         let mut config: toml::Value = toml::from_str(&template).unwrap();
+        let d = &mut config["deployment"];
+        d["profiles"].as_table_mut().unwrap().insert("vectors".into(), toml::from_str("kind = 'embedding'\nmodel = 'vectors'\nprovider = 'local'\ndimensions = 3\ncombinations = []").unwrap());
         match defect {
-            "chat_kind" => config["llm"]["roles"]["major"] = "embedding".into(),
-            "embedding_kind" => config["llm"]["roles"]["embedding"] = "major".into(),
-            "missing_provider" => {
-                config["profiles"]["llm"]["major"]["provider"] = "missing-provider".into()
+            "chat_kind" => d["conversation"] = "vectors".into(),
+            "embedding_kind" => {
+                d.as_table_mut()
+                    .unwrap()
+                    .insert("embedding".into(), "chat".into());
             }
+            "missing_provider" => d["profiles"]["chat"]["provider"] = "missing-provider".into(),
             "unsupported_embedding_provider" => {
-                config["profiles"]["llm"]["embedding"]["provider"] = "gemini".into()
+                d["providers"].as_table_mut().unwrap().insert(
+                    "remote".into(),
+                    toml::from_str(
+                        "type = 'gemini'\nbase_url = 'http://127.0.0.1:1234'\ncredential_env = ''",
+                    )
+                    .unwrap(),
+                );
+                d["profiles"]["vectors"]["provider"] = "remote".into();
             }
             _ => unreachable!(),
         }
         let result = f.save(&target, &toml::to_string(&config).unwrap()).await;
         assert_eq!(result["success"], false, "{defect}: {result}");
-        assert!(result["error"].as_str().unwrap().contains("LLM role"));
+        let expected = match defect {
+            "chat_kind" => "deployment.conversation",
+            "embedding_kind" => "deployment.embedding",
+            "missing_provider" => "deployment.profiles.chat.provider",
+            "unsupported_embedding_provider" => "deployment.profiles.vectors.provider",
+            _ => unreachable!(),
+        };
+        assert!(result["error"].as_str().unwrap().contains(expected));
         assert!(matches!(&*f.done.borrow(), SetupState::Idle));
         assert!(!target.exists());
     }
@@ -253,7 +251,7 @@ async fn target_fragments_are_validated_and_preserved_with_the_proposed_base() {
     let fragments = target.with_extension("d");
     std::fs::create_dir(&fragments).unwrap();
     let overlay = fragments.join("override.toml");
-    let invalid = "[llm.roles]\nmajor = 'missing-fragment-profile'\n";
+    let invalid = "[deployment]\nconversation = 'other'\n";
     std::fs::write(&overlay, invalid).unwrap();
     let result = f.save(&target, &template).await;
     assert_eq!(result["success"], false, "{result}");
@@ -261,23 +259,20 @@ async fn target_fragments_are_validated_and_preserved_with_the_proposed_base() {
         result["error"]
             .as_str()
             .unwrap()
-            .contains("missing-fragment-profile")
+            .contains("deployment must be defined only in the base file")
     );
     assert!(matches!(&*f.done.borrow(), SetupState::Idle));
     assert_eq!(std::fs::read_to_string(&target).unwrap(), template);
     assert_eq!(std::fs::read_to_string(&overlay).unwrap(), invalid);
 
-    let valid = "[profiles.llm.major]\nmodel = 'operator-selected-model'\n";
+    let valid = "[server]\nid = 'operator-selected-name'\n";
     std::fs::write(&overlay, valid).unwrap();
     let result = f.save(&target, &template).await;
     assert_eq!(result["success"], true, "{result}");
     f.assert_ready(&target);
     let config = ServerConfig::load(&target).unwrap();
-    config.validate_llm_roles().unwrap();
-    assert_eq!(
-        config.profiles.llm_profile("major").unwrap().model,
-        "operator-selected-model"
-    );
+    config.validate_deployment().unwrap();
+    assert_eq!(config.server.id, "operator-selected-name");
     assert_eq!(std::fs::read_to_string(&overlay).unwrap(), valid);
     f.close().await;
 }
@@ -313,25 +308,47 @@ async fn malformed_config_does_not_create_target_or_signal_ready() {
 }
 
 #[tokio::test]
-async fn noop_and_absent_optional_roles_do_not_validate_unused_profiles() {
+async fn unused_invalid_profiles_cannot_hide_behind_disabled_tasks() {
     let f = Fixture::new().await;
     let mut config: toml::Value = toml::from_str(&f.template().await).unwrap();
-    let roles = config["llm"]["roles"].as_table_mut().unwrap();
-    for role in ["minor", "major", "default", "embedding"] {
-        roles.insert(role.into(), "noop".into());
-    }
-    for role in ["memory_capture", "sentence_expression"] {
-        roles.remove(role);
-    }
-    config["profiles"]["llm"]["major"]["provider"] = "unused-missing-provider".into();
+    config["deployment"]["profiles"]
+        .as_table_mut()
+        .unwrap()
+        .insert(
+            "unused".into(),
+            toml::from_str("provider = 'missing'\nmodel = 'bad'").unwrap(),
+        );
     let target = f.directory.join("server.toml");
     let result = f.save(&target, &toml::to_string(&config).unwrap()).await;
-    assert_eq!(result["success"], true, "{result}");
-    f.assert_ready(&target);
-    ServerConfig::load(&target)
-        .unwrap()
-        .validate_llm_roles()
-        .unwrap();
+    assert_eq!(result["success"], false);
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("deployment.profiles.unused.provider")
+    );
+    assert!(!target.exists());
+    assert!(matches!(&*f.done.borrow(), SetupState::Idle));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn local_setup_cannot_replace_an_existing_deployment() {
+    let f = Fixture::new().await;
+    let original = f.template().await;
+    let target = f.directory.join("server.toml");
+    std::fs::write(&target, &original).unwrap();
+    let proposed = original.replace("qwen2.5-7b-instruct", "new-model");
+    let result = f.save(&target, &proposed).await;
+    assert_eq!(result["success"], false);
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("authorized deployment update")
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+    assert!(matches!(&*f.done.borrow(), SetupState::Idle));
     f.close().await;
 }
 
@@ -340,9 +357,11 @@ async fn cli_keeps_fragment_layout_and_refuses_to_replace_existing_configuration
     let f = Fixture::new().await;
     let target = f.directory.join("cli/server.toml");
     SetupCompletion::new().generate(&target, &f.stop).unwrap();
-    let profiles = target.with_extension("d").join("profiles/llm.toml");
+    let profiles = target
+        .with_extension("d")
+        .join("profiles/voice.default.toml");
     assert!(profiles.is_file());
-    assert_example_roles(&ServerConfig::load(&target).unwrap());
+    assert_example_deployment(&ServerConfig::load(&target).unwrap());
     let base_before = std::fs::read(&target).unwrap();
     let profiles_before = std::fs::read(&profiles).unwrap();
     assert!(SetupCompletion::new().generate(&target, &f.stop).is_err());
@@ -489,5 +508,32 @@ async fn setup_rejects_foreign_hosts_origins_and_non_json_without_writing() {
         "same-origin JSON is allowed: {result}"
     );
     f.assert_ready(&target);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn setup_refuses_unavailable_model_credentials_before_preparing_files() {
+    let f = Fixture::new().await;
+    let name = format!(
+        "ALIA_MODEL_MISSING_{}",
+        uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .to_ascii_uppercase()
+    );
+    let template = f.template().await;
+    let mut value: toml::Value = toml::from_str(&template).unwrap();
+    value["deployment"]["providers"]["local"]["credential_env"] = name.clone().into();
+    let path = f.directory.join("unpublished/server.toml");
+    let response = f.save(&path, &toml::to_string(&value).unwrap()).await;
+    assert_eq!(response["success"], false);
+    let message = response["error"].as_str().unwrap();
+    assert!(message.contains("deployment.profiles.chat"));
+    assert!(!message.contains(&name));
+    assert!(!path.parent().unwrap().exists());
+    assert!(matches!(&*f.done.borrow(), SetupState::Idle));
+    let positive = f.save(&path, &template).await;
+    assert_eq!(positive["success"], true);
+    f.assert_ready(&path);
     f.close().await;
 }

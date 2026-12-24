@@ -600,3 +600,161 @@ async fn privacy_patch_uses_admin_sql_cas_and_all_instances_read_committed_polic
     })
     .await;
 }
+
+#[tokio::test]
+async fn persisted_runner_selection_controls_the_next_server_instance() {
+    const KEY: &str = "core.modules.harness";
+    with_fixture(|mut f| async move {
+        f.config.modules = Default::default();
+        let full = cfg!(feature = "harness-rig");
+        let selections: &[&str] = if full { &["noop", "rig"] } else { &["noop"] };
+        let mut expected_tools = full;
+        for &desired in selections {
+            let runtime = f.builder().build().await.unwrap();
+            let state = runtime.state().clone();
+            assert_eq!(state.modules.runner.supports_tool_loop(), expected_tools);
+            let url = format!("http://{}/api/v1/settings", runtime.http_addr());
+            let stop = state.cancel_token.clone();
+            let serving = tokio::spawn(runtime.run());
+            let result = AssertUnwindSafe(async {
+                let (_, admin) = delivery::account(&state, "admin").await;
+                let client = skills::client();
+                let before = state.settings.get(KEY).await;
+                let invalid = if full { "unavailable" } else { "rig" };
+                for value in [json!(invalid), json!(false)] {
+                    let error = skills::response(client.patch(&url).bearer_auth(&admin).json(&json!({(KEY): value})), 400).await;
+                    assert!(error.to_string().contains(KEY), "{error}");
+                    assert_eq!(state.settings.get(KEY).await, before);
+                }
+                let result = skills::response(client.patch(&url).bearer_auth(&admin).json(&json!({(KEY):desired})), 200).await;
+                assert_eq!(result["success"], true, "{result}");
+                assert!(result["requires_restart"].as_array().unwrap().contains(&json!(KEY)));
+                assert_eq!(state.modules.runner.supports_tool_loop(), expected_tools);
+                assert_eq!(saved_values(&f.dir.join("settings.toml")).get(KEY), Some(&json!(desired)));
+                println!("feature_rig={full} requested={desired} before_restart_supports_tools={expected_tools}");
+            }).catch_unwind().await;
+            stop_runtime(&stop, serving).await;
+            if let Err(error) = result { std::panic::resume_unwind(error) }
+            expected_tools = desired == "rig";
+            // The saved selection must survive an opposite deployment setting.
+            f.config.modules.runner = Some(if expected_tools { "noop" } else { "rig" }.into());
+        }
+        let restarted = f.builder().build().await.unwrap();
+        assert_eq!(restarted.state().modules.runner.supports_tool_loop(), expected_tools);
+        println!("feature_rig={full} restarted_instance={} supports_tools={expected_tools}", restarted.state().modules.runner.name());
+        restarted.shutdown().await.unwrap();
+        let override_runtime = f.builder().with_runner(alia_server::agent_runner::NoopAgentRunner).build().await.unwrap();
+        assert!(!override_runtime.state().modules.runner.supports_tool_loop());
+        override_runtime.shutdown().await.unwrap();
+        // Simulate an administrator editing the saved file with a missing or unknown backend.
+        let invalid = if full { "missing" } else { "rig" };
+        std::fs::write(f.dir.join("settings.toml"), format!(r#""{KEY}" = "{invalid}""#)).unwrap();
+        let error = f.builder().build().await.err().expect("invalid saved selection started");
+        assert!(format!("{error:#}").contains(KEY), "{error:#}");
+    }).await;
+}
+
+#[tokio::test]
+async fn mixed_settings_patch_cannot_persist_a_deployment_or_partially_apply() {
+    with_fixture(|f| async move {
+        let runtime = f.builder().build().await.unwrap();
+        let state = runtime.state().clone();
+        let url = format!("http://{}/api/v1/settings", runtime.http_addr());
+        let stop = state.cancel_token.clone();
+        let serving = tokio::spawn(runtime.run());
+        let result = AssertUnwindSafe(async {
+            let (_, admin) = delivery::account(&state, "admin").await;
+            let client = skills::client();
+            let before = state.settings.get(TOOL_LIMIT).await.unwrap().as_u64().unwrap();
+            let policy_before = state.modules.context.policy_store().current().await.unwrap();
+            state.settings.save().await.unwrap();
+            let path = f.dir.join("settings.toml");
+            let original = std::fs::read(&path).unwrap();
+            for key in ["core.deployment.conversation", "core.modules.tts", "core.profiles.llm.chat.model", "core.providers.llm.local.api_key"] {
+                let request = client.patch(&url).bearer_auth(&admin).json(&json!({
+                    (TOOL_LIMIT): before + 1, "core.policies.memory.enabled": true, (key): "rejected"
+                }));
+                let response = skills::response(request, 400).await;
+                assert!(!response.to_string().contains("rejected"));
+                assert_eq!(state.settings.get(TOOL_LIMIT).await, Some(json!(before)));
+                assert!(state.settings.get(key).await.is_none());
+                assert_eq!(state.modules.context.policy_store().current().await.unwrap().version, policy_before.version);
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+            }
+            let valid = client.patch(&url).bearer_auth(&admin).json(&json!({(TOOL_LIMIT): before + 1}));
+            let response = skills::response(valid, 200).await;
+            assert_eq!(response["success"], true);
+            assert_eq!(saved_values(&path).get(TOOL_LIMIT), Some(&json!(before + 1)));
+        }).catch_unwind().await;
+        stop_runtime(&stop, serving).await;
+        if let Err(error) = result { std::panic::resume_unwind(error); }
+    }).await;
+}
+
+#[tokio::test]
+async fn deployment_requires_current_admin_and_returns_only_model_configuration() {
+    with_fixture(|mut f| async move {
+        let path = f.dir.join("server.toml");
+        let original = include_str!("../../../../config/server.example.toml");
+        std::fs::write(&path, original).unwrap();
+        f.config.config_path = path.clone();
+        let runtime = f.builder().build().await.unwrap();
+        let state = runtime.state().clone();
+        let url = format!("http://{}/api/v1/deployment", runtime.http_addr());
+        let stop = state.cancel_token.clone();
+        let serving = tokio::spawn(runtime.run());
+        let result = AssertUnwindSafe(async {
+            let (_, admin) = delivery::account(&state, "admin").await;
+            let (_, user) = delivery::account(&state, "user").await;
+            let client = skills::client();
+            let before = skills::response(client.get(&url).bearer_auth(&admin), 200).await;
+            let mut candidate = before["deployment"].clone();
+            candidate["version"] = json!(2);
+            candidate["profiles"]["chat"]["model"] = json!("rotated");
+            let body = json!({"expected_version":1,"deployment":candidate});
+            for request in [client.get(&url), client.put(&url).json(&body)] {
+                let response = skills::response(request, 401).await;
+                assert_eq!(response["error"]["code"], "AUTH_INVALID_CREDENTIALS");
+                assert!(response.get("deployment").is_none());
+            }
+            for request in [client.get(&url), client.put(&url).json(&body)] {
+                let response = skills::response(request.bearer_auth(&user), 403).await;
+                assert_eq!(response["error"]["code"], "AUTH_FORBIDDEN");
+                assert!(response.get("deployment").is_none());
+            }
+            let unchanged = skills::response(client.get(&url).bearer_auth(&admin), 200).await;
+            assert_eq!(before, unchanged);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            let published =
+                skills::response(client.put(&url).bearer_auth(&admin).json(&body), 200).await;
+            assert_eq!(published["active_version"], 2);
+            assert_eq!(published["committed_version"], 2);
+            assert_eq!(published["deployment"], candidate);
+            let saved = ServerConfig::load(&path).unwrap();
+            assert_eq!(saved.deployment.version, 2);
+            for status in [&before, &published] {
+                let text = status.to_string();
+                for sensitive in [
+                    "api_key",
+                    "jwt_secret",
+                    "database",
+                    "server_keypair_path",
+                    "postgres://",
+                ] {
+                    assert!(!text.contains(sensitive));
+                }
+                assert_eq!(
+                    status["deployment"]["providers"]["local"]["credential_env"],
+                    ""
+                );
+            }
+        })
+        .catch_unwind()
+        .await;
+        stop_runtime(&stop, serving).await;
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+    })
+    .await;
+}

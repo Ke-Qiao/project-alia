@@ -1,7 +1,8 @@
 //! Identity-preserving delivery. Start/Audio are gated by durable observer writes;
 //! End keeps receipts open until an explicit observation end.
 use crate::modules::delivery::transport::{
-    AudioDeliveryReport, AudioFormat, AudioPayload, AudioPayloadStream, PlaybackObserver,
+    AudioDeliveryReport, AudioFormat, AudioPayload, AudioPayloadStream, AudioSource,
+    PlaybackObserver,
 };
 use alia_core::delivery::{
     ObservationEnd, PLAYBACK_CONTRACT_VERSION, PlaybackIdentity, PlaybackProgress,
@@ -160,6 +161,10 @@ pub(super) async fn push(
             .context("playback receipt idle timeout")??
             .context("playback receipt stream ended without terminal evidence")?;
             let progress = decode_receipt(identity, receipt)?;
+            if last.as_ref() == Some(&progress) {
+                // Idempotent ACK replay. Changed facts at this sequence still fail validation.
+                continue;
+            }
             ensure!(
                 !progress.end_accepted || end_offered.load(Ordering::Acquire),
                 "device acknowledged End before it was sent"
@@ -172,7 +177,10 @@ pub(super) async fn push(
                 ensure!(
                     progress.accepted_source_frames == 0
                         && !progress.end_accepted
-                        && progress.observation_end.is_none(),
+                        && matches!(
+                            progress.observation_end,
+                            None | Some(ObservationEnd::Rejected { .. })
+                        ),
                     "invalid playback v3 handshake acknowledgement"
                 );
             }
@@ -180,11 +188,11 @@ pub(super) async fn push(
             // Retain verified evidence if another branch interrupts its durable acknowledgement.
             last = Some(progress.clone());
             observer.progress(progress).await?;
-            if let Some(ack) = handshake.take() {
-                let _ = ack.send(());
-            }
             if let Some(end) = terminal {
                 return Ok::<_, anyhow::Error>(end);
+            }
+            if let Some(ack) = handshake.take() {
+                let _ = ack.send(());
             }
         }
     };
@@ -361,21 +369,44 @@ async fn produce(
         playback_sequence: identity.playback_sequence,
         payload: Some(payload),
     };
-    while let Some(payload) = tokio::select! { _ = cancel.cancelled() => return Err(anyhow::anyhow!("audio producer cancelled")), payload = audio.next() => payload }
+    while let Some(payload) = tokio::select! { biased; _ = cancel.cancelled() => return Err(anyhow::anyhow!("audio producer cancelled")), payload = audio.next() => payload }
     {
-        let pcm = decoder.push(payload?)?;
+        let payload = payload?;
+        if let Some(owner) = payload.data.owner() {
+            ensure!(
+                owner
+                    == crate::modules::delivery::audio::AudioBudgetOwner::Response(
+                        binding.response_id
+                    ),
+                "encoded audio belongs to a different registered output"
+            );
+        }
+        let count = decoder.ingest(&payload)?;
         let Some((sample_rate, _)) = decoder.spec else {
             continue;
         };
+        if count == 0 {
+            continue;
+        }
+        // A whole encoded answer may arrive in one poll. Let a concurrent
+        // retirement win between validation and conversion, before Start.
+        tokio::task::yield_now().await;
+        ensure!(!cancel.is_cancelled(), "playback cancelled during decoding");
+        let pcm = decoder.mono(count)?;
+        ensure!(!cancel.is_cancelled(), "playback cancelled after decoding");
         if let Some(ack) = handshake.take() {
             observer.start(sample_rate, 1).await?;
+            ensure!(!cancel.is_cancelled(), "playback cancelled before Start");
             tx.send(frame(playback_frame::Payload::Start(
                 proto::PlaybackStart {
                     output_binding: Some(alia_proto::output_control::encode_binding(binding)),
                     contract_version: PLAYBACK_CONTRACT_VERSION,
                     sample_rate_hz: sample_rate,
                     channels: 1,
-                    source: "tts".into(),
+                    source: match decoder.source.context("missing playback source")? {
+                        AudioSource::Tts => proto::PlaybackSource::Tts,
+                        AudioSource::Native => proto::PlaybackSource::Native,
+                    } as i32,
                 },
             )))
             .await
@@ -388,6 +419,7 @@ async fn produce(
                 .context("playback handshake was not acknowledged")?;
         }
         for bytes in pcm.chunks(sample_rate as usize / 10 * 2) {
+            ensure!(!cancel.is_cancelled(), "playback cancelled before offer");
             let next = samples
                 .checked_add(bytes.len() as u64 / 2)
                 .context("playback source clock overflow")?;
@@ -396,6 +428,7 @@ async fn produce(
                 "playback source exceeds 120 seconds"
             );
             observer.offered(next).await?;
+            ensure!(!cancel.is_cancelled(), "playback cancelled before audio");
             offered.store(next, Ordering::Release);
             tx.send(frame(playback_frame::Payload::Audio(
                 proto::PlaybackAudio {
@@ -411,7 +444,8 @@ async fn produce(
         }
     }
     decoder.finish()?;
-    ensure!(handshake.is_none(), "TTS returned no audio format");
+    ensure!(!cancel.is_cancelled(), "playback cancelled before End");
+    ensure!(handshake.is_none(), "missing playback format");
     end_offered.store(true, Ordering::Release);
     tx.send(frame(playback_frame::Payload::End(proto::PlaybackEnd {
         total_samples: samples,
@@ -424,9 +458,10 @@ async fn produce(
 /// Preserve arbitrary provider chunk boundaries, including split WAV headers and
 /// split PCM samples. A WAV header, not the legacy hardcoded 24 kHz hint, owns rate.
 #[derive(Default)]
-struct PcmDecoder {
+pub(super) struct PcmDecoder {
+    source: Option<AudioSource>,
     format: Option<AudioFormat>,
-    spec: Option<(u32, usize)>,
+    pub(super) spec: Option<(u32, usize)>,
     pending: Vec<u8>,
     header_done: bool,
     declared_bytes: Option<u64>,
@@ -434,12 +469,37 @@ struct PcmDecoder {
 }
 
 impl PcmDecoder {
-    fn push(&mut self, payload: AudioPayload) -> Result<Vec<u8>> {
-        if let Some(format) = &self.format {
+    pub(super) fn push(&mut self, payload: AudioPayload) -> Result<Vec<u8>> {
+        let count = self.ingest(&payload)?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        self.mono(count)
+    }
+    fn ingest(&mut self, payload: &AudioPayload) -> Result<usize> {
+        use crate::modules::delivery::audio::{MAX_ENCODED_PAYLOAD_BYTES, validate_native_wav};
+        ensure!(
+            self.source.is_none_or(|source| source == payload.source),
+            "playback source changed"
+        );
+        if payload.format == AudioFormat::Wav {
             ensure!(
-                *format == payload.format,
-                "TTS audio format changed mid-Push"
+                payload.data.len() <= MAX_ENCODED_PAYLOAD_BYTES,
+                "encoded payload exceeds 1 MiB"
             );
+        }
+        if payload.source == AudioSource::Native {
+            ensure!(
+                self.source.is_none()
+                    && payload.format == AudioFormat::Wav
+                    && (payload.sample_rate, payload.channels) == (16_000, 1),
+                "native reply must be a single mono WAV at 16 kHz"
+            );
+            validate_native_wav(&payload.data)?;
+        }
+        self.source = Some(payload.source);
+        if let Some(format) = &self.format {
+            ensure!(*format == payload.format, "audio format changed mid-Push");
         } else {
             self.format = Some(payload.format.clone());
         }
@@ -472,14 +532,17 @@ impl PcmDecoder {
         self.pending.try_reserve_exact(payload.data.len())?;
         self.pending.extend_from_slice(&payload.data);
         if !self.header_done {
-            let Some((offset, spec, declared)) = wav_header(&self.pending)? else {
+            let Some(header) = crate::modules::delivery::audio::wav_header(
+                &self.pending,
+                payload.source == AudioSource::Tts,
+            )?
+            else {
                 ensure!(self.pending.len() <= 65536, "WAV header exceeds 64 KiB");
-                return Ok(Vec::new());
+                return Ok(0);
             };
-            validate_spec(spec)?;
-            self.spec = Some(spec);
-            self.declared_bytes = declared;
-            self.pending.drain(..offset);
+            self.spec = Some((header.rate, usize::from(header.channels)));
+            self.declared_bytes = header.declared_bytes;
+            self.pending.drain(..header.data_start);
             self.header_done = true;
         }
         let channels = self.spec.context("missing PCM format")?.1;
@@ -494,6 +557,15 @@ impl PcmDecoder {
                 .is_none_or(|declared| self.received_bytes <= declared),
             "WAV data exceeds declared length"
         );
+        Ok(count)
+    }
+
+    fn mono(&mut self, count: usize) -> Result<Vec<u8>> {
+        let channels = self.spec.context("missing PCM format")?.1;
+        let block = channels * 2;
+        if channels == 1 {
+            return Ok(self.pending.drain(..count).collect());
+        }
         let mut output = Vec::with_capacity(count / channels);
         for frame in self.pending[..count].chunks_exact(block) {
             let sum: i32 = frame
@@ -506,15 +578,15 @@ impl PcmDecoder {
         Ok(output)
     }
 
-    fn finish(&self) -> Result<()> {
+    pub(super) fn finish(&self) -> Result<()> {
         ensure!(
-            self.header_done && self.pending.is_empty(),
-            "TTS ended inside WAV header or PCM sample frame"
+            self.header_done && self.pending.is_empty() && self.received_bytes > 0,
+            "empty audio or incomplete WAV header or PCM sample frame"
         );
         ensure!(
             self.declared_bytes
                 .is_none_or(|declared| self.received_bytes == declared),
-            "TTS WAV ended before declared data length"
+            "WAV ended before declared data length"
         );
         Ok(())
     }
@@ -526,57 +598,6 @@ fn validate_spec((sample_rate, channels): (u32, usize)) -> Result<()> {
         "invalid TTS PCM sample rate or channels"
     );
     Ok(())
-}
-
-fn wav_header(bytes: &[u8]) -> Result<Option<(usize, (u32, usize), Option<u64>)>> {
-    if bytes.len() < 12 {
-        return Ok(None);
-    }
-    ensure!(
-        &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
-        "TTS WAV is missing RIFF/WAVE header"
-    );
-    let mut offset = 12usize;
-    let mut spec = None;
-    while offset + 8 <= bytes.len() {
-        ensure!(offset <= 65536, "WAV header exceeds 64 KiB");
-        let kind = &bytes[offset..offset + 4];
-        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into()?);
-        let start = offset + 8;
-        if kind == b"data" {
-            let spec = spec.context("WAV data arrived before PCM format")?;
-            // GPT-SoVITS streaming WAVs use a zero-length placeholder; all
-            // other finite declarations remain strict truncation boundaries.
-            let declared = (size != 0 && size != u32::MAX).then_some(size as u64);
-            return Ok(Some((start, spec, declared)));
-        }
-        let end = start
-            .checked_add(size as usize)
-            .context("WAV chunk overflow")?;
-        if end > bytes.len() {
-            return Ok(None);
-        }
-        if kind == b"fmt " {
-            ensure!(
-                size >= 16
-                    && u16::from_le_bytes(bytes[start..start + 2].try_into()?) == 1
-                    && u16::from_le_bytes(bytes[start + 14..start + 16].try_into()?) == 16,
-                "expected PCM16 WAV"
-            );
-            let channels = u16::from_le_bytes(bytes[start + 2..start + 4].try_into()?) as usize;
-            let sample_rate = u32::from_le_bytes(bytes[start + 4..start + 8].try_into()?);
-            ensure!(
-                u16::from_le_bytes(bytes[start + 12..start + 14].try_into()?) as usize
-                    == channels * 2,
-                "invalid WAV block alignment"
-            );
-            spec = Some((sample_rate, channels));
-        }
-        offset = end
-            .checked_add(size as usize % 2)
-            .context("WAV padding overflow")?;
-    }
-    Ok(None)
 }
 
 #[cfg(test)]

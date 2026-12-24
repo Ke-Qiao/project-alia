@@ -1,22 +1,27 @@
 use anyhow::Context;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+mod deployment;
+pub use deployment::{DeploymentConfig, LiveConfig};
+pub(crate) use deployment::{validate_profile, validate_provider};
 pub(crate) mod publication;
+pub use publication::commit_deployment;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub server: ServerSection,
     pub database: DatabaseSection,
     pub auth: AuthSection,
     #[serde(default)]
     pub channels: Vec<ChannelConfig>,
+    #[serde(default)]
     pub modules: ModulesSection,
-    #[serde(default)]
-    pub llm: LlmSection,
-    #[serde(default)]
-    pub providers: ProvidersSection,
+    pub deployment: DeploymentConfig,
+    #[serde(skip)]
+    pub config_path: PathBuf,
     #[serde(default)]
     pub policies: PoliciesSection,
     #[serde(default)]
@@ -183,101 +188,52 @@ fn default_grpc_timeout() -> u64 {
     10
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct ModulesSection {
-    pub stt: String,
-    pub tts: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct LlmSection {
-    #[serde(default)]
-    pub roles: LlmRolesSection,
-}
-
-impl Default for LlmSection {
-    fn default() -> Self {
-        Self {
-            roles: LlmRolesSection::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct LlmRolesSection {
-    /// `legacy` keeps the existing minor classifier; otherwise a decision profile ID.
-    #[serde(default = "default_routing_profile")]
-    pub routing: String,
-    #[serde(default = "default_minor_llm_profile")]
-    pub minor: String,
-    #[serde(default = "default_major_llm_profile")]
-    pub major: String,
-    #[serde(default)]
-    pub memory_capture: Option<String>,
-    #[serde(default)]
-    pub sentence_expression: Option<String>,
-    #[serde(default = "default_major_llm_profile")]
-    pub default: String,
-    #[serde(default = "default_embedding_profile")]
-    pub embedding: String,
-}
-
-impl Default for LlmRolesSection {
-    fn default() -> Self {
-        Self {
-            routing: default_routing_profile(),
-            minor: default_minor_llm_profile(),
-            major: default_major_llm_profile(),
-            memory_capture: None,
-            sentence_expression: None,
-            default: default_major_llm_profile(),
-            embedding: default_embedding_profile(),
-        }
-    }
-}
-
-fn default_routing_profile() -> String {
-    "legacy".to_string()
-}
-
-fn default_minor_llm_profile() -> String {
-    "minor".to_string()
-}
-fn default_major_llm_profile() -> String {
-    "major".to_string()
-}
-fn default_embedding_profile() -> String {
-    "embedding".to_string()
-}
-
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub struct ProvidersSection {
-    #[serde(default)]
-    pub easy_turn: EasyTurnSection,
-    /// Named LLM provider profiles. LLM profiles reference these IDs via
-    /// `profiles.llm.<id>.provider`, allowing multiple endpoints with the same
-    /// API family, e.g. OpenAI plus an OpenAI-compatible gateway.
-    #[serde(default = "default_llm_provider_profiles")]
-    pub llm: BTreeMap<String, LlmProviderProfileSection>,
-    #[serde(default)]
-    pub whisper_cpp: WhisperCppProviderSection,
-    #[serde(default)]
-    pub gpt_sovits: GptSovitsProviderSection,
+pub struct ModulesSection {
+    #[serde(rename = "harness", default)]
+    pub runner: Option<String>,
 }
 
-impl Default for ProvidersSection {
-    fn default() -> Self {
-        Self {
-            easy_turn: EasyTurnSection::default(),
-            llm: default_llm_provider_profiles(),
-            whisper_cpp: WhisperCppProviderSection::default(),
-            gpt_sovits: GptSovitsProviderSection::default(),
+pub(crate) const RUNNER_SETTING: &str = "core.modules.harness";
+pub(crate) const RUNNER_OPTIONS: &[&str] = &[
+    #[cfg(feature = "harness-rig")]
+    "rig",
+    "noop",
+];
+
+#[derive(Clone, Copy)]
+pub(crate) enum BuiltinRunner {
+    #[cfg(feature = "harness-rig")]
+    Rig,
+    Noop,
+}
+
+impl BuiltinRunner {
+    pub(crate) fn from_setting(value: &serde_json::Value) -> anyhow::Result<Self> {
+        match value.as_str() {
+            #[cfg(feature = "harness-rig")]
+            Some("rig") => Ok(Self::Rig),
+            #[cfg(not(feature = "harness-rig"))]
+            Some("rig") => anyhow::bail!(
+                "{RUNNER_SETTING} requires feature 'harness-rig' for 'rig'; select 'noop' or enable the feature"
+            ),
+            Some("noop") => Ok(Self::Noop),
+            _ => anyhow::bail!(
+                "{RUNNER_SETTING} must be one of {}",
+                RUNNER_OPTIONS.join(", ")
+            ),
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl ModulesSection {
+    pub fn runner_name(&self) -> &str {
+        self.runner.as_deref().unwrap_or(RUNNER_OPTIONS[0])
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, utoipa::ToSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct EasyTurnSection {
     pub enabled: bool,
@@ -297,25 +253,46 @@ impl Default for EasyTurnSection {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LlmProviderProfileSection {
     #[serde(rename = "openai")]
     OpenAi(OpenAiProviderSection),
     Anthropic(AnthropicProviderSection),
     Gemini(GeminiProviderSection),
-    #[serde(rename = "typesafe")]
-    TypeSafe(TypeSafeProviderSection),
-    Noop,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LlmProviderKind {
-    OpenAi,
-    Anthropic,
-    Gemini,
-    TypeSafe,
-    Noop,
+impl utoipa::ToSchema for LlmProviderProfileSection {}
+
+impl utoipa::PartialSchema for LlmProviderProfileSection {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::Schema> {
+        use utoipa::openapi::{
+            RefOr, Schema,
+            schema::{ObjectBuilder, OneOfBuilder, Type},
+        };
+
+        // Serde consumes the tag before checking unknown fields. A separate allOf
+        // would cause each closed object to reject the tag required by the enum.
+        let mut union = OneOfBuilder::new();
+        for (tag, schema) in [
+            ("openai", OpenAiProviderSection::schema()),
+            ("anthropic", AnthropicProviderSection::schema()),
+            ("gemini", GeminiProviderSection::schema()),
+        ] {
+            let RefOr::T(Schema::Object(mut object)) = schema else {
+                unreachable!("provider sections are objects")
+            };
+            let discriminator = ObjectBuilder::new()
+                .schema_type(Type::String)
+                .enum_values(Some([tag]));
+            object
+                .properties
+                .insert("type".to_string(), discriminator.into());
+            object.required.push("type".to_string());
+            union = union.item(object);
+        }
+        union.into()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -323,21 +300,9 @@ pub enum LlmProviderProfileRef<'a> {
     OpenAi(&'a OpenAiProviderSection),
     Anthropic(&'a AnthropicProviderSection),
     Gemini(&'a GeminiProviderSection),
-    TypeSafe(&'a TypeSafeProviderSection),
-    Noop,
 }
 
 impl LlmProviderProfileSection {
-    pub fn kind(&self) -> LlmProviderKind {
-        match self {
-            LlmProviderProfileSection::OpenAi(_) => LlmProviderKind::OpenAi,
-            LlmProviderProfileSection::Anthropic(_) => LlmProviderKind::Anthropic,
-            LlmProviderProfileSection::Gemini(_) => LlmProviderKind::Gemini,
-            LlmProviderProfileSection::TypeSafe(_) => LlmProviderKind::TypeSafe,
-            LlmProviderProfileSection::Noop => LlmProviderKind::Noop,
-        }
-    }
-
     pub fn as_ref(&self) -> LlmProviderProfileRef<'_> {
         match self {
             LlmProviderProfileSection::OpenAi(provider) => LlmProviderProfileRef::OpenAi(provider),
@@ -345,48 +310,6 @@ impl LlmProviderProfileSection {
                 LlmProviderProfileRef::Anthropic(provider)
             }
             LlmProviderProfileSection::Gemini(provider) => LlmProviderProfileRef::Gemini(provider),
-            LlmProviderProfileSection::TypeSafe(provider) => {
-                LlmProviderProfileRef::TypeSafe(provider)
-            }
-            LlmProviderProfileSection::Noop => LlmProviderProfileRef::Noop,
-        }
-    }
-}
-
-impl LlmProviderProfileRef<'_> {
-    pub fn kind(self) -> LlmProviderKind {
-        match self {
-            LlmProviderProfileRef::OpenAi(_) => LlmProviderKind::OpenAi,
-            LlmProviderProfileRef::Anthropic(_) => LlmProviderKind::Anthropic,
-            LlmProviderProfileRef::Gemini(_) => LlmProviderKind::Gemini,
-            LlmProviderProfileRef::TypeSafe(_) => LlmProviderKind::TypeSafe,
-            LlmProviderProfileRef::Noop => LlmProviderKind::Noop,
-        }
-    }
-}
-
-fn default_llm_provider_profiles() -> BTreeMap<String, LlmProviderProfileSection> {
-    BTreeMap::from([
-        (
-            "openai".to_string(),
-            LlmProviderProfileSection::OpenAi(OpenAiProviderSection::default()),
-        ),
-        (
-            "anthropic".to_string(),
-            LlmProviderProfileSection::Anthropic(AnthropicProviderSection::default()),
-        ),
-        (
-            "gemini".to_string(),
-            LlmProviderProfileSection::Gemini(GeminiProviderSection::default()),
-        ),
-        ("noop".to_string(), LlmProviderProfileSection::Noop),
-    ])
-}
-
-impl ProvidersSection {
-    fn ensure_default_llm_provider_profiles(&mut self) {
-        for (id, provider) in default_llm_provider_profiles() {
-            self.llm.entry(id).or_insert(provider);
         }
     }
 }
@@ -443,13 +366,13 @@ fn default_home_assistant_timeout() -> u64 {
     10
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct OpenAiProviderSection {
-    #[serde(default)]
-    pub api_key: String,
-    #[serde(default = "default_openai_base_url")]
+    pub credential_env: String,
     pub base_url: String,
     #[serde(default)]
+    #[schema(inline)]
     pub api_family: OpenAiApiFamily,
     #[serde(default)]
     pub health_probe_enabled: bool,
@@ -458,7 +381,7 @@ pub struct OpenAiProviderSection {
 impl Default for OpenAiProviderSection {
     fn default() -> Self {
         Self {
-            api_key: String::new(),
+            credential_env: String::new(),
             base_url: default_openai_base_url(),
             api_family: OpenAiApiFamily::default(),
             health_probe_enabled: false,
@@ -466,7 +389,7 @@ impl Default for OpenAiProviderSection {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenAiApiFamily {
     ChatCompletions,
@@ -483,11 +406,10 @@ fn default_openai_base_url() -> String {
     "https://api.openai.com/v1".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AnthropicProviderSection {
-    #[serde(default)]
-    pub api_key: String,
-    #[serde(default = "default_anthropic_base_url")]
+    pub credential_env: String,
     pub base_url: String,
     #[serde(default = "default_anthropic_version")]
     pub version: String,
@@ -498,7 +420,7 @@ pub struct AnthropicProviderSection {
 impl Default for AnthropicProviderSection {
     fn default() -> Self {
         Self {
-            api_key: String::new(),
+            credential_env: String::new(),
             base_url: default_anthropic_base_url(),
             version: default_anthropic_version(),
             health_probe_enabled: false,
@@ -514,11 +436,10 @@ fn default_anthropic_version() -> String {
     "2023-06-01".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GeminiProviderSection {
-    #[serde(default)]
-    pub api_key: String,
-    #[serde(default = "default_gemini_base_url")]
+    pub credential_env: String,
     pub base_url: String,
     #[serde(default)]
     pub health_probe_enabled: bool,
@@ -527,7 +448,7 @@ pub struct GeminiProviderSection {
 impl Default for GeminiProviderSection {
     fn default() -> Self {
         Self {
-            api_key: String::new(),
+            credential_env: String::new(),
             base_url: default_gemini_base_url(),
             health_probe_enabled: false,
         }
@@ -538,46 +459,6 @@ fn default_gemini_base_url() -> String {
     "https://generativelanguage.googleapis.com/v1beta".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TypeSafeProviderSection {
-    #[serde(default)]
-    pub api_key: String,
-    #[serde(default = "default_typesafe_key_env")]
-    pub api_key_env: String,
-    #[serde(default = "default_typesafe_base_url")]
-    pub base_url: String,
-}
-
-impl Default for TypeSafeProviderSection {
-    fn default() -> Self {
-        Self {
-            api_key: String::new(),
-            base_url: default_typesafe_base_url(),
-            api_key_env: default_typesafe_key_env(),
-        }
-    }
-}
-
-impl TypeSafeProviderSection {
-    /// Resolve only for client construction; environment secrets never become desired settings.
-    pub fn resolved_api_key(&self) -> String {
-        if self.api_key.trim().is_empty() {
-            std::env::var(&self.api_key_env).unwrap_or_default()
-        } else {
-            self.api_key.clone()
-        }
-    }
-}
-
-fn default_typesafe_key_env() -> String {
-    "TYPESAFE_API_KEY".to_string()
-}
-
-fn default_typesafe_base_url() -> String {
-    "https://api.typesafe.ai/v1/systemone".to_string()
-}
-
 fn default_llm_max_tokens() -> u32 {
     1024
 }
@@ -586,9 +467,11 @@ fn default_llm_temperature() -> f32 {
     0.7
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LlmRequestOptionsSection {
     #[serde(default = "default_llm_max_tokens")]
+    #[schema(minimum = 1, maximum = 65536)]
     pub max_output_tokens: u32,
     #[serde(default = "default_llm_temperature")]
     pub temperature: f32,
@@ -627,7 +510,8 @@ impl Default for LlmRequestOptionsSection {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WhisperCppProviderSection {
     #[serde(default = "default_whisper_cpp_endpoint")]
     pub endpoint: String,
@@ -655,7 +539,8 @@ fn default_whisper_cpp_model() -> String {
     "large-v3".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GptSovitsProviderSection {
     #[serde(default = "default_gpt_sovits_endpoint")]
     pub endpoint: String,
@@ -749,11 +634,10 @@ fn default_gpt_sovits_max_pitch_shift_semitones() -> f32 {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PoliciesSection {
     #[serde(default)]
     pub duplex: DuplexPolicySection,
-    #[serde(default)]
-    pub routing: RoutingPolicySection,
     #[serde(default)]
     pub affect: AffectPolicySection,
     #[serde(default)]
@@ -777,7 +661,10 @@ pub struct PoliciesSection {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DuplexPolicySection {
+    #[serde(default)]
+    pub conversational: bool,
     /// Allow speech to pause or replace an unfinished ordinary voice reply.
     #[serde(default)]
     pub barge_in_enabled: bool,
@@ -791,6 +678,7 @@ impl Default for DuplexPolicySection {
     fn default() -> Self {
         Self {
             barge_in_enabled: false,
+            conversational: false,
             hold_budget_ms: default_duplex_hold_budget_ms(),
         }
     }
@@ -1009,6 +897,7 @@ impl Default for AffectPolicySection {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpressionPolicySection {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -1030,8 +919,6 @@ pub struct ExpressionPolicySection {
     pub external_plugin_timeout_ms: u64,
     #[serde(default)]
     pub night_mode_minimal_expression: bool,
-    #[serde(default)]
-    pub sentence_llm: SentenceExpressionLlmPolicySection,
 }
 
 impl Default for ExpressionPolicySection {
@@ -1047,60 +934,15 @@ impl Default for ExpressionPolicySection {
             allowed_motion_actions: default_expression_allowed_motion_actions(),
             external_plugin_timeout_ms: default_expression_external_plugin_timeout_ms(),
             night_mode_minimal_expression: false,
-            sentence_llm: SentenceExpressionLlmPolicySection::default(),
         }
     }
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct SentenceExpressionLlmPolicySection {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_sentence_expression_timeout_ms")]
-    pub timeout_ms: u64,
-    #[serde(default = "default_sentence_expression_min_confidence")]
-    pub min_confidence: f32,
-    #[serde(default = "default_true")]
-    pub cache_enabled: bool,
-}
-
-impl Default for SentenceExpressionLlmPolicySection {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            timeout_ms: default_sentence_expression_timeout_ms(),
-            min_confidence: default_sentence_expression_min_confidence(),
-            cache_enabled: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct RoutingPolicySection {
-    #[serde(default = "default_router_timeout")]
-    pub timeout_sec: u64,
-    #[serde(default = "default_true")]
-    pub minor_llm_enabled: bool,
-    #[serde(default = "default_true")]
-    pub major_llm_enabled: bool,
-}
-
-impl Default for RoutingPolicySection {
-    fn default() -> Self {
-        Self {
-            timeout_sec: default_router_timeout(),
-            minor_llm_enabled: true,
-            major_llm_enabled: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfilesSection {
     #[serde(default = "default_voice_profile_id")]
     pub default_voice: String,
-    #[serde(default = "default_llm_profiles")]
-    pub llm: BTreeMap<String, LlmProfileSection>,
     #[serde(default)]
     pub voice: BTreeMap<String, VoiceProfileSection>,
     #[serde(default)]
@@ -1111,25 +953,9 @@ impl Default for ProfilesSection {
     fn default() -> Self {
         Self {
             default_voice: default_voice_profile_id(),
-            llm: default_llm_profiles(),
             voice: BTreeMap::new(),
             expression_styles: default_expression_styles(),
         }
-    }
-}
-
-impl ProfilesSection {
-    pub fn default_voice_profile(&self) -> VoiceProfileSection {
-        self.voice
-            .get(&self.default_voice)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    pub fn llm_profile(&self, id: &str) -> anyhow::Result<&LlmProfileSection> {
-        self.llm
-            .get(id)
-            .ok_or_else(|| anyhow::anyhow!("LLM profile '{id}' is not configured"))
     }
 }
 
@@ -1137,12 +963,11 @@ fn default_voice_profile_id() -> String {
     "default".to_string()
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmProfileKind {
     Chat,
     Embedding,
-    Decision,
 }
 
 impl Default for LlmProfileKind {
@@ -1151,72 +976,29 @@ impl Default for LlmProfileKind {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LlmProfileSection {
+    #[serde(default = "default_combinations")]
+    pub combinations: Vec<String>,
     pub provider: String,
     pub model: String,
     #[serde(default)]
     pub kind: LlmProfileKind,
     #[serde(default)]
     pub dimensions: Option<usize>,
-    #[serde(flatten)]
+    #[serde(default)]
     pub request: LlmRequestOptionsSection,
     #[serde(default)]
     pub provider_specific: BTreeMap<String, serde_json::Value>,
 }
 
-impl LlmProfileSection {
-    pub fn expected_decision_model(&self) -> anyhow::Result<&str> {
-        self.provider_specific
-            .get("expected_model")
-            .map(|value| {
-                value
-                    .as_str()
-                    .context("decision expected_model must be a string")
-            })
-            .unwrap_or(Ok(self.model.as_str()))
-    }
-}
-
-fn default_llm_profiles() -> BTreeMap<String, LlmProfileSection> {
-    BTreeMap::from([
-        (
-            "minor".to_string(),
-            LlmProfileSection {
-                provider: "gemini".to_string(),
-                model: "gemini-2.5-flash".to_string(),
-                kind: LlmProfileKind::Chat,
-                dimensions: None,
-                request: LlmRequestOptionsSection::default(),
-                provider_specific: BTreeMap::new(),
-            },
-        ),
-        (
-            "major".to_string(),
-            LlmProfileSection {
-                provider: "openai".to_string(),
-                model: "gpt-4o-mini".to_string(),
-                kind: LlmProfileKind::Chat,
-                dimensions: None,
-                request: LlmRequestOptionsSection::default(),
-                provider_specific: BTreeMap::new(),
-            },
-        ),
-        (
-            "embedding".to_string(),
-            LlmProfileSection {
-                provider: "openai".to_string(),
-                model: "text-embedding-3-small".to_string(),
-                kind: LlmProfileKind::Embedding,
-                dimensions: Some(1536),
-                request: LlmRequestOptionsSection::default(),
-                provider_specific: BTreeMap::new(),
-            },
-        ),
-    ])
+fn default_combinations() -> Vec<String> {
+    strings(&["text", "text_stream", "text_tools"])
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VoiceProfileSection {
     /// Provider that owns `provider_specific` interpretation.
     #[serde(default = "default_gpt_sovits_provider")]
@@ -1241,6 +1023,7 @@ pub struct VoiceProfileSection {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpressionStyleSection {
     #[serde(default)]
     pub voice_profile: Option<String>,
@@ -1468,9 +1251,6 @@ impl Default for CachePolicyResourceSection {
     }
 }
 
-fn default_router_timeout() -> u64 {
-    5
-}
 fn default_regulation_max_negative_expression() -> f32 {
     0.15
 }
@@ -1639,12 +1419,6 @@ fn default_expression_allowed_motion_actions() -> Vec<String> {
 fn default_expression_external_plugin_timeout_ms() -> u64 {
     750
 }
-fn default_sentence_expression_timeout_ms() -> u64 {
-    250
-}
-fn default_sentence_expression_min_confidence() -> f32 {
-    0.65
-}
 fn default_expression_rate() -> f32 {
     1.0
 }
@@ -1760,8 +1534,6 @@ fn default_gpt_sovits_voice_provider_specific() -> BTreeMap<String, serde_json::
     use serde_json::json;
 
     BTreeMap::from([
-        ("gpt_weights_path".to_string(), json!("")),
-        ("sovits_weights_path".to_string(), json!("")),
         ("aux_ref_audio_paths".to_string(), json!([])),
         (
             "prompt_language".to_string(),
@@ -1811,9 +1583,27 @@ fn default_gpt_sovits_voice_provider_specific() -> BTreeMap<String, serde_json::
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ConversationSection {
     pub max_context_messages: usize,
     pub streaming_enabled: bool,
+    pub focus_enabled: bool,
+    pub focus_max_messages: usize,
+    pub focus_idle_reset_seconds: u64,
+}
+
+impl ConversationSection {
+    pub(crate) fn validate_focus(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=64).contains(&self.focus_max_messages),
+            "focus_max_messages must be between 1 and 64"
+        );
+        anyhow::ensure!(
+            (30..=86_400).contains(&self.focus_idle_reset_seconds),
+            "focus_idle_reset_seconds must be between 30 and 86400"
+        );
+        Ok(())
+    }
 }
 
 impl Default for ConversationSection {
@@ -1821,6 +1611,9 @@ impl Default for ConversationSection {
         Self {
             max_context_messages: 20,
             streaming_enabled: true,
+            focus_enabled: true,
+            focus_max_messages: 10,
+            focus_idle_reset_seconds: 600,
         }
     }
 }
@@ -1879,7 +1672,7 @@ impl Default for MemorySection {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryCaptureMode {
     None,
@@ -1922,6 +1715,7 @@ fn default_memory_retrieval_layers() -> Vec<String> {
         "core".to_string(),
         "preference".to_string(),
         "relationship".to_string(),
+        "episodic".to_string(),
     ]
 }
 
@@ -2077,6 +1871,7 @@ fn default_max_concurrent_tasks() -> u32 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolsSection {
     #[serde(default = "default_tool_call_depth")]
     pub max_tool_call_depth: u32,
@@ -2086,10 +1881,6 @@ pub struct ToolsSection {
     pub max_tools_per_turn: usize,
     #[serde(default = "default_tool_candidate_pool_size")]
     pub candidate_pool_size: usize,
-    #[serde(default = "default_true")]
-    pub llm_candidate_filter_enabled: bool,
-    #[serde(default = "default_llm_candidate_filter_threshold")]
-    pub llm_candidate_filter_threshold: usize,
     #[serde(default = "default_allow_plugin_tools")]
     pub allow_plugin_tools: bool,
     #[serde(default = "default_true")]
@@ -2109,8 +1900,6 @@ impl Default for ToolsSection {
             tool_call_timeout_sec: default_tool_timeout(),
             max_tools_per_turn: default_max_tools_per_turn(),
             candidate_pool_size: default_tool_candidate_pool_size(),
-            llm_candidate_filter_enabled: true,
-            llm_candidate_filter_threshold: default_llm_candidate_filter_threshold(),
             allow_plugin_tools: default_allow_plugin_tools(),
             indexed_search_enabled: true,
             indexed_search_min_similarity: default_tool_indexed_search_min_similarity(),
@@ -2132,9 +1921,6 @@ fn default_max_tools_per_turn() -> usize {
 fn default_tool_candidate_pool_size() -> usize {
     24
 }
-fn default_llm_candidate_filter_threshold() -> usize {
-    12
-}
 fn default_allow_plugin_tools() -> bool {
     true
 }
@@ -2143,14 +1929,6 @@ fn default_tool_indexed_search_min_similarity() -> f32 {
 }
 
 impl ServerConfig {
-    pub fn llm_provider_profile(&self, id: &str) -> anyhow::Result<LlmProviderProfileRef<'_>> {
-        if let Some(provider) = self.providers.llm.get(id) {
-            return Ok(provider.as_ref());
-        }
-
-        anyhow::bail!("LLM provider profile '{id}' is not configured")
-    }
-
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         publication::recover(path)?;
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -2162,13 +1940,13 @@ impl ServerConfig {
     /// accompany it, without changing the current configuration on disk.
     pub(crate) fn load_candidate(path: &Path, content: &str) -> anyhow::Result<Self> {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let content = merge_config_fragments(&canonical, toml::from_str(content)?)?;
+        let content = merge_config_fragments(&canonical, parse_toml(content)?)?;
         Self::from_merged_content(&canonical, &content)
     }
 
     fn from_merged_content(path: &Path, content: &str) -> anyhow::Result<Self> {
         let config_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let mut config: ServerConfig = toml::from_str(&content)?;
+        let mut config: ServerConfig = parse_toml(content)?;
         for channel in &config.channels {
             if let ChannelConfig::Embedded {
                 approved_animations,
@@ -2179,7 +1957,7 @@ impl ServerConfig {
             }
         }
         config.config_dir = config_dir;
-        config.providers.ensure_default_llm_provider_profiles();
+        config.config_path = path.to_path_buf();
 
         // Environment variable overrides for sensitive fields
         if let Ok(url) = std::env::var("DATABASE_URL") {
@@ -2188,31 +1966,8 @@ impl ServerConfig {
         if let Ok(secret) = std::env::var("ALIA_JWT_SECRET") {
             config.auth.jwt_secret = secret;
         }
-        if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-            if let Some(LlmProviderProfileSection::OpenAi(provider)) =
-                config.providers.llm.get_mut("openai")
-                && provider.api_key.trim().is_empty()
-            {
-                provider.api_key = key;
-            }
-        }
-        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-            if let Some(LlmProviderProfileSection::Anthropic(provider)) =
-                config.providers.llm.get_mut("anthropic")
-                && provider.api_key.trim().is_empty()
-            {
-                provider.api_key = key;
-            }
-        }
-        if let Ok(key) = std::env::var("GEMINI_API_KEY") {
-            if let Some(LlmProviderProfileSection::Gemini(provider)) =
-                config.providers.llm.get_mut("gemini")
-                && provider.api_key.trim().is_empty()
-            {
-                provider.api_key = key;
-            }
-        }
-        config.validate_routing_profile()?;
+        config.policies.conversation.validate_focus()?;
+        config.validate_deployment()?;
         if config.auth.server_keypair_path.is_relative() {
             config.auth.server_keypair_path =
                 config.config_dir.join(&config.auth.server_keypair_path);
@@ -2221,191 +1976,37 @@ impl ServerConfig {
         Ok(config)
     }
 
-    /// Resolve configured LLM roles without initializing adapters or making
-    /// network requests. `noop` and absent optional roles match the factories.
-    pub(crate) fn validate_llm_roles(&self) -> anyhow::Result<()> {
-        let roles = &self.llm.roles;
-        for (role, id, kind) in [
-            ("minor", Some(roles.minor.as_str()), LlmProfileKind::Chat),
-            ("major", Some(roles.major.as_str()), LlmProfileKind::Chat),
-            (
-                "default",
-                Some(roles.default.as_str()),
-                LlmProfileKind::Chat,
-            ),
-            (
-                "memory_capture",
-                roles.memory_capture.as_deref(),
-                LlmProfileKind::Chat,
-            ),
-            (
-                "sentence_expression",
-                roles.sentence_expression.as_deref(),
-                LlmProfileKind::Chat,
-            ),
-            (
-                "embedding",
-                Some(roles.embedding.as_str()),
-                LlmProfileKind::Embedding,
-            ),
-        ] {
-            let Some(id) = id.filter(|id| *id != "noop") else {
-                continue;
-            };
-            let profile = self
-                .profiles
-                .llm_profile(id)
-                .with_context(|| format!("LLM role '{role}'"))?;
+    pub fn validate_deployment(&self) -> anyhow::Result<()> {
+        self.deployment.validate()?;
+        if self.deployment.tts.is_some() {
             anyhow::ensure!(
-                profile.kind == kind,
-                "LLM role '{role}' requires a {kind:?} profile, but '{id}' is {:?}",
-                profile.kind
+                self.profiles
+                    .voice
+                    .contains_key(&self.profiles.default_voice),
+                "profiles.default_voice must reference a declared voice when deployment.tts is enabled"
             );
-            let provider = self
-                .llm_provider_profile(&profile.provider)
-                .with_context(|| format!("LLM role '{role}', profile '{id}'"))?;
-            anyhow::ensure!(
-                provider.kind() != LlmProviderKind::TypeSafe,
-                "LLM role '{role}' cannot use the TypeSafe decision provider"
-            );
-            anyhow::ensure!(
-                kind != LlmProfileKind::Embedding
-                    || matches!(
-                        provider.kind(),
-                        LlmProviderKind::OpenAi | LlmProviderKind::Noop
-                    ),
-                "LLM role 'embedding', profile '{id}' requires an OpenAI or noop provider"
-            );
-        }
-        self.validate_routing_profile()
-    }
-
-    /// Routing uses a separate protocol; a valid chat profile is not a decision profile.
-    pub fn validate_routing_profile(&self) -> anyhow::Result<()> {
-        for (id, profile) in self
-            .profiles
-            .llm
-            .iter()
-            .filter(|(_, p)| p.kind == LlmProfileKind::Decision)
-        {
-            anyhow::ensure!(
-                id != "legacy",
-                "'legacy' is reserved for the existing router"
-            );
-            let LlmProviderProfileRef::TypeSafe(provider) =
-                self.llm_provider_profile(&profile.provider)?
-            else {
-                anyhow::bail!("decision profile requires a TypeSafe provider");
-            };
-            validate_jev_identity(&profile.model, profile.expected_decision_model()?)?;
-            validate_typesafe_endpoint(&provider.base_url)?;
-            anyhow::ensure!(
-                valid_credential_env(&provider.api_key_env),
-                "invalid decision API key environment variable name"
-            );
-        }
-        let id = &self.llm.roles.routing;
-        if id == "legacy" {
-            return Ok(());
-        }
-        anyhow::ensure!(
-            !id.trim().is_empty(),
-            "routing profile must be an ID or 'legacy'"
-        );
-        let profile = self.profiles.llm_profile(id)?;
-        anyhow::ensure!(
-            profile.kind == LlmProfileKind::Decision,
-            "routing requires a decision profile"
-        );
-        Ok(())
-    }
-
-    pub fn is_routing_setting(&self, key: &str) -> bool {
-        key == "core.llm.roles.routing"
-            || self.profiles.llm.iter().any(|(id, profile)| {
-                profile.kind == LlmProfileKind::Decision
-                    && key.starts_with(&format!("core.profiles.llm.{id}."))
-            })
-            || self.providers.llm.iter().any(|(id, provider)| {
-                matches!(provider, LlmProviderProfileSection::TypeSafe(_))
-                    && key.starts_with(&format!("core.providers.llm.{id}."))
-            })
-    }
-
-    /// Project only routing settings; reject the complete update before changing configuration.
-    pub fn apply_routing_settings(
-        &mut self,
-        values: &BTreeMap<String, serde_json::Value>,
-    ) -> anyhow::Result<()> {
-        let mut next = self.clone();
-        for (key, value) in values
-            .iter()
-            .filter(|(key, _)| self.is_routing_setting(key))
-        {
-            let value = value
-                .as_str()
-                .with_context(|| format!("{key} must be a string"))?;
-            if key == "core.llm.roles.routing" {
-                next.llm.roles.routing = value.to_owned();
-                continue;
-            }
-            for (id, profile) in next
-                .profiles
-                .llm
-                .iter_mut()
-                .filter(|(_, p)| p.kind == LlmProfileKind::Decision)
-            {
-                let prefix = format!("core.profiles.llm.{id}.");
-                let Some(field) = key.strip_prefix(&prefix) else {
-                    continue;
-                };
-                match field {
-                    "kind" => anyhow::ensure!(
-                        value == "decision",
-                        "routing profile kind must remain decision"
-                    ),
-                    "provider" => profile.provider = value.to_owned(),
-                    "model" => profile.model = value.to_owned(),
-                    "provider_specific.expected_model" => {
-                        profile.provider_specific.insert(
-                            "expected_model".into(),
-                            serde_json::Value::String(value.to_owned()),
-                        );
-                    }
-                    _ => anyhow::bail!("unsupported decision profile setting"),
-                }
-            }
-            for (id, provider) in &mut next.providers.llm {
-                let LlmProviderProfileSection::TypeSafe(provider) = provider else {
-                    continue;
-                };
-                let prefix = format!("core.providers.llm.{id}.");
-                let Some(field) = key.strip_prefix(&prefix) else {
-                    continue;
-                };
-                match field {
-                    "type" => anyhow::ensure!(
-                        value == "typesafe",
-                        "decision provider type must remain typesafe"
-                    ),
-                    "base_url" => {
-                        validate_typesafe_endpoint(value)?;
-                        provider.base_url = value.to_owned();
-                    }
-                    "api_key" => provider.api_key = value.to_owned(),
-                    "api_key_env" => {
-                        anyhow::ensure!(
-                            valid_credential_env(value),
-                            "invalid decision API key environment variable name"
-                        );
-                        provider.api_key_env = value.to_owned();
-                    }
-                    _ => anyhow::bail!("unsupported TypeSafe provider setting"),
+            for (id, style) in &self.profiles.expression_styles {
+                if let Some(voice) = &style.voice_profile {
+                    anyhow::ensure!(
+                        self.profiles.voice.contains_key(voice),
+                        "profiles.expression_styles.{id}.voice_profile references a missing voice"
+                    );
                 }
             }
         }
-        next.validate_routing_profile()?;
-        *self = next;
+        let voice_parameters = default_gpt_sovits_voice_provider_specific();
+        for (id, voice) in &self.profiles.voice {
+            anyhow::ensure!(
+                voice.provider == "gpt_sovits",
+                "profiles.voice.{id}.provider is unsupported"
+            );
+            for key in voice.provider_specific.keys() {
+                anyhow::ensure!(
+                    voice_parameters.contains_key(key),
+                    "profiles.voice.{id}.provider_specific.{key} is unsupported"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2453,66 +2054,6 @@ impl ServerConfig {
     }
 }
 
-fn valid_credential_env(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn fixed_version(version: &str, fields: usize) -> bool {
-    let parts: Vec<_> = version.split('.').collect();
-    parts.len() == fields
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && part.bytes().all(|b| b.is_ascii_digit())
-                && (*part == "0" || !part.starts_with('0'))
-                && part.parse::<u32>().is_ok()
-        })
-}
-
-pub(crate) fn validate_jev_identity(model: &str, expected: &str) -> anyhow::Result<()> {
-    let official = model
-        .strip_prefix("jev-")
-        .is_some_and(|version| fixed_version(version, 3))
-        && expected == model;
-    let openrouter = expected
-        .strip_prefix("typesafe/jev-")
-        .and_then(|version| version.rsplit_once('-'))
-        .is_some_and(|(version, date)| {
-            fixed_version(version, 2)
-                && date.len() == 8
-                && date.bytes().all(|b| b.is_ascii_digit())
-                && chrono::NaiveDate::parse_from_str(date, "%Y%m%d").is_ok()
-                && (model == expected || model == format!("typesafe/jev-{version}"))
-        });
-    anyhow::ensure!(
-        official || openrouter,
-        "decision model must pin jev-X.Y.Z or an exact typesafe/jev-X.Y-YYYYMMDD response identity"
-    );
-    Ok(())
-}
-
-fn validate_typesafe_endpoint(endpoint: &str) -> anyhow::Result<()> {
-    let url = rig_reqwest::reqwest::Url::parse(endpoint).context("invalid TypeSafe endpoint")?;
-    let loopback = url.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
-    anyhow::ensure!(
-        (url.scheme() == "https" || (url.scheme() == "http" && loopback))
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "TypeSafe endpoint requires HTTPS or loopback HTTP, without credentials, query or fragment"
-    );
-    Ok(())
-}
-
 pub fn load_config_with_fragments(path: &Path) -> anyhow::Result<String> {
     merge_config_fragments(path, read_toml_value(path)?)
 }
@@ -2520,17 +2061,46 @@ pub fn load_config_with_fragments(path: &Path) -> anyhow::Result<String> {
 fn merge_config_fragments(path: &Path, mut content: toml::Value) -> anyhow::Result<String> {
     for fragment in config_fragments(path)? {
         let fragment_value = read_toml_value(&fragment)?;
+        anyhow::ensure!(
+            fragment_value.get("deployment").is_none(),
+            "deployment must be defined only in the base file, found in {}",
+            fragment.display()
+        );
         merge_toml_values(&mut content, fragment_value);
     }
     toml::to_string(&content).context("failed to serialize merged server config")
 }
 
+// A parser's display string includes the entire offending line, which can
+// contain an accidentally pasted credential. Report the key and location only.
+fn parse_toml<T: serde::de::DeserializeOwned>(content: &str) -> anyhow::Result<T> {
+    toml::from_str(content).map_err(|error| {
+        let offset = error.span().map_or(0, |span| span.start);
+        let preceding = content.get(..offset).unwrap_or_default();
+        let line = preceding.bytes().filter(|&b| b == b'\n').count() + 1;
+        let section = preceding
+            .lines()
+            .rev()
+            .find_map(|item| item.trim().strip_prefix('[')?.strip_suffix(']'))
+            .unwrap_or("config");
+        let detail = error.message();
+        let field = ["unknown field ", "missing field ", "duplicate field "]
+            .iter()
+            .find_map(|prefix| detail.strip_prefix(prefix).map(|rest| (prefix, rest)))
+            .and_then(|(kind, rest)| {
+                rest.strip_prefix('`')?
+                    .split_once('`')
+                    .map(|(key, _)| format!("{kind}{key}"))
+            })
+            .unwrap_or_else(|| "invalid TOML or field type".into());
+        anyhow::anyhow!("{section} at line {line}: {field}")
+    })
+}
+
 fn read_toml_value(path: &Path) -> anyhow::Result<toml::Value> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read config file {}", path.display()))?;
-    content
-        .parse::<toml::Value>()
-        .with_context(|| format!("failed to parse config file {}", path.display()))
+    parse_toml(&content).with_context(|| format!("failed to parse config file {}", path.display()))
 }
 
 pub(crate) fn merge_toml_values(base: &mut toml::Value, overlay: toml::Value) {

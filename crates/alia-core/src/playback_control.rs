@@ -402,6 +402,9 @@ impl PlaybackControlState {
                 if h.reason == HoldReason::ExplicitWait && a.kind != ResumeKind::ExplicitContinue {
                     return Err(ExplicitContinueRequired);
                 }
+                if h.reason == HoldReason::ExplicitWait && a.through_sequence <= h.through {
+                    return Err(StaleEvidence);
+                }
                 if !quiescent {
                     return Err(NativeWritePending);
                 }
@@ -517,6 +520,16 @@ mod tests {
                 let mut continued = resume(&p, ResumeKind::ExplicitContinue);
                 continued.sequence = 3;
                 assert_eq!(
+                    s.apply(&continued, 10, true).outcome,
+                    CommandOutcome::Rejected(ControlRejection::StaleEvidence)
+                );
+                s.observe_capture(8, true, 11).unwrap();
+                continued = resume(&p, ResumeKind::ExplicitContinue);
+                continued.sequence = 4;
+                if let ControlAction::Resume { authorization } = &mut continued.action {
+                    authorization.through_sequence = 8;
+                }
+                assert_eq!(
                     s.apply(&continued, 11, true).snapshot.phase,
                     ControlPhase::Running
                 );
@@ -613,6 +626,10 @@ mod tests {
         );
         let mut r = resume(&p, ResumeKind::ExplicitContinue);
         r.sequence = 4;
+        s.observe_capture(8, true, 2101).unwrap();
+        if let ControlAction::Resume { authorization } = &mut r.action {
+            authorization.through_sequence = 8;
+        }
         assert_eq!(
             s.apply(&r, 2200, true).snapshot.phase,
             ControlPhase::Running
@@ -745,13 +762,15 @@ mod tests {
         );
         continued.command_id = Uuid::new_v4();
         continued.sequence = 5;
+        s.observe_capture(10, true, 71).unwrap();
         if let ControlAction::Resume { authorization } = &mut continued.action {
             authorization.kind = ResumeKind::ExplicitContinue;
+            authorization.through_sequence = 10;
         }
         let current = s.apply(&continued, 80, true);
         assert_eq!(current.snapshot.phase, ControlPhase::Running);
         assert_eq!(current.snapshot.local_capture_hold, None);
-        s.validate_initiative_start(Some(9), Some(9)).unwrap();
+        s.validate_initiative_start(Some(10), Some(10)).unwrap();
         assert_eq!(current.snapshot.scope, p.scope);
     }
 

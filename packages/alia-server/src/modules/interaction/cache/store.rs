@@ -180,7 +180,7 @@ async fn current_version(
         Err(error) => return Err(error),
     }
     tx.query_one(stmt(&format!(
-        "{SNAPSHOT} WHERE c.id=$1 AND c.revision=$2 AND c.context_id=$3 AND c.user_id=$4 AND c.scope=$5 AND c.query_hash=$6 AND c.content_digest=$7 AND c.origin_response_id=$8 AND c.expires_at>clock_timestamp() {lock}"
+        "{SNAPSHOT} WHERE c.id=$1 AND c.persona_scope=conversation_persona_scope($4) AND c.revision=$2 AND c.context_id=$3 AND c.user_id=$4 AND c.scope=$5 AND c.query_hash=$6 AND c.content_digest=$7 AND c.origin_response_id=$8 AND c.expires_at>clock_timestamp() {lock}"
     ), vec![
         expected.version.cache_id.into(), expected.version.revision.into(),
         expected.version.context_id.into(), expected.owner_id.into(),
@@ -274,7 +274,7 @@ impl CacheStore for CacheService {
             let policy = owner_gate(&tx, owner, ContextUse::CacheReuse).await?;
             if !policy.policy.cache_exact_enabled { return Ok(None); }
             let old = tx.query_one(stmt(&format!(
-                "{SNAPSHOT} WHERE c.user_id=$1 AND c.scope=$2 AND c.query_hash=$3 AND c.query_text=$4 AND c.status='active' AND c.expires_at>clock_timestamp()"
+                "{SNAPSHOT} WHERE c.user_id=$1 AND c.persona_scope=conversation_persona_scope($1) AND c.scope=$2 AND c.query_hash=$3 AND c.query_text=$4 AND c.status='active' AND c.expires_at>clock_timestamp()"
             ),vec![owner.into(),scope.into(),embedding_text_digest(query).into(),query.into()]))
                 .await?.map(snapshot).transpose()?;
             let Some(old) = old else { return Ok(None); };
@@ -320,7 +320,7 @@ impl CacheStore for CacheService {
                 "cache content or source differs from its committed response");
             let hash = embedding_text_digest(&entry.query_text);
             let existing = tx.query_one(stmt(&format!(
-                "{SNAPSHOT} WHERE c.user_id=$1 AND c.scope=$2 AND c.query_hash=$3 FOR UPDATE"
+                "{SNAPSHOT} WHERE c.user_id=$1 AND c.persona_scope=conversation_persona_scope($1) AND c.scope=$2 AND c.query_hash=$3 FOR UPDATE"
             ),vec![entry.context.owner_id.into(),entry.scope.clone().into(),hash.clone().into()]))
                 .await?.map(snapshot).transpose()?;
             if let Some(old) = &existing {
@@ -348,7 +348,7 @@ impl CacheStore for CacheService {
             metadata["status"]=json!("pending_insights_review");
             metadata["safe_direct_return"]=json!(false);
             let row = tx.query_one(stmt(
-                "INSERT INTO llm_cache(id,user_id,scope,query_hash,query_text,response_text,metadata,revision,context_id,origin_response_id,status,content_digest,hit_count,created_at,updated_at,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,1,$8,$9,'pending_insights_review',$10,0,clock_timestamp(),clock_timestamp(),LEAST(clock_timestamp()+($11::bigint*interval '1 second'),$12::timestamptz)) ON CONFLICT(user_id,scope,query_hash) DO UPDATE SET response_text=EXCLUDED.response_text,metadata=EXCLUDED.metadata,revision=llm_cache.revision+1,context_id=EXCLUDED.context_id,origin_response_id=EXCLUDED.origin_response_id,status=EXCLUDED.status,content_digest=EXCLUDED.content_digest,hit_count=0,updated_at=clock_timestamp(),expires_at=EXCLUDED.expires_at RETURNING id",
+                "INSERT INTO llm_cache(id,user_id,scope,query_hash,query_text,response_text,metadata,revision,context_id,origin_response_id,status,content_digest,hit_count,created_at,updated_at,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,1,$8,$9,'pending_insights_review',$10,0,clock_timestamp(),clock_timestamp(),LEAST(clock_timestamp()+($11::bigint*interval '1 second'),$12::timestamptz)) ON CONFLICT(user_id,persona_scope,scope,query_hash) DO UPDATE SET response_text=EXCLUDED.response_text,metadata=EXCLUDED.metadata,revision=llm_cache.revision+1,context_id=EXCLUDED.context_id,origin_response_id=EXCLUDED.origin_response_id,status=EXCLUDED.status,content_digest=EXCLUDED.content_digest,hit_count=0,updated_at=clock_timestamp(),expires_at=EXCLUDED.expires_at RETURNING id",
                 vec![Uuid::new_v4().into(),entry.context.owner_id.into(),entry.scope.into(),hash.into(),
                     entry.query_text.into(),entry.response_text.into(),metadata.into(),
                     entry.context.context_id.into(),entry.origin_response_id.into(),digest.into(),
@@ -385,7 +385,7 @@ impl CacheStore for CacheService {
             // Materializing the exact profile partition prevents evaluating a
             // distance operator against another profile's vector dimensions.
             let rows = tx.query_all(stmt(
-                "WITH matching AS MATERIALIZED (SELECT c.id,e.embedding FROM llm_cache c JOIN llm_cache_embeddings e ON e.cache_id=c.id AND e.cache_revision=c.revision AND e.context_id=c.context_id AND e.query_digest=c.query_hash JOIN embedding_profiles p ON p.id=e.profile_id WHERE c.user_id=$1 AND c.scope=$2 AND c.status='active' AND c.expires_at>clock_timestamp() AND e.profile_id=$3 AND e.dimensions=$4 AND p.request_descriptor=$5) SELECT id,(1.0-(embedding <=> $6::vector))::real AS similarity FROM matching ORDER BY embedding <=> $6::vector,id LIMIT $7",
+                "WITH matching AS MATERIALIZED (SELECT c.id,e.embedding FROM llm_cache c JOIN llm_cache_embeddings e ON e.cache_id=c.id AND e.cache_revision=c.revision AND e.context_id=c.context_id AND e.query_digest=c.query_hash JOIN embedding_profiles p ON p.id=e.profile_id WHERE c.user_id=$1 AND c.persona_scope=conversation_persona_scope($1) AND c.scope=$2 AND c.status='active' AND c.expires_at>clock_timestamp() AND e.profile_id=$3 AND e.dimensions=$4 AND p.request_descriptor=$5) SELECT id,(1.0-(embedding <=> $6::vector))::real AS similarity FROM matching ORDER BY embedding <=> $6::vector,id LIMIT $7",
                 vec![owner.into(),scope.into(),profile_id.into(),(profile.dimensions as i32).into(),
                     serde_json::to_value(profile)?.into(),vector_text(query).into(),
                     (limit.min(10) as i64).into()],
@@ -422,7 +422,7 @@ impl CacheStore for CacheService {
             let tx=self.db()?.begin().await?;
             owner_gate(&tx,owner,ContextUse::CacheReview).await?;
             let rows=tx.query_all(stmt(&format!(
-                "{SNAPSHOT} WHERE c.user_id=$1 AND ($2::text IS NULL OR c.scope=$2) AND c.status='pending_insights_review' AND c.expires_at>clock_timestamp() ORDER BY c.created_at,c.id LIMIT $3"
+                "{SNAPSHOT} WHERE c.user_id=$1 AND c.persona_scope=conversation_persona_scope($1) AND ($2::text IS NULL OR c.scope=$2) AND c.status='pending_insights_review' AND c.expires_at>clock_timestamp() ORDER BY c.created_at,c.id LIMIT $3"
             ),vec![owner.into(),scope.map(ToOwned::to_owned).into(),(limit.min(100) as i64).into()])).await?;
             let mut result=Vec::new();
             for row in rows {

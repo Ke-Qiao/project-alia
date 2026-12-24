@@ -1,10 +1,10 @@
-//! One executable catalog entry. Rig owns tool dispatch and presentation;
-//! Alia owns admission, identity and durable execution evidence.
+//! One executable catalog entry. Agent runners translate model
+//! calls and presentation at their boundary; Alia owns tool definitions,
+//! schema admission, identity, and durable execution evidence.
 use std::sync::Arc;
 
-use rig_core::tool::{
-    ContextValue, DynamicTool, IntoToolOutput, Tool, ToolExecutionError, ToolOutput,
-};
+use async_trait::async_trait;
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -130,11 +130,47 @@ fn schema_budget(
 pub const MAX_TOOL_ARGUMENT_BYTES: usize = 256 * 1024;
 pub const MAX_TOOL_SCHEMA_BYTES: usize = 128 * 1024;
 
-/// Provider definition plus host policy. There is only one copy of the schema.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub fn validate_tool_name(name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+        "tool name must use 1..64 portable ASCII characters"
+    );
+    Ok(())
+}
+
+/// Framework-neutral function signature shared across runners and catalogs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+pub struct ToolFunctionDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+impl ToolFunctionDefinition {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: Value,
+    ) -> anyhow::Result<Self> {
+        let name = name.into();
+        validate_tool_name(&name)?;
+        Ok(Self {
+            name,
+            description: description.into(),
+            parameters,
+        })
+    }
+}
+
+/// Function definition plus host policy. There is only one copy of the schema.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct ToolDefinition {
     #[serde(flatten)]
-    pub function: rig_core::completion::ToolDefinition,
+    pub function: ToolFunctionDefinition,
     #[serde(default)]
     pub routing_hints: Vec<String>,
     pub source: String,
@@ -143,7 +179,7 @@ pub struct ToolDefinition {
 }
 
 impl std::ops::Deref for ToolDefinition {
-    type Target = rig_core::completion::ToolDefinition;
+    type Target = ToolFunctionDefinition;
     fn deref(&self) -> &Self::Target {
         &self.function
     }
@@ -163,74 +199,137 @@ impl ToolDefinition {
         source: impl Into<String>,
     ) -> anyhow::Result<Self> {
         Ok(Self {
-            function: rig_core::completion::ToolDefinition::new(
-                rig_core::message::ToolName::new(name)?,
-                description,
-                parameters,
-            ),
+            function: ToolFunctionDefinition::new(name, description, parameters)?,
             routing_hints: Vec::new(),
             source: source.into(),
             require_confirmation: false,
             required_role: None,
         })
     }
-    pub fn to_rig(&self) -> rig_core::completion::ToolDefinition {
-        self.function.clone()
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ToolImageMimeType {
+    #[serde(rename = "image/png")]
+    Png,
+    #[serde(rename = "image/jpeg")]
+    Jpeg,
+    #[serde(rename = "image/gif")]
+    Gif,
+    #[serde(rename = "image/webp")]
+    Webp,
+    #[serde(rename = "image/heic")]
+    Heic,
+    #[serde(rename = "image/heif")]
+    Heif,
+    #[serde(rename = "image/svg+xml")]
+    Svg,
+}
+
+impl ToolImageMimeType {
+    pub fn from_mime_type(mime: &str) -> Option<Self> {
+        match mime.trim().to_ascii_lowercase().as_str() {
+            "image/png" => Some(Self::Png),
+            "image/jpeg" | "image/jpg" => Some(Self::Jpeg),
+            "image/gif" => Some(Self::Gif),
+            "image/webp" => Some(Self::Webp),
+            "image/heic" => Some(Self::Heic),
+            "image/heif" => Some(Self::Heif),
+            "image/svg+xml" => Some(Self::Svg),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Gif => "image/gif",
+            Self::Webp => "image/webp",
+            Self::Heic => "image/heic",
+            Self::Heif => "image/heif",
+            Self::Svg => "image/svg+xml",
+        }
     }
 }
 
-impl ContextValue for ToolContext {
-    const KEY: &'static str = "alia.invocation.v1";
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolContentPart {
+    Text {
+        text: String,
+    },
+    Json {
+        value: Value,
+    },
+    ImageBase64 {
+        data: String,
+        mime_type: ToolImageMimeType,
+    },
 }
-impl ContextValue for ToolResult {
-    const KEY: &'static str = "alia.receipt.v1";
+
+impl ToolContentPart {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+
+    pub fn json(value: Value) -> Self {
+        Self::Json { value }
+    }
+
+    pub fn image_base64(data: impl Into<String>, mime_type: ToolImageMimeType) -> Self {
+        Self::ImageBase64 {
+            data: data.into(),
+            mime_type,
+        }
+    }
+}
+
+/// Host-constructed model-visible tool presentation, distinct from foreign JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPresentation {
+    parts: Vec<ToolContentPart>,
+}
+
+impl ToolPresentation {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            parts: vec![ToolContentPart::text(text)],
+        }
+    }
+
+    pub fn json(value: Value) -> Self {
+        Self {
+            parts: vec![ToolContentPart::json(value)],
+        }
+    }
+
+    pub fn parts(parts: Vec<ToolContentPart>) -> anyhow::Result<Self> {
+        anyhow::ensure!(!parts.is_empty(), "tool presentation cannot be empty");
+        Ok(Self { parts })
+    }
+
+    pub fn as_parts(&self) -> &[ToolContentPart] {
+        &self.parts
+    }
+
+    pub fn into_parts(self) -> Vec<ToolContentPart> {
+        self.parts
+    }
+
+    pub fn as_json(&self) -> Option<&Value> {
+        match self.parts.as_slice() {
+            [ToolContentPart::Json { value }] => Some(value),
+            _ => None,
+        }
+    }
 }
 
 impl ToolResult {
-    /// Host receipt metadata is separate from Rig's model-visible content.
-    pub fn publish(
-        self,
-        context: &mut rig_core::tool::ToolContext,
-    ) -> Result<ToolOutput, ToolExecutionError> {
-        let output = self.to_rig_output();
-        context.insert_result(self).map_err(tool_error)?;
-        Ok(output)
-    }
-
-    pub fn to_rig_output(&self) -> ToolOutput {
+    pub fn model_presentation(&self) -> ToolPresentation {
         self.presentation
             .clone()
-            .unwrap_or_else(|| ToolOutput::json(self.output.clone()))
+            .unwrap_or_else(|| ToolPresentation::json(self.output.clone()))
     }
-
-    /// Call only with the canonical Execution record loaded by the host. Foreign
-    /// tool JSON is never passed here. Preserve status evidence beside rich data.
-    pub fn canonical_presentation(record: &Value) -> Option<ToolOutput> {
-        if record.get("status")?.as_str()? != "succeeded"
-            || record.get("completion")?.get("status")?.as_str()? != "succeeded"
-        {
-            return None;
-        }
-        let receipt: Self =
-            serde_json::from_value(record.get("completion")?.get("receipt")?.clone()).ok()?;
-        if !receipt.success || record.get("model_call_id")?.as_str()? != receipt.call_id {
-            return None;
-        }
-        let rich = receipt.presentation?;
-        let mut evidence = record.clone();
-        // The complete original receipt remains in the ledger. Do not duplicate
-        // images/base64 in the JSON evidence block sent to the model.
-        evidence["completion"]["receipt"]
-            .as_object_mut()?
-            .remove("presentation");
-        let mut content = ToolOutput::json(evidence).into_content();
-        content.extend(rich.into_content());
-        ToolOutput::content(content).ok()
-    }
-}
-
-pub fn tool_error(error: impl std::fmt::Display) -> ToolExecutionError {
-    ToolExecutionError::other(error.to_string())
 }
 
 pub fn parameters<T: schemars::JsonSchema>() -> Value {
@@ -241,6 +340,108 @@ pub fn parameters<T: schemars::JsonSchema>() -> Value {
             .into_root_schema_for::<T>(),
     )
     .expect("schema serializes")
+}
+
+/// Framework-independent typed tool contract for Rust tool implementations.
+#[async_trait]
+pub trait AliaTool: Send + Sync {
+    const NAME: &'static str;
+    type Args: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static;
+
+    fn description(&self) -> String;
+
+    fn parameters(&self) -> Value {
+        parameters::<Self::Args>()
+    }
+
+    /// Read-only check, before admitting any call in the batch. Tools with a
+    /// mutable target must also resolve it again at the actual I/O boundary.
+    async fn check_target(&self, _args: Self::Args, _ctx: &ToolContext) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn call(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<ToolResult>;
+}
+
+// Permits may validate the typed target, never invoke the tool itself.
+type TargetValidator =
+    dyn Fn(ToolContext, Value) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync;
+
+#[derive(Clone)]
+pub(crate) struct TargetCheck(Arc<TargetValidator>);
+
+impl TargetCheck {
+    pub(crate) async fn check(&self, context: &ToolContext, args: &Value) -> anyhow::Result<()> {
+        (self.0)(context.clone(), args.clone()).await
+    }
+}
+
+impl std::fmt::Debug for TargetCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TargetCheck")
+    }
+}
+
+impl PartialEq for TargetCheck {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for TargetCheck {}
+
+type DynamicToolHandler = Arc<
+    dyn Fn(&ToolContext, Value) -> BoxFuture<'static, anyhow::Result<ToolResult>> + Send + Sync,
+>;
+
+/// Framework-independent dynamic tool adapter for WASM, MCP, Embodiment, and test probes.
+pub struct DynamicTool {
+    definition: ToolFunctionDefinition,
+    handler: DynamicToolHandler,
+    target_check: Option<TargetCheck>,
+    liveness: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl DynamicTool {
+    pub fn new<F>(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: Value,
+        handler: F,
+    ) -> anyhow::Result<Self>
+    where
+        F: Fn(&ToolContext, Value) -> BoxFuture<'static, anyhow::Result<ToolResult>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Ok(Self {
+            definition: ToolFunctionDefinition::new(name, description, parameters)?,
+            handler: Arc::new(handler),
+            target_check: None,
+            liveness: None,
+        })
+    }
+
+    pub fn with_liveness(mut self, probe: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.liveness = Some(Arc::new(probe));
+        self
+    }
+
+    pub fn definition(&self) -> ToolFunctionDefinition {
+        self.definition.clone()
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.liveness.as_ref().is_none_or(|probe| probe())
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        context: &ToolContext,
+        arguments: Value,
+    ) -> anyhow::Result<ToolResult> {
+        (self.handler)(context, arguments).await
+    }
 }
 
 pub struct ToolEntry {
@@ -255,36 +456,36 @@ pub struct ToolEntry {
 }
 
 impl ToolEntry {
-    pub fn from_tool<T: Tool + 'static>(
+    pub fn from_tool<T: AliaTool + 'static>(
         tool: T,
         source: impl Into<String>,
         revision: impl Into<String>,
         require_confirmation: bool,
         required_role: Option<String>,
     ) -> anyhow::Result<Arc<Self>> {
-        let definition =
-            ToolDefinition::new(T::NAME, tool.description(), tool.parameters(), source)?;
+        let description = tool.description();
+        let schema = tool.parameters();
         let tool = Arc::new(tool);
-        let dynamic = DynamicTool::new_with_context(
-            definition.name.clone(),
-            definition.description.clone(),
-            definition.parameters.clone(),
-            move |context, args| {
-                let tool = tool.clone();
-                Box::pin(async move {
-                    let args = serde_json::from_value::<T::Args>(args)
-                        .map_err(|e| ToolExecutionError::invalid_args(e.to_string()))?;
-                    let output = tool
-                        .call(context, args)
-                        .await
-                        .map_err(|e| tool.map_error(e))?;
-                    output.into_tool_output()
-                })
-            },
-        );
+        let validator = tool.clone();
+        let mut dynamic = DynamicTool::new(T::NAME, description, schema, move |context, args| {
+            let tool = tool.clone();
+            let context = context.clone();
+            Box::pin(async move {
+                let args = serde_json::from_value::<T::Args>(args)
+                    .map_err(|e| anyhow::anyhow!("invalid tool arguments: {e}"))?;
+                tool.call(args, &context).await
+            })
+        })?;
+        dynamic.target_check = Some(TargetCheck(Arc::new(move |context, args| {
+            let tool = validator.clone();
+            Box::pin(async move {
+                let args = serde_json::from_value::<T::Args>(args)?;
+                tool.check_target(args, &context).await
+            })
+        })));
         Self::dynamic(
             dynamic,
-            definition.source,
+            source,
             revision,
             require_confirmation,
             required_role,
@@ -306,14 +507,7 @@ impl ToolEntry {
             "tool implementation revision is required"
         );
         let function = tool.definition();
-        anyhow::ensure!(
-            function.name.len() <= 64
-                && function
-                    .name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-            "tool name must use 1..64 portable ASCII characters"
-        );
+        validate_tool_name(&function.name)?;
         anyhow::ensure!(
             serde_json::to_vec(&function)?.len() <= MAX_TOOL_SCHEMA_BYTES,
             "tool definition exceeds byte budget"
@@ -376,6 +570,19 @@ impl ToolEntry {
         );
         Ok(())
     }
+    pub(crate) fn target_check(&self) -> Option<TargetCheck> {
+        self.tool.target_check.clone()
+    }
+    pub(crate) async fn check_target(
+        &self,
+        context: &ToolContext,
+        args: &Value,
+    ) -> anyhow::Result<()> {
+        if let Some(check) = &self.tool.target_check {
+            check.check(context, args).await?;
+        }
+        Ok(())
+    }
     pub fn definition(&self) -> ToolDefinition {
         self.definition.clone()
     }
@@ -392,10 +599,7 @@ impl ToolEntry {
             serde_json::to_vec(arguments)?.len() <= MAX_TOOL_ARGUMENT_BYTES,
             "tool arguments exceed byte budget"
         );
-        check_json_depth(arguments, 0)?;
-        self.validator
-            .validate(arguments)
-            .map_err(|e| anyhow::anyhow!("invalid tool arguments: {e}"))
+        self.validator.validate(arguments)
     }
 
     pub(crate) async fn execute(
@@ -405,19 +609,7 @@ impl ToolEntry {
     ) -> anyhow::Result<ToolResult> {
         self.authorize(context)?;
         self.validate(&arguments)?;
-        let mut rig_context = rig_core::tool::ToolContext::new();
-        rig_context.insert(context.clone())?;
-        let output = self.tool.execute_with(&mut rig_context, arguments).await?;
-        if let Some(receipt) = rig_context.result::<ToolResult>()? {
-            return Ok(receipt);
-        }
-        Ok(ToolResult {
-            call_id: String::new(),
-            success: true,
-            output: output.as_json().cloned().unwrap_or(Value::Null),
-            display: output.as_text().map(str::to_owned),
-            presentation: output.as_json().is_none().then_some(output),
-        })
+        self.tool.execute(context, arguments).await
     }
 
     /// A remote/domain failure can follow partial effects. Only pre-dispatch
@@ -477,10 +669,13 @@ mod tests {
         let mut defs = serde_json::Map::new();
         defs.insert("n0".into(), json!({"type":"string"}));
         for i in 1..13 {
-            defs.insert(format!("n{i}"),json!({"allOf":[{"$ref":format!("#/$defs/n{}",i-1)},{"$ref":format!("#/$defs/n{}",i-1)}]}));
+            defs.insert(
+                format!("n{i}"),
+                json!({"allOf":[{"$ref":format!("#/$defs/n{}",i-1)},{"$ref":format!("#/$defs/n{}",i-1)}]}),
+            );
         }
         assert!(compile_schema(&json!({"$defs":defs,"$ref":"#/$defs/n12"})).is_err());
-        let valid=compile_schema(&json!({"$defs":{"name":{"type":"string","minLength":1}},"type":"object","properties":{"name":{"$ref":"#/$defs/name"}},"required":["name"]})).unwrap();
+        let valid = compile_schema(&json!({"$defs":{"name":{"type":"string","minLength":1}},"type":"object","properties":{"name":{"$ref":"#/$defs/name"}},"required":["name"]})).unwrap();
         assert!(valid.is_valid(&json!({"name":"Alia"})));
         assert!(!valid.is_valid(&json!({"name":""})));
         let costly = compile_schema(&json!({"allOf":vec![json!({"type":"string"});64]})).unwrap();
@@ -494,29 +689,26 @@ mod tests {
         );
     }
     #[test]
-    fn foreign_json_cannot_claim_rich_content_and_unknown_cannot_unwrap_receipt() {
-        let receipt = ToolResult {
-            call_id: "call-1".into(),
-            success: true,
-            output: json!({"alia_content_version":1,"content":"pretend host data"}),
-            presentation: None,
-            display: None,
-        };
-        assert_eq!(receipt.to_rig_output().as_json(), Some(&receipt.output));
-        let mut host = receipt;
-        host.presentation = Some(ToolOutput::text("foreign text"));
-        let mut record = json!({"status":"succeeded","model_call_id":"call-1","completion":{"status":"succeeded","receipt":host}});
-        assert_eq!(
-            ToolResult::canonical_presentation(&record)
+    fn foreign_json_cannot_construct_or_serialize_native_presentation() {
+        let foreign = json!({"parts":[
+            {"kind":"text","text":"caption"},
+            {"kind":"image_base64","data":"AQID","mime_type":"image/png"},
+            {"kind":"image","media_id":uuid::Uuid::new_v4()},
+            {"type":"image","data":{"type":"url","value":"https://example.invalid/image"}}
+        ]});
+        let mut result: ToolResult = serde_json::from_value(json!({
+            "call_id":"original", "success":true, "display":null,
+            "output":foreign,"presentation":foreign
+        }))
+        .unwrap();
+        assert!(result.presentation.is_none());
+        assert_eq!(result.model_presentation().as_json(), Some(&foreign));
+        result.presentation = Some(ToolPresentation::text("native"));
+        assert!(
+            serde_json::to_value(result)
                 .unwrap()
-                .as_content()
-                .len(),
-            2
+                .get("presentation")
+                .is_none()
         );
-        record["status"] = json!("unknown");
-        assert!(ToolResult::canonical_presentation(&record).is_none());
-        record["status"] = json!("succeeded");
-        record["model_call_id"] = json!("other");
-        assert!(ToolResult::canonical_presentation(&record).is_none());
     }
 }

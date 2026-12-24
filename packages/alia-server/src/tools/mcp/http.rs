@@ -17,6 +17,7 @@ type HttpError = StreamableHttpError<std::io::Error>;
 pub(super) struct BoundedHttp {
     client: reqwest::Client,
     endpoint: Arc<str>,
+    auth_failure: Option<tokio_util::sync::CancellationToken>,
 }
 impl BoundedHttp {
     pub fn new(endpoint: &str) -> anyhow::Result<Self> {
@@ -31,6 +32,7 @@ impl BoundedHttp {
         );
         Ok(Self {
             endpoint: endpoint.into(),
+            auth_failure: None,
             client: reqwest::Client::builder()
                 .no_proxy()
                 .retry(reqwest::retry::never())
@@ -39,6 +41,19 @@ impl BoundedHttp {
                 .build()?,
         })
     }
+    pub fn observe_auth(mut self, token: tokio_util::sync::CancellationToken) -> Self {
+        self.auth_failure = Some(token);
+        self
+    }
+
+    fn observe_response(&self, status: reqwest::StatusCode) {
+        if status == reqwest::StatusCode::UNAUTHORIZED
+            && let Some(token) = &self.auth_failure
+        {
+            token.cancel();
+        }
+    }
+
     fn request(
         &self,
         method: reqwest::Method,
@@ -247,6 +262,7 @@ impl StreamableHttpClient for BoundedHttp {
         )
         .await?;
         let status = response.status();
+        self.observe_response(status);
         let session = response
             .headers()
             .get("mcp-session-id")
@@ -300,6 +316,7 @@ impl StreamableHttpClient for BoundedHttp {
             request = request.header("last-event-id", last);
         }
         let response = send(request).await?;
+        self.observe_response(response.status());
         if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Err(HttpError::ServerDoesNotSupportSse);
         }

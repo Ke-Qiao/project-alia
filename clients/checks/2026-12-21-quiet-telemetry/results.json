@@ -1,0 +1,1753 @@
+{
+  "title": "Alia Web · 静默刻度",
+  "dateUtc": "2026-12-21",
+  "source": "https://www.figma.com/design/YK35RJls7f8Z7UGRkGicmu/Alia-Web-Quiet-Telemetry?node-id=0-1",
+  "sourcePages": [
+    "https://www.figma.com/design/YK35RJls7f8Z7UGRkGicmu/Alia-Web-Quiet-Telemetry?node-id=128-180",
+    "https://www.figma.com/design/YK35RJls7f8Z7UGRkGicmu/Alia-Web-Quiet-Telemetry?node-id=128-181",
+    "https://www.figma.com/design/YK35RJls7f8Z7UGRkGicmu/Alia-Web-Quiet-Telemetry?node-id=285-170"
+  ],
+  "visualReferences": [
+    "https://www.figma.com/design/YK35RJls7f8Z7UGRkGicmu/Alia-Web-Quiet-Telemetry?node-id=332-8751",
+    "https://www.figma.com/design/YK35RJls7f8Z7UGRkGicmu/Alia-Web-Quiet-Telemetry?node-id=338-3001"
+  ],
+  "scope": "Web UI. Frame size, selected bounds and browser behavior only. No native builds, production access or real actuators.",
+  "web": {
+    "testsPassed": 47,
+    "testsFailed": 0,
+    "typecheck": "pass",
+    "lint": "pass",
+    "nextBuild": "pass",
+    "source": "clients/web",
+    "mockAndApiBuilds": true
+  },
+  "chromiumChecks": {
+    "frames": {
+      "label": "画框状态",
+      "count": 91,
+      "expected": 91,
+      "errors": 0,
+      "warnings": 0
+    },
+    "sweep-summary": {
+      "label": "页面与视窗",
+      "count": 264,
+      "expected": 264,
+      "errors": 0,
+      "warnings": 0
+    },
+    "geometry": {
+      "label": "首页关键区域",
+      "count": 32,
+      "expected": 32,
+      "errors": 0,
+      "warnings": 0
+    },
+    "hitboxes": {
+      "label": "导航与触控",
+      "count": 112,
+      "expected": 112,
+      "errors": 0,
+      "warnings": 0
+    },
+    "demo": {
+      "label": "演示情景",
+      "count": 35,
+      "expected": 35,
+      "errors": 0,
+      "warnings": 0
+    },
+    "flows-summary": {
+      "label": "控件流程",
+      "count": 35,
+      "expected": 35,
+      "errors": 0,
+      "warnings": 0
+    },
+    "resilience": {
+      "label": "故障与恢复",
+      "count": 10,
+      "expected": 10,
+      "errors": 0,
+      "warnings": 0
+    },
+    "rotate": {
+      "label": "旋转与窗口缩放",
+      "count": 100,
+      "expected": 100,
+      "errors": 0,
+      "warnings": 0
+    },
+    "hydration": {
+      "label": "暗色初次加载",
+      "count": 24,
+      "expected": 24,
+      "errors": 0,
+      "warnings": 0
+    },
+    "stress": {
+      "label": "超长内容",
+      "count": 37,
+      "expected": 37,
+      "errors": 0,
+      "warnings": 0
+    },
+    "raster": {
+      "label": "PNG 正文与尺寸",
+      "count": 331,
+      "expected": 331,
+      "errors": 0,
+      "warnings": 0
+    }
+  },
+  "beforeAndAfter": {
+    "before": {
+      "flowPassesOutOf35": 32,
+      "lightOnDarkOutOf24": 11,
+      "longTextFailuresOutOf37": 28,
+      "overflowAt320px": {
+        "memory": 47,
+        "persona": 52
+      }
+    },
+    "after": {
+      "flowPassesOutOf35": 35,
+      "lightOnDarkOutOf24": 0,
+      "longTextFailuresOutOf37": 0,
+      "overflowAt320px": {
+        "memory": 0,
+        "persona": 0
+      }
+    }
+  },
+  "layoutEngines": {
+    "chromium": {
+      "browser": "151.0.7922.34",
+      "total": 264,
+      "viewports": [
+        "1440x960",
+        "390x844",
+        "320x640",
+        "768x1024",
+        "860x800",
+        "1024x820",
+        "1440x960:dark",
+        "390x844:dark"
+      ],
+      "counts": {
+        "overflow": 0,
+        "clipped": 0,
+        "missingImages": 0,
+        "errors": 0,
+        "blank": 0,
+        "browserMessages": 0,
+        "consoleErrors": 0,
+        "unnamedControls": 0,
+        "potentialIssues": 0
+      },
+      "smoke": [
+        "1440×1023 light passed",
+        "390×844 dark passed",
+        "320×640 light passed"
+      ]
+    },
+    "webkit": {
+      "browser": "26.5",
+      "total": 264,
+      "viewports": [
+        "1440x960",
+        "390x844",
+        "320x640",
+        "768x1024",
+        "860x800",
+        "1024x820",
+        "1440x960:dark",
+        "390x844:dark"
+      ],
+      "counts": {
+        "overflow": 0,
+        "clipped": 0,
+        "missingImages": 0,
+        "errors": 0,
+        "blank": 0,
+        "browserMessages": 0,
+        "consoleErrors": 0,
+        "unnamedControls": 0,
+        "potentialIssues": 0
+      },
+      "smoke": [
+        "1440×1023 light passed",
+        "390×844 dark passed",
+        "320×640 light passed"
+      ]
+    },
+    "firefox": {
+      "browser": "153.0",
+      "total": 264,
+      "viewports": [
+        "1440x960",
+        "390x844",
+        "320x640",
+        "768x1024",
+        "860x800",
+        "1024x820",
+        "1440x960:dark",
+        "390x844:dark"
+      ],
+      "counts": {
+        "overflow": 0,
+        "clipped": 0,
+        "missingImages": 0,
+        "errors": 0,
+        "blank": 0,
+        "browserMessages": 0,
+        "consoleErrors": 0,
+        "unnamedControls": 0,
+        "potentialIssues": 0
+      },
+      "smoke": [
+        "1440×1023 light passed",
+        "390×844 dark passed",
+        "320×640 light passed"
+      ]
+    }
+  },
+  "figma": {
+    "coverage": {
+      "Desktop": 54,
+      "Dark & mobile": 28,
+      "Cross-page": 9
+    },
+    "inertHeaders": 10,
+    "measuredBounds": 196,
+    "exactBounds": 194,
+    "homeBounds": 112,
+    "maxHomeDeltaPx": 0,
+    "exceptions": [
+      {
+        "id": "416:5727",
+        "detail": "抽屉遮住的底栏与底图相差 123px。网页固定在 844px 视窗底边，稿中背景高 967px"
+      },
+      {
+        "id": "416:5985",
+        "detail": "抽屉遮住的底栏与底图相差 123px。网页固定在 844px 视窗底边，稿中背景高 967px"
+      }
+    ]
+  },
+  "svg": {
+    "filesIdentical": 27,
+    "sizeSamples": 79,
+    "sizeTolerancePx": 0.0157
+  },
+  "chromiumAccessibility": {
+    "light": {
+      "pageStates": 58,
+      "dialogStates": 19,
+      "dialogTraps": 19,
+      "dialogReturns": 19,
+      "modalBackgroundVisible": [],
+      "names": 957,
+      "missingNames": [],
+      "keyboardStops": 242,
+      "tabFailures": [],
+      "checkedTextRuns": 2623,
+      "lowContrastTextRuns": 0,
+      "limits": "CSS colour estimates for normal text, not image-based or legal conformance testing. Disabled, hidden, opacity-composited and gradient-backed samples excluded. Counts are text runs and repeat across views.",
+      "ariaHiddenSpanWarnings": 38
+    },
+    "dark": {
+      "pageStates": 58,
+      "dialogStates": 19,
+      "dialogTraps": 19,
+      "dialogReturns": 19,
+      "modalBackgroundVisible": [],
+      "names": 957,
+      "missingNames": [],
+      "keyboardStops": 242,
+      "tabFailures": [],
+      "checkedTextRuns": 2623,
+      "lowContrastTextRuns": 0,
+      "limits": "CSS colour estimates for normal text, not image-based or legal conformance testing. Disabled, hidden, opacity-composited and gradient-backed samples excluded. Counts are text runs and repeat across views.",
+      "ariaHiddenSpanWarnings": 38
+    }
+  },
+  "additionalChecks": {
+    "flow-checks": {
+      "widths": [
+        320,
+        390,
+        768,
+        1024,
+        1280,
+        1440
+      ],
+      "checks": 99,
+      "issues": 0
+    },
+    "lamp-results": {
+      "widths": [
+        320,
+        390,
+        1440
+      ],
+      "checks": 15,
+      "issues": 0
+    },
+    "pagination": {
+      "widths": [
+        320,
+        390,
+        1440
+      ],
+      "checks": 15,
+      "issues": 0
+    },
+    "timing": {
+      "widths": [
+        320,
+        390,
+        1440
+      ],
+      "checks": 21,
+      "issues": 0
+    },
+    "twoTabs": {
+      "checks": [
+        "The same demo login opens both tabs",
+        "Theme follows both tabs",
+        "Reading again picks up a device change in the other tab",
+        "Logout clears both tabs",
+        "No admin actions, memory or demo controls after member login",
+        "Simulated direct identity change discards private draft state",
+        "The latest identity and device state survive a reload"
+      ],
+      "issues": []
+    }
+  },
+  "wallClock": {
+    "unit": "ms since replay",
+    "expectedDeadlines": [
+      38000,
+      220000
+    ],
+    "measurements": [
+      {
+        "width": 1440,
+        "theme": "light",
+        "issues": [],
+        "events": [
+          {
+            "stage": "two-approvals",
+            "time": 25,
+            "text": "待审批\n当前有 2 项动作待审批，最近一项将于 38 秒后过期。"
+          },
+          {
+            "stage": "e-2c18f-pending",
+            "time": 423,
+            "initial": "3 分 40 秒后过期"
+          },
+          {
+            "stage": "e-4a7c9-pending",
+            "time": 424,
+            "initial": "38 秒后过期"
+          },
+          {
+            "stage": "one-approval",
+            "time": 38017,
+            "lamp": true,
+            "expiry": false,
+            "overflow": 0
+          },
+          {
+            "stage": "e-4a7c9-expired",
+            "time": 38425,
+            "delay": 425,
+            "buttons": 0,
+            "rejections": 0
+          },
+          {
+            "stage": "e-4a7c9-expired-after-refresh",
+            "time": 38582
+          },
+          {
+            "stage": "none-pending",
+            "time": 220011,
+            "lamp": false,
+            "expiry": false,
+            "overflow": 0
+          },
+          {
+            "stage": "e-2c18f-expired",
+            "time": 220355,
+            "delay": 355,
+            "buttons": 0,
+            "rejections": 0
+          },
+          {
+            "stage": "e-2c18f-expired-after-refresh",
+            "time": 220511
+          }
+        ],
+        "pass": true
+      },
+      {
+        "width": 390,
+        "theme": "dark",
+        "issues": [],
+        "events": [
+          {
+            "stage": "two-approvals",
+            "time": 18,
+            "text": "38 秒后过期"
+          },
+          {
+            "stage": "e-2c18f-pending",
+            "time": 389,
+            "initial": "3 分 40 秒后过期"
+          },
+          {
+            "stage": "e-4a7c9-pending",
+            "time": 394,
+            "initial": "38 秒后过期"
+          },
+          {
+            "stage": "one-approval",
+            "time": 38016,
+            "lamp": true,
+            "expiry": true,
+            "overflow": 0
+          },
+          {
+            "stage": "e-4a7c9-expired",
+            "time": 38401,
+            "delay": 401,
+            "buttons": 0,
+            "rejections": 0
+          },
+          {
+            "stage": "e-4a7c9-expired-after-refresh",
+            "time": 38518
+          },
+          {
+            "stage": "none-pending",
+            "time": 220012,
+            "lamp": true,
+            "expiry": true,
+            "overflow": 0
+          },
+          {
+            "stage": "e-2c18f-expired",
+            "time": 220277,
+            "delay": 277,
+            "buttons": 0,
+            "rejections": 0
+          },
+          {
+            "stage": "e-2c18f-expired-after-refresh",
+            "time": 220361
+          }
+        ],
+        "pass": true
+      }
+    ]
+  },
+  "syntheticApi": {
+    "mockBuild": false,
+    "data": "Responses supplied by the isolated browser, without contacting a real service.",
+    "widths": [
+      390,
+      1440
+    ],
+    "passed": 64,
+    "checksPerWidth": [
+      "parameters",
+      "overview",
+      "turn-without-effect-id",
+      "409-preserve-draft",
+      "readonly-non-owner",
+      "forbidden-messages",
+      "role-change",
+      "foreign-owner",
+      "automatic-queue",
+      "browser-offline-no-decisions",
+      "network-recovered",
+      "overview-offline-no-online-state",
+      "overview-network-recovered",
+      "server-processing-only",
+      "stop-request-before-acknowledgement",
+      "original-start-acknowledged",
+      "previous-ack-is-not-cancellation-ack",
+      "device-cancellation-acknowledged",
+      "conflict-reload",
+      "pending-during-navigation",
+      "accepted-after-navigation",
+      "withdraw-undispatched",
+      "running-with-separate-cancel",
+      "cancelling",
+      "missing-stopped-evidence",
+      "stopped",
+      "wrong-boot",
+      "observation-503",
+      "observation-recovered",
+      "stale-no-decisions",
+      "revoked-no-stale",
+      "read-recovered"
+    ],
+    "confirmationsPerPendingAction": 1
+  },
+  "localRustApi": {
+    "server": "alia-server, isolated PostgreSQL 18.6, simulated model and speech backends, no device bound",
+    "count": 199,
+    "writes": [
+      {
+        "method": "POST",
+        "path": "/api/v1/auth/login",
+        "status": 200
+      },
+      {
+        "method": "PUT",
+        "path": "/api/v1/companion/policy",
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/sensors",
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/conversations",
+        "status": 201
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/conversations/[id]/messages",
+        "status": 200
+      },
+      {
+        "method": "PUT",
+        "path": "/api/v1/personas/drafts/[id]",
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/personas/drafts/[id]/publish",
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/auth/logout",
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/auth/register",
+        "status": 200
+      }
+    ],
+    "expected404": [
+      "/api/v1/device",
+      "/api/v1/device/posture",
+      "/api/v1/device/status"
+    ],
+    "checks": [
+      {
+        "label": "login-health",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "companion",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "sensors",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "chat-reload",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "private-draft",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "published",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "actions",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "memory",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "tools",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "services",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "roles",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "account",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "phone-home",
+        "width": 390,
+        "ok": true
+      },
+      {
+        "label": "phone-device",
+        "width": 390,
+        "ok": true
+      },
+      {
+        "label": "phone-chat",
+        "width": 390,
+        "ok": true
+      },
+      {
+        "label": "logout-every-tab",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "member",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "public-scope",
+        "width": 1440,
+        "ok": true
+      },
+      {
+        "label": "role-nav",
+        "width": 1440,
+        "ok": true
+      }
+    ],
+    "publishedVersion": 1,
+    "visibility": "all",
+    "newMemberSawVersion": true
+  },
+  "offlineGalleryWidths": [
+    1440,
+    390,
+    320
+  ],
+  "frames": [
+    {
+      "id": "160:1627",
+      "name": "设置 · 主动陪伴 — 有未保存修改",
+      "width": 1440,
+      "height": 1151,
+      "theme": "light",
+      "via": "填写表单",
+      "path": "/settings/companion",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "161:1939",
+      "name": "设置 · 主动陪伴 — 版本冲突",
+      "width": 1440,
+      "height": 1151,
+      "theme": "light",
+      "via": "模拟情景",
+      "path": "/settings/companion",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "161:2062",
+      "name": "设置 · 主动陪伴 — 已保存",
+      "width": 1440,
+      "height": 1095,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/settings/companion",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "163:3437",
+      "name": "00 登录 — /login",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/login",
+      "status": "已检查",
+      "delta": null,
+      "measurements": 0
+    },
+    {
+      "id": "163:3647",
+      "name": "设置 · 个人账号 — /settings/account",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/settings/account",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "222:3935",
+      "name": "07 记忆 — /memory",
+      "width": 1440,
+      "height": 1158,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/memory",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "296:4861",
+      "name": "设置 · 主动陪伴 — 已载入第 5 版",
+      "width": 1440,
+      "height": 1145,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/settings/companion",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "332:8751",
+      "name": "01 现场 — /",
+      "width": 1440,
+      "height": 1023,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "332:8856",
+      "name": "01 现场 — 已批准",
+      "width": 1440,
+      "height": 1139,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "332:8969",
+      "name": "02 对话 — /conversations",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/conversations",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "332:9087",
+      "name": "05 动作 · 待审批 — /actions",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/actions",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "332:9159",
+      "name": "02 对话 — 已批准",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/conversations",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "332:9282",
+      "name": "08 设备 — /devices/pi-5",
+      "width": 1440,
+      "height": 1738,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/devices/pi-5",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "336:5638",
+      "name": "设置 · 成员与访问 — /settings/members",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/settings/members",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "407:5922",
+      "name": "05 动作 · 历史 — /actions?tab=history",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/actions?tab=history",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "407:5996",
+      "name": "05 动作 · 执行中 — /actions?tab=running",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/actions?tab=running",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "407:6070",
+      "name": "05 动作 · 转头看你 — /actions/e-4a7c9",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/actions/e-4a7c9",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "408:6769",
+      "name": "05 动作 · 书房灯 — /actions/e-2c18f",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/actions/e-2c18f",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "408:7124",
+      "name": "05 动作 · 转头看你 · 已批准 — /actions/e-4a7c9",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/actions/e-4a7c9",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "408:7561",
+      "name": "05 动作 · 书房灯 · 已批准 — /actions/e-2c18f",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/actions/e-2c18f",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "414:7944",
+      "name": "设置 · 记忆 — /settings/memory",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/settings/memory",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "414:8344",
+      "name": "设置 · 书桌 Pi-5 — /settings/devices/pi-5",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/settings/devices/pi-5",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "430:10613",
+      "name": "能力 · 转头（工具） — /capabilities/tools/turn-head",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/capabilities/tools/turn-head",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "430:11014",
+      "name": "能力 · 设提醒（技能） — /capabilities/skills/reminder",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/capabilities/skills/reminder",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "431:11189",
+      "name": "能力 · 日历（需重新授权） — /capabilities/services/calendar",
+      "width": 1440,
+      "height": 1189,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/capabilities/services/calendar",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "431:11605",
+      "name": "能力 · 运行环境 — /capabilities/harness",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/capabilities/harness",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "432:11926",
+      "name": "能力 · 运行环境 — 切换确认",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/capabilities/harness",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "433:18238",
+      "name": "能力 · 运行环境 — 已保存，等重启",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/capabilities/harness",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "442:12741",
+      "name": "能力 — /capabilities",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/capabilities",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "443:13050",
+      "name": "能力 · 技能 — /capabilities/skills",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/capabilities/skills",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "443:13529",
+      "name": "能力 · 工具 · 当前可用 — /capabilities/tools",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/capabilities/tools",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "443:14019",
+      "name": "能力 · 工具 · 全部已接入 — /capabilities/tools?view=all",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/capabilities/tools?view=all",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "443:14521",
+      "name": "能力 · 外部服务 — /capabilities/services?view=all",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/capabilities/services?view=all",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "444:14384",
+      "name": "能力 · 日历（正在连接） — 重新授权之后",
+      "width": 1440,
+      "height": 1189,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/capabilities/services/calendar",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "446:14612",
+      "name": "人格 — /persona（正在使用温和陪伴）",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/persona",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "446:15130",
+      "name": "人格 — 预览简洁助手第 2 版",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/persona?p=concise&v=2",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "446:15628",
+      "name": "人格 — 预览简洁助手第 1 版（没有示例）",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/persona?p=concise&v=1",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "446:16127",
+      "name": "人格 — 已切换为简洁助手第 2 版",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/persona?p=concise&v=2",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "447:15850",
+      "name": "人格 — 切换确认",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/persona?p=concise&v=2",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "447:16307",
+      "name": "人格 — 切换失败",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "模拟情景",
+      "path": "/persona?p=concise&v=2",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "447:16782",
+      "name": "02 对话 — 切换为简洁助手之后",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/conversations",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "449:16969",
+      "name": "新建人格 — 填写中 /persona/new",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "填写表单",
+      "path": "/persona/new",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "449:17513",
+      "name": "新建人格 — 更多设置展开",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "填写表单",
+      "path": "/persona/new",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "449:18088",
+      "name": "新建人格 — 名称为空",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "填写表单",
+      "path": "/persona/new",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "449:18627",
+      "name": "新建人格 — 正在保存",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/persona/new",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "449:19166",
+      "name": "新建人格 — 保存失败",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "模拟情景",
+      "path": "/persona/new",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "450:18458",
+      "name": "新建人格 — 离开提醒",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "填写表单",
+      "path": "/persona/new",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "450:18845",
+      "name": "人格 — 草稿详情（耐心讲解）",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/persona?p=draft-cc5458b3-c551-4808-9009-c43d9e039c12",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "450:19291",
+      "name": "人格 — 发布确认（还没选范围）",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/persona?p=draft-cc5458b3-c551-4808-9009-c43d9e039c12",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "465:17600",
+      "name": "人格 — 发布确认（选了所有成员）",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/persona?p=draft-cc5458b3-c551-4808-9009-c43d9e039c12",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "465:17682",
+      "name": "人格 — 发布确认（选了管理员和维护者）",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/persona?p=draft-f5ed2546-e388-4f4d-9ccc-7e2c4bff7604",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "465:17764",
+      "name": "人格 — 已发布耐心讲解第 1 版（所有成员）",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/persona?p=draft-cc5458b3-c551-4808-9009-c43d9e039c12&v=1",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "465:17827",
+      "name": "人格 — 已发布耐心讲解第 1 版（管理员和维护者）",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/persona?p=draft-f5ed2546-e388-4f4d-9ccc-7e2c4bff7604&v=1",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "466:25373",
+      "name": "新建人格 — 正在保存（演示保存失败）",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/persona/new",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "338:3001",
+      "name": "现场 · 手机 · ① 两项待审批",
+      "width": 390,
+      "height": 967,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "342:2357",
+      "name": "现场 · 手机 · ② 已下发，等待回执",
+      "width": 390,
+      "height": 963,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "342:3398",
+      "name": "现场 · 手机 · ③ 设备离线",
+      "width": 390,
+      "height": 991,
+      "theme": "light",
+      "via": "模拟情景",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "342:4486",
+      "name": "现场 · 手机 · ④ 请求已过期",
+      "width": 390,
+      "height": 969,
+      "theme": "light",
+      "via": "模拟情景",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "343:3231",
+      "name": "动作 · 手机 · 待审批",
+      "width": 390,
+      "height": 844,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/actions",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 2
+    },
+    {
+      "id": "344:3284",
+      "name": "现场 · 手机 · ① 两项待审批 · 深色",
+      "width": 390,
+      "height": 967,
+      "theme": "dark",
+      "via": "直接打开",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "344:3413",
+      "name": "现场 · 手机 · ② 已下发，等待回执 · 深色",
+      "width": 390,
+      "height": 963,
+      "theme": "dark",
+      "via": "点击控件",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "344:3550",
+      "name": "现场 · 手机 · ③ 设备离线 · 深色",
+      "width": 390,
+      "height": 991,
+      "theme": "dark",
+      "via": "模拟情景",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "344:3689",
+      "name": "现场 · 手机 · ④ 请求已过期 · 深色",
+      "width": 390,
+      "height": 969,
+      "theme": "dark",
+      "via": "模拟情景",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "344:3821",
+      "name": "动作 · 手机 · 待审批 · 深色",
+      "width": 390,
+      "height": 844,
+      "theme": "dark",
+      "via": "直接打开",
+      "path": "/actions",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 2
+    },
+    {
+      "id": "344:5097",
+      "name": "01 现场 — / · 深色",
+      "width": 1440,
+      "height": 1023,
+      "theme": "dark",
+      "via": "直接打开",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "344:5202",
+      "name": "02 对话 — /conversations · 深色",
+      "width": 1440,
+      "height": 960,
+      "theme": "dark",
+      "via": "直接打开",
+      "path": "/conversations",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "344:5320",
+      "name": "02 对话 — 已批准 · 深色",
+      "width": 1440,
+      "height": 960,
+      "theme": "dark",
+      "via": "键盘操作",
+      "path": "/conversations",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "344:5443",
+      "name": "05 动作 · 转头看你 · 深色 — /actions/e-4a7c9",
+      "width": 1440,
+      "height": 960,
+      "theme": "dark",
+      "via": "直接打开",
+      "path": "/actions/e-4a7c9",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "344:5515",
+      "name": "05 动作 · 转头看你 · 深色 · 键盘焦点在「拒绝」",
+      "width": 1440,
+      "height": 960,
+      "theme": "dark",
+      "via": "键盘操作",
+      "path": "/actions/e-4a7c9",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "344:5587",
+      "name": "05 动作 · 转头看你 · 深色 · 键盘焦点在「批准」",
+      "width": 1440,
+      "height": 960,
+      "theme": "dark",
+      "via": "键盘操作",
+      "path": "/actions/e-4a7c9",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "416:5727",
+      "name": "导航抽屉 · 手机",
+      "width": 390,
+      "height": 844,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/",
+      "status": "有差异",
+      "delta": 123,
+      "measurements": 2
+    },
+    {
+      "id": "416:5985",
+      "name": "导航抽屉 · 手机 · 深色",
+      "width": 390,
+      "height": 844,
+      "theme": "dark",
+      "via": "点击控件",
+      "path": "/",
+      "status": "有差异",
+      "delta": 123,
+      "measurements": 2
+    },
+    {
+      "id": "418:5918",
+      "name": "05 动作 · 转头看你 · 已批准 · 深色",
+      "width": 1440,
+      "height": 960,
+      "theme": "dark",
+      "via": "键盘操作",
+      "path": "/actions/e-4a7c9",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "451:5882",
+      "name": "人格 · 手机 · 列表",
+      "width": 390,
+      "height": 844,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/persona",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "451:6117",
+      "name": "人格 · 手机 · 简洁助手 v2",
+      "width": 390,
+      "height": 844,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/persona?p=concise",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "451:6369",
+      "name": "新建人格 · 手机 · 填写",
+      "width": 390,
+      "height": 844,
+      "theme": "light",
+      "via": "填写表单",
+      "path": "/persona/new",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "451:6613",
+      "name": "新建人格 · 手机 · 预览",
+      "width": 390,
+      "height": 844,
+      "theme": "light",
+      "via": "填写表单",
+      "path": "/persona/new",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "451:6833",
+      "name": "能力 · 手机 · 总览",
+      "width": 390,
+      "height": 844,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/capabilities",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "539:6687",
+      "name": "对话 · 手机",
+      "width": 390,
+      "height": 844,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/conversations",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 2
+    },
+    {
+      "id": "539:6881",
+      "name": "对话 · 手机 · 深色",
+      "width": 390,
+      "height": 844,
+      "theme": "dark",
+      "via": "直接打开",
+      "path": "/conversations",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 2
+    },
+    {
+      "id": "539:7024",
+      "name": "记忆 · 手机",
+      "width": 390,
+      "height": 844,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/memory",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 2
+    },
+    {
+      "id": "539:7180",
+      "name": "记忆 · 手机 · 深色",
+      "width": 390,
+      "height": 844,
+      "theme": "dark",
+      "via": "直接打开",
+      "path": "/memory",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 2
+    },
+    {
+      "id": "285:171",
+      "name": "现场 S1",
+      "width": 1440,
+      "height": 1023,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "285:1203",
+      "name": "对话 S1",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/conversations",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "285:1825",
+      "name": "动作 · 转头看你 S1",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "直接打开",
+      "path": "/actions/e-4a7c9",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "285:2244",
+      "name": "设备 S2",
+      "width": 1440,
+      "height": 1738,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/devices/pi-5",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "293:3386",
+      "name": "设备 S3",
+      "width": 1440,
+      "height": 1738,
+      "theme": "light",
+      "via": "模拟情景",
+      "path": "/devices/pi-5",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "291:946",
+      "name": "现场 S2",
+      "width": 1440,
+      "height": 1139,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "291:1621",
+      "name": "现场 S3",
+      "width": 1440,
+      "height": 1197,
+      "theme": "light",
+      "via": "模拟情景",
+      "path": "/",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 8
+    },
+    {
+      "id": "292:1669",
+      "name": "对话 S2",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "点击控件",
+      "path": "/conversations",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    },
+    {
+      "id": "292:2360",
+      "name": "对话 S3",
+      "width": 1440,
+      "height": 960,
+      "theme": "light",
+      "via": "模拟情景",
+      "path": "/conversations",
+      "status": "已检查",
+      "delta": 0,
+      "measurements": 1
+    }
+  ]
+}

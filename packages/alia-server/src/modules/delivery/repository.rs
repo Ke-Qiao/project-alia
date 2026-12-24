@@ -982,7 +982,7 @@ fn validate_invitation_media(
     let invitation = invitation_content(&response.content)?;
     if medium != DeliveryMedium::Audio
         || output_key != INVITATION_MEDIA_KEY
-        || content != &json!({"text": invitation.text})
+        || content != &json!({"source":super::transport::AudioSource::Tts,"text": invitation.text})
         || identity
             .is_none_or(|identity| !identity.is_valid() || identity.scope != invitation.voice_scope)
     {

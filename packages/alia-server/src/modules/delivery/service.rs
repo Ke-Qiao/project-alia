@@ -70,6 +70,10 @@ pub struct DeliveryService {
 }
 
 impl DeliveryService {
+    pub(crate) fn dialogue_db(&self) -> &sea_orm::DatabaseConnection {
+        &self.repository.db
+    }
+
     fn record_failure(&self, failure: String) {
         tracing::error!(%failure, "delivery supervision failure");
         let mut failures = self.failures.lock().unwrap();
@@ -416,22 +420,35 @@ impl DeliveryService {
         }
         // Keep the queue's original owner through native tail completion. Never
         // hold the admission mutex while waiting for a reversible hold.
-        let _media_owner = media_owner;
+        let output = media_owner.as_ref().map(|owner| owner.output().clone());
         if input.payload.medium() == DeliveryMedium::Audio && input.target.voice.is_some() {
-            let output = _media_owner
-                .as_ref()
-                .ok_or_else(|| {
-                    DeliveryError::InvalidTransition(
-                        "voice output has no original producer owner".into(),
-                    )
-                })?
-                .output();
-            output
-                .wait_open()
-                .await
-                .map_err(|e| DeliveryError::InvalidTransition(e.to_string()))?;
+            let output = output.as_ref().ok_or_else(|| {
+                DeliveryError::InvalidTransition(
+                    "voice output has no original producer owner".into(),
+                )
+            })?;
+            if !output.media_matches(&input.channel) {
+                return Err(DeliveryError::Unauthorized(
+                    "audio changed registered channel instance".into(),
+                ));
+            }
+            if !input.cancel.is_cancelled() {
+                tokio::select! {
+                    biased;
+                    _ = input.cancel.cancelled() => {},
+                    result = output.wait_open() => result.map_err(|e| DeliveryError::InvalidTransition(e.to_string()))?,
+                }
+            }
             input.payload = match input.payload {
-                media::Payload::Audio(stream) => media::Payload::Audio(output.gate_stream(stream)),
+                media::Payload::Audio(stream) => {
+                    let source = input
+                        .content
+                        .get("source")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()?;
+                    media::Payload::Audio(output.gate_stream(stream, source))
+                }
                 other => other,
             };
         }
@@ -440,6 +457,11 @@ impl DeliveryService {
             return Ok(existing);
         }
         self.ensure_open()?;
+        if output.as_ref().is_some_and(|o| !o.is_alive()) {
+            return Err(DeliveryError::InvalidTransition(
+                "output retired before reservation".into(),
+            ));
+        }
         let media_id = Uuid::new_v4();
         let identity = match input.payload.medium() {
             DeliveryMedium::Audio => {
@@ -512,7 +534,14 @@ impl DeliveryService {
             id: record.delivery_id,
         };
         drop(gate);
-        if cancel.is_cancelled() || self.stop.is_cancelled() || self.closed.load(Ordering::Acquire)
+        let output_cancel = output
+            .as_ref()
+            .map(VoiceOutput::cancel_token)
+            .unwrap_or_default();
+        if cancel.is_cancelled()
+            || self.stop.is_cancelled()
+            || self.closed.load(Ordering::Acquire)
+            || output.as_ref().is_some_and(|o| !o.is_alive())
         {
             bounded(self.repository.request_cancel(
                 owner,
@@ -534,6 +563,8 @@ impl DeliveryService {
         let observer = Arc::new(DurableObserver {
             repository: self.repository.clone(),
             permit: Arc::new(permit),
+            cancel: cancel.clone(),
+            output,
         });
         let adapter_cancel = CancellationToken::new();
         let mut delivery = Box::pin(input.payload.deliver(
@@ -567,6 +598,7 @@ impl DeliveryService {
             tokio::select! {biased;
              _=self.stop.cancelled()=>break 'observation "server shutdown".to_string(),
              _=cancel.cancelled()=>break 'observation "response cancelled".to_string(),
+             _=output_cancel.cancelled()=>break 'observation "original output retired".to_string(),
              _=tokio::time::sleep_until(deadline)=>break 'observation "absolute observation deadline".to_string(),
              result=AssertUnwindSafe(&mut delivery).catch_unwind()=>{heartbeat.take();match result{
               Ok(Ok(report))=>{
@@ -609,12 +641,28 @@ impl DeliveryService {
         // The adapter gets a bounded opportunity to close its observation stream.
         // A separate exact fence is necessary if cancellation interrupts its ACK path.
         let mut fence_future = Box::pin(identity.cancel(input.channel.as_ref(), &reason));
-        let (fence_progress, fence_pending) = match tokio::time::timeout(
-            CANCEL_TIMEOUT,
-            AssertUnwindSafe(&mut fence_future).catch_unwind(),
-        )
-        .await
-        {
+        // A paused progress write can hold the delivery row needed by both
+        // request_cancel and the final checkpoint. Poll the original adapter
+        // through cancellation alongside the exact fence before taking that
+        // lock. Neither a completed adapter nor a late fence is polled twice.
+        let (fenced, drained) = tokio::join!(
+            biased;
+            tokio::time::timeout(
+                CANCEL_TIMEOUT,
+                AssertUnwindSafe(&mut fence_future).catch_unwind(),
+            ),
+            async {
+                if adapter_returned {
+                    None
+                } else {
+                    Some(tokio::time::timeout(
+                        CANCEL_TIMEOUT,
+                        AssertUnwindSafe(&mut delivery).catch_unwind(),
+                    ).await)
+                }
+            }
+        );
+        let (fence_progress, fence_pending) = match fenced {
             Ok(Ok(result)) => (result.ok(), false),
             Ok(Err(_)) => {
                 self.record_failure("playback cancellation adapter panicked; fence and original delivery futures quarantined".into());
@@ -625,18 +673,10 @@ impl DeliveryService {
             }
             Err(_) => (None, true),
         };
-        let mut observed_final = match fence_progress {
-            Some(progress) => self.save_checkpoint(&observer, progress).await,
-            None => None,
-        };
+        let mut observed_final = None;
         let mut still_running = false;
-        if !adapter_returned {
-            match tokio::time::timeout(
-                CANCEL_TIMEOUT,
-                AssertUnwindSafe(&mut delivery).catch_unwind(),
-            )
-            .await
-            {
+        if let Some(drained) = drained {
+            match drained {
                 Ok(Ok(Ok(report))) if report.progress.is_some() => {
                     if let Ok(record) = self.finish_report(&observer, report).await {
                         observed_final = Some(record);
@@ -655,6 +695,26 @@ impl DeliveryService {
                 }
                 Err(_) => still_running = true,
                 _ => {}
+            }
+        }
+        if let Some(progress) = fence_progress {
+            // Push and Fence can observe the same settled device facts at
+            // different sequence numbers. Keep the first durable terminal
+            // unchanged. Any different identity, watermark or outcome must
+            // still pass normal checkpoint validation.
+            let corroborated = match (
+                &progress,
+                observed_final.as_ref().and_then(|r| r.progress.as_ref()),
+            ) {
+                (MediaProgress::Audio(exact), Some(saved)) if exact.receipt_sequence > 0 => {
+                    let mut comparable = saved.clone();
+                    comparable.receipt_sequence = exact.receipt_sequence;
+                    saved.observation_end.is_some() && comparable == *exact
+                }
+                _ => false,
+            };
+            if !corroborated && let Some(record) = self.save_checkpoint(&observer, progress).await {
+                observed_final = Some(record);
             }
         }
         let result = if let Some(record) = observed_final {
@@ -762,13 +822,37 @@ impl Drop for ActiveGuard {
 struct DurableObserver {
     repository: DeliveryRepository,
     permit: Arc<DispatchPermit>,
+    cancel: CancellationToken,
+    output: Option<VoiceOutput>,
 }
 impl DurableObserver {
+    // A cancellation can arrive while the durable offer is being written. A
+    // successful write alone must never permit one more physical segment.
+    // Progress and terminal receipts remain admissible for reconciliation.
+    async fn offer(
+        &self,
+        write: impl std::future::Future<Output = DeliveryResult<()>>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.cancel.is_cancelled(), "original output cancelled");
+        if let Some(output) = &self.output {
+            output.wait_open().await?;
+        }
+        bounded(write).await?;
+        if let Some(output) = &self.output {
+            output.wait_open().await?;
+        }
+        anyhow::ensure!(!self.cancel.is_cancelled(), "original output cancelled");
+        Ok(())
+    }
+
     async fn record(
         &self,
         progress: MediaProgress,
         checkpoint: bool,
     ) -> DeliveryResult<DeliveryRecord> {
+        if let (Some(output), MediaProgress::Audio(receipt)) = (&self.output, &progress) {
+            output.check_progress(receipt)?;
+        }
         match progress {
             MediaProgress::Audio(progress) if checkpoint => {
                 self.repository
@@ -789,17 +873,18 @@ impl DurableObserver {
 #[async_trait]
 impl TextObserver for DurableObserver {
     async fn start(&self) -> anyhow::Result<()> {
-        Ok(bounded(self.repository.text_start(&self.permit)).await?)
+        self.offer(self.repository.text_start(&self.permit)).await
     }
     async fn offered(&self, chunk: &alia_core::text_delivery::TextChunk) -> anyhow::Result<()> {
-        Ok(bounded(self.repository.offer_text_chunk(&self.permit, chunk)).await?)
+        self.offer(self.repository.offer_text_chunk(&self.permit, chunk))
+            .await
     }
     async fn end(&self, chunks: u64, utf8_bytes: u64) -> anyhow::Result<()> {
-        Ok(bounded(
+        self.offer(
             self.repository
                 .offer_text_end(&self.permit, chunks, utf8_bytes),
         )
-        .await?)
+        .await
     }
     async fn progress(
         &self,
@@ -812,13 +897,15 @@ impl TextObserver for DurableObserver {
 #[async_trait]
 impl PlaybackObserver for DurableObserver {
     async fn start(&self, rate: u32, channels: u16) -> anyhow::Result<()> {
-        Ok(bounded(self.repository.start(&self.permit, rate, channels)).await?)
+        self.offer(self.repository.start(&self.permit, rate, channels))
+            .await
     }
     async fn offered(&self, frames: u64) -> anyhow::Result<()> {
-        Ok(bounded(self.repository.offered(&self.permit, frames)).await?)
+        self.offer(self.repository.offered(&self.permit, frames))
+            .await
     }
     async fn progress(&self, progress: PlaybackProgress) -> anyhow::Result<()> {
-        bounded(self.repository.progress(&self.permit, progress)).await?;
+        bounded(self.record(MediaProgress::Audio(progress), false)).await?;
         Ok(())
     }
 }

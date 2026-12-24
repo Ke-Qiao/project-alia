@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use alia_server::config::ToolsSection;
 use alia_server::modules::execution::repository::ExecutionRepository;
-use alia_server::modules::execution::types::{EffectRecord, EffectStatus, ExecutionError};
-use alia_server::modules::execution::{ExecutionService, ExecutionToolRegistry};
+use alia_server::modules::execution::types::{
+    EffectKey, EffectRecord, EffectStatus, ExecutionError, ToolAdmission,
+};
+use alia_server::modules::execution::{ExecutionService, ExecutionToolRegistry, ToolExecution};
 use alia_server::modules::memory::context::{ContextPolicy, ContextService, ContextSource};
 use alia_server::modules::platform::lifecycle::ModuleHealth;
 use alia_server::modules::platform::migrations;
@@ -47,24 +49,16 @@ impl Drop for Running<'_> {
 impl Probe {
     fn entry(self: &Arc<Self>) -> anyhow::Result<Arc<ToolEntry>> {
         let owner = self.clone();
-        let dynamic = rig_core::tool::DynamicTool::new_with_context(
-            rig_core::message::ToolName::new("execution_probe")?,
+        let dynamic = alia_server::providers::adapter::DynamicTool::new(
+            "execution_probe",
             "Execution test probe",
             json!({"type":"object"}),
-            move |context, args| {
+            move |invocation, args| {
                 let owner = owner.clone();
-                Box::pin(async move {
-                    let invocation = context
-                        .require::<ToolContext>()
-                        .map_err(alia_server::tools::entry::tool_error)?;
-                    owner
-                        .execute(args, &invocation)
-                        .await
-                        .map_err(alia_server::tools::entry::tool_error)?
-                        .publish(context)
-                })
+                let invocation = invocation.clone();
+                Box::pin(async move { owner.execute(args, &invocation).await })
             },
-        );
+        )?;
         let owner = self.clone();
         Ok(ToolEntry::dynamic(
             dynamic,
@@ -187,7 +181,7 @@ impl Fixture {
     fn contexts(&self) -> ContextService {
         ContextService::new(
             self.db.clone(),
-            Arc::new(alia_server::providers::embedding::NoopEmbedding),
+            Arc::new(alia_server::providers::embedding::DisabledEmbedding),
         )
     }
     async fn bind_source(&self, context: &mut ToolContext) {
@@ -678,6 +672,92 @@ async fn model_confirmed_argument_does_not_approve_and_rest_owner_must_match() {
             .unwrap();
         f.status(effect.effect_id, EffectStatus::Succeeded).await;
         assert_eq!(f.probe.calls.load(Ordering::SeqCst), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn p1_04_cancellation_during_worker_target_check_prevents_claim() {
+    struct Target {
+        checks: AtomicUsize,
+        entered: Semaphore,
+        release: Semaphore,
+    }
+    struct CheckedProbe {
+        target: Arc<Target>,
+        probe: Arc<Probe>,
+    }
+
+    #[async_trait::async_trait]
+    impl alia_server::tools::entry::AliaTool for CheckedProbe {
+        const NAME: &'static str = "execution_probe";
+        type Args = std::collections::BTreeMap<String, bool>;
+
+        fn description(&self) -> String {
+            "Execution test probe".into()
+        }
+
+        async fn check_target(&self, _: Self::Args, _: &ToolContext) -> anyhow::Result<()> {
+            // Submit validates first. Hold the worker's second check until
+            // the test has decided whether to cancel this approved intent.
+            let index = self.target.checks.fetch_add(1, Ordering::SeqCst);
+            if index % 2 == 1 {
+                self.target.entered.add_permits(1);
+                self.target.release.acquire().await.unwrap().forget();
+            }
+            Ok(())
+        }
+
+        async fn call(&self, args: Self::Args, ctx: &ToolContext) -> anyhow::Result<ToolResult> {
+            self.probe.execute(json!(args), ctx).await
+        }
+    }
+
+    with_fixture(false, 5, 1, |f| async move {
+        let target = Arc::new(Target {
+            checks: AtomicUsize::new(0),
+            entered: Semaphore::new(0),
+            release: Semaphore::new(0),
+        });
+        let checked = CheckedProbe {
+            target: target.clone(),
+            probe: f.probe.clone(),
+        };
+        let entry =
+            ToolEntry::from_tool(checked, "builtin", "checked-probe-v1", false, None).unwrap();
+        f.registry
+            .register_tool_executor("builtin", entry)
+            .await
+            .unwrap();
+        f.service.start().await.unwrap();
+        for cancel in [true, false] {
+            let mut context = f.context().await;
+            let token = CancellationToken::new();
+            context.cancel = Some(token.clone());
+            // No caller waits for a receipt or withdraws the effect in SQL.
+            let effect = f.service.submit(f.call(), &context).await.unwrap();
+            assert_eq!(effect.status, EffectStatus::Approved);
+            tokio::time::timeout(Duration::from_secs(5), target.entered.acquire())
+                .await
+                .expect("worker did not reach target validation")
+                .unwrap()
+                .forget();
+            assert_eq!(f.probe.calls.load(Ordering::SeqCst), 0);
+            if cancel {
+                token.cancel();
+            }
+            target.release.add_permits(1);
+            if cancel {
+                let stopped = f.status(effect.effect_id, EffectStatus::Cancelled).await;
+                assert!(stopped.claim_id.is_none() && stopped.worker_id.is_none());
+                assert_eq!(f.probe.calls.load(Ordering::SeqCst), 0);
+            } else {
+                let completed = f.status(effect.effect_id, EffectStatus::Succeeded).await;
+                assert!(completed.claim_id.is_some());
+                assert_eq!(f.probe.calls.load(Ordering::SeqCst), 1);
+            }
+        }
+        assert_eq!(target.checks.load(Ordering::SeqCst), 4);
     })
     .await;
 }
@@ -1355,7 +1435,7 @@ async fn approval_ack_case(f: Fixture, hold_ack: bool, drop_waiter: bool) {
     context.cancel = Some(token.clone());
     let call = f.call();
     let submitting = service.clone();
-    let submit = tokio::spawn(async move { submitting.submit(call, &context).await });
+    let submit = tokio::spawn(async move { submitting.invoke(call, &context, None).await });
     tokio::time::timeout(Duration::from_secs(3), proxy.committed.notified())
         .await
         .unwrap();
@@ -1369,20 +1449,63 @@ async fn approval_ack_case(f: Fixture, hold_ack: bool, drop_waiter: bool) {
         submit.abort();
         assert!(submit.await.unwrap_err().is_cancelled());
     } else {
-        let error = tokio::time::timeout(Duration::from_secs(6), submit)
+        let outcome = tokio::time::timeout(Duration::from_secs(8), submit)
             .await
             .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert!(matches!(error, ExecutionError::Database(_)));
+            .unwrap();
+        let ToolAdmission::Recorded(observed) = outcome else {
+            panic!("the exact lookup should see the previously committed approval");
+        };
+        assert_eq!(observed.effect_id, effect.effect_id);
+        assert_eq!(observed.status, EffectStatus::Approved);
     }
     assert!(token.is_cancelled());
     proxy.release.cancel();
     service.start().await.unwrap();
     f.status(effect.effect_id, EffectStatus::Cancelled).await;
     assert_eq!(f.probe.calls.load(Ordering::SeqCst), 0);
+    println!(
+        "approval_commit_visible=true confirmed_rows={} final_status=cancelled worker_calls={}",
+        effects.len(),
+        f.probe.calls.load(Ordering::SeqCst)
+    );
     service.shutdown().await.unwrap();
     proxy.close().await;
+}
+
+#[tokio::test]
+async fn invisible_proposal_commit_returns_original_key_and_never_resubmits() {
+    with_fixture(false, 5, 1, |f| async move {
+        // A deferred trigger stalls PostgreSQL inside COMMIT after the client
+        // sent it. A second connection cannot see this row yet.
+        f.db.execute_unprepared("CREATE FUNCTION delay_proposal_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(8); RETURN NEW; END $$; CREATE CONSTRAINT TRIGGER delay_proposal AFTER INSERT ON execution_effects DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION delay_proposal_commit();").await.unwrap();
+        let context = f.context().await;
+        let outcome = f.service.invoke(f.call(), &context, None).await;
+        let ToolAdmission::SubmissionUnconfirmed { key, effect_id } = outcome else {
+            panic!("a missing row during COMMIT must remain unconfirmed");
+        };
+        assert_eq!(key, EffectKey { user_id: f.user, request_id: context.request_id, invocation_key: context.invocation_key });
+        let candidate = effect_id.expect("Execution assigned a candidate ID before sending COMMIT");
+        assert!(f.service.inspect_submission(&key, Some(candidate)).await.unwrap().is_none());
+        assert!(f.service.inspect_submission(&key, None).await.unwrap().is_none());
+        let effects = tokio::time::timeout(Duration::from_secs(7), async {
+            loop {
+                let effects = f.service.list(f.user, None, 10, Some(key.request_id)).await.unwrap();
+                if !effects.is_empty() { break effects; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].key, key);
+        assert_eq!(effects[0].effect_id, candidate);
+        assert_eq!(f.service.inspect_submission(&key, None).await.unwrap().unwrap().effect_id, candidate);
+        let foreign_key = EffectKey { user_id: Uuid::new_v4(), ..key };
+        assert!(f.service.inspect_submission(&foreign_key, Some(candidate)).await.unwrap().is_none());
+        assert!(f.service.inspect_submission(&foreign_key, None).await.unwrap().is_none());
+        assert_eq!(effects[0].status, EffectStatus::Proposed);
+        assert_eq!(f.probe.calls.load(Ordering::SeqCst), 0);
+        println!("submission=unconfirmed original_key_matched=true rows_at_first_lookup=0 rows_after_commit={} worker_calls={}", effects.len(), f.probe.calls.load(Ordering::SeqCst));
+    }).await;
 }
 
 #[tokio::test]

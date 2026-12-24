@@ -214,6 +214,7 @@ impl Device {
 }
 
 struct Fixture {
+    volume: AudioVolumeState,
     client: proto::playback_client::PlaybackClient<tonic::transport::Channel>,
     scope: VoiceScope,
     capture: CaptureControlBarrier,
@@ -234,6 +235,7 @@ impl Fixture {
         let binding = Arc::new(BindingManager::new(store, 3, 60));
         let key = ed25519_dalek::SigningKey::from_bytes(&[27; 32]);
         let public = key.verifying_key().to_bytes();
+        binding.authorize_next_binding(&public).await.unwrap();
         let issued = alia_transport::current_unix_timestamp().unwrap();
         let payload = alia_transport::bind_payload(
             "server",
@@ -287,9 +289,11 @@ impl Fixture {
         binding
             .install_output_revocation(Arc::new(move || revocation.revoke_all().unwrap()))
             .unwrap();
+        let volume = AudioVolumeState::new(Default::default());
         let service = proto::playback_server::PlaybackServer::new(PlaybackService::new(
             session.clone(),
             binding.clone(),
+            volume.clone(),
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -314,6 +318,7 @@ impl Fixture {
             .await
             .unwrap();
         Self {
+            volume,
             client,
             scope,
             capture,
@@ -442,7 +447,7 @@ fn start() -> playback_frame::Payload {
         output_binding: None,
         sample_rate_hz: 16000,
         channels: 1,
-        source: "tts".into(),
+        source: proto::PlaybackSource::Tts as i32,
     })
 }
 fn audio(sequence: u64, sample: i16) -> playback_frame::Payload {
@@ -770,6 +775,129 @@ async fn dropping_receipts_unblocks_and_joins_native_media_admission() {
 }
 
 #[tokio::test]
+async fn native_start_checks_source_format_and_live_mute_before_accepting_more_audio() {
+    let mut f = Fixture::new(8).await;
+    let native = proto::PlaybackSource::Native as i32;
+    let start_for = |source, rate, channels| {
+        let playback_frame::Payload::Start(mut value) = start() else {
+            unreachable!()
+        };
+        value.source = source;
+        value.sample_rate_hz = rate;
+        value.channels = channels;
+        playback_frame::Payload::Start(value)
+    };
+    let id = Uuid::new_v4().to_string();
+    for (source, rate, channels, volume) in [
+        (0, 16000, 1, 1.0),
+        (43, 16000, 1, 1.0),
+        (native, 8000, 1, 1.0),
+        (native, 16000, 2, 1.0),
+        (native, 16000, 1, 0.0),
+    ] {
+        f.volume.set(crate::module::volume::AudioVolumeConfig {
+            playback_volume: volume,
+            ..Default::default()
+        });
+        let mut stream = f
+            .client
+            .push(authenticated(tokio_stream::iter([
+                frame(f.scope, &id, 1, start_for(source, rate, channels)),
+                frame(f.scope, &id, 1, audio(0, 123)),
+            ])))
+            .await
+            .unwrap()
+            .into_inner();
+        if volume == 0.0 {
+            // Unlike an admitted submission there is no backend observation at all.
+            let rejection = tokio::time::timeout(Duration::from_secs(3), stream.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(rejection.contract_version, PLAYBACK_CONTRACT_VERSION);
+            assert_eq!(rejection.state, proto::PlaybackState::Rejected as i32);
+            assert_eq!(rejection.playback_id, id);
+            assert!(rejection.backend.is_none());
+            assert_eq!(
+                rejection.observation_end,
+                proto::ObservationEnd::Rejected as i32
+            );
+            assert_eq!(
+                (
+                    rejection.accepted_samples,
+                    rejection.submitted_samples,
+                    rejection.presented_samples
+                ),
+                (0, None, None)
+            );
+        } else {
+            assert_eq!(
+                stream.message().await.unwrap_err().code(),
+                tonic::Code::FailedPrecondition
+            );
+        }
+        assert!(f.device.submissions.lock().unwrap().is_empty());
+    }
+    f.volume.set(Default::default());
+    let mut replay = f
+        .client
+        .push(authenticated(tokio_stream::iter([frame(
+            f.scope,
+            &id,
+            1,
+            start_for(native, 16_000, 1),
+        )])))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        replay.message().await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(f.device.submissions.lock().unwrap().is_empty());
+    drop(replay);
+    let id = Uuid::new_v4().to_string();
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(frame(f.scope, &id, 2, start_for(native, 16_000, 1)))
+        .await
+        .unwrap();
+    tx.send(frame(f.scope, &id, 2, audio(0, 123)))
+        .await
+        .unwrap();
+    let mut stream = f
+        .client
+        .push(authenticated(tokio_stream::wrappers::ReceiverStream::new(
+            rx,
+        )))
+        .await
+        .unwrap()
+        .into_inner();
+    until(&mut stream, |r| r.accepted_samples == 1).await;
+    f.volume.set(crate::module::volume::AudioVolumeConfig {
+        playback_volume: 0.0,
+        ..Default::default()
+    });
+    let _ = tx.send(frame(f.scope, &id, 2, audio(1, 234))).await;
+    let retired = until(&mut stream, |r| r.observation_end != 0).await;
+    assert_eq!(
+        retired.observation_end,
+        proto::ObservationEnd::Cancelled as i32
+    );
+    assert_eq!(
+        (
+            retired.accepted_samples,
+            retired.submitted_samples,
+            retired.presented_samples
+        ),
+        (1, Some(0), None)
+    );
+    assert!(f.device.queued.lock().unwrap().is_empty());
+    drop((stream, tx));
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn old_contract_is_rejected_before_any_media_admission() {
     let mut f = Fixture::new(8).await;
     let mut old = start();
@@ -869,7 +997,8 @@ async fn end_ack_waits_until_input_lease_is_released() {
         .client
         .push(authenticated(tokio_stream::iter([
             frame(f.scope, &next_id, 2, start()),
-            frame(f.scope, &next_id, 2, end(0)),
+            frame(f.scope, &next_id, 2, audio(0, 5)),
+            frame(f.scope, &next_id, 2, end(1)),
         ])))
         .await
         .unwrap()

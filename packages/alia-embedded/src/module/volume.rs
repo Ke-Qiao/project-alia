@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::AudioConfig;
+use crate::config::{AudioConfig, PlaybackLimits};
 
 pub const AUDIO_VOLUME_STATE_KEY: &str = "audio_volume";
 pub const MIN_AUDIO_VOLUME: f32 = 0.0;
@@ -49,14 +49,35 @@ impl Default for AudioVolumeConfig {
 pub struct AudioVolumeState {
     capture_milli: Arc<AtomicU32>,
     playback_milli: Arc<AtomicU32>,
+    playback_ceiling: u32,
 }
 
 impl AudioVolumeState {
     pub fn new(config: AudioVolumeConfig) -> Self {
+        Self::with_limits(config, PlaybackLimits::default())
+    }
+
+    pub fn with_limits(config: AudioVolumeConfig, limits: PlaybackLimits) -> Self {
+        // Round the ceiling down, never above the local limit. Malformed
+        // settings and explicit mute fail closed even after SQLite restore.
+        let ceiling = if limits.muted
+            || !limits.max_gain.is_finite()
+            || (limits.night_mode && !limits.night_max_gain.is_finite())
+        {
+            0.0
+        } else if limits.night_mode {
+            limits.max_gain.min(limits.night_max_gain)
+        } else {
+            limits.max_gain
+        };
+        let playback_ceiling = (ceiling.clamp(0.0, MAX_AUDIO_VOLUME) * VOLUME_SCALE).floor() as u32;
         let config = config.sanitized();
         Self {
             capture_milli: Arc::new(AtomicU32::new(volume_to_milli(config.capture_volume))),
-            playback_milli: Arc::new(AtomicU32::new(volume_to_milli(config.playback_volume))),
+            playback_milli: Arc::new(AtomicU32::new(
+                volume_to_milli(config.playback_volume).min(playback_ceiling),
+            )),
+            playback_ceiling,
         }
     }
 
@@ -71,9 +92,11 @@ impl AudioVolumeState {
         let config = config.sanitized();
         self.capture_milli
             .store(volume_to_milli(config.capture_volume), Ordering::Relaxed);
-        self.playback_milli
-            .store(volume_to_milli(config.playback_volume), Ordering::Relaxed);
-        config
+        self.playback_milli.store(
+            volume_to_milli(config.playback_volume).min(self.playback_ceiling),
+            Ordering::Release,
+        );
+        self.get()
     }
 
     pub fn capture_volume(&self) -> f32 {
@@ -81,7 +104,7 @@ impl AudioVolumeState {
     }
 
     pub fn playback_volume(&self) -> f32 {
-        milli_to_volume(self.playback_milli.load(Ordering::Relaxed))
+        milli_to_volume(self.playback_milli.load(Ordering::Acquire))
     }
 }
 
@@ -115,4 +138,47 @@ fn volume_to_milli(value: f32) -> u32 {
 
 fn milli_to_volume(value: u32) -> f32 {
     sanitize_volume(value as f32 / VOLUME_SCALE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_playback_limits_apply_to_restored_gain_live_updates_and_rendered_samples() {
+        let restored = AudioVolumeConfig {
+            playback_volume: 7.0,
+            ..Default::default()
+        };
+        let mut limits = PlaybackLimits {
+            max_gain: 0.6009,
+            ..Default::default()
+        };
+        for (night, muted, expected) in [(false, false, 600), (true, false, 250), (true, true, 0)] {
+            limits.night_mode = night;
+            limits.muted = muted;
+            let state = AudioVolumeState::with_limits(restored, limits);
+            let backend = state.clone();
+            assert_eq!(state.playback_volume(), expected as f32 / 1000.0);
+            let changed = state.set(AudioVolumeConfig {
+                playback_volume: 99.0,
+                ..restored
+            });
+            assert_eq!(changed.playback_volume, backend.playback_volume());
+            let mut rendered = [1000, -1000];
+            apply_gain_in_place(&mut rendered, backend.playback_volume());
+            assert_eq!(rendered, [expected, -expected]);
+            state.set(AudioVolumeConfig {
+                playback_volume: 0.0,
+                ..restored
+            });
+            assert_eq!(backend.playback_volume(), 0.0);
+        }
+        limits.muted = false;
+        limits.max_gain = f32::NAN;
+        assert_eq!(
+            AudioVolumeState::with_limits(restored, limits).playback_volume(),
+            0.0
+        );
+    }
 }

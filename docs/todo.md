@@ -1,6 +1,6 @@
 # Project Alia TODO
 
-更新：2026-11-04。**Jev 独立意图分类已完成隔离实现与比较，生产路由未切换。** 十条同输入比较中Jev全部符合预先标注，旧分类器四条过度升级；平均分类少等277.5ms，不代表整段语音等待。实现、逐条日志与启用／恢复记录集中在 [Jev 接入](operations/decision-routing.md)。minor 的日常回答、工具筛选与记忆提取仍保留。当前部署 Mac d7126a9／Pi 588c434，采播未由本轮启动。用户补充“无尽冬日”在注意到测试开始前已经听到，且不确定当时是否讲话，故不能作为指定句的回应；来源和超过原30秒片段导致会话结束仍待处理。历史 [现场结果](operations/model-services.md#默认不打断现场复验与待改回答流程2026-11-04)、[原始日志](../run/voice-preferences-20261104/next-window/live-01/acceptance-complete.private.log)及 [延迟报告](../run/voice-acceptance-20261104-followup/next-window/live-01/latency-review.md)保留。
+对话模型已改用[统一部署](../packages/alia-server/docs/configuration.md#model-deployment)。2026-11-04 记录的部署 Mac d7126a9／Pi 588c434，采播未由本轮启动。用户补充“无尽冬日”在注意到测试开始前已经听到，且不确定当时是否讲话，故不能作为指定句的回应；来源和超过原30秒片段导致会话结束仍待处理。历史 [现场结果](operations/model-services.md#默认不打断现场复验与待改回答流程2026-11-04)、[原始日志](../run/voice-preferences-20261104/next-window/live-01/acceptance-complete.private.log)及 [延迟报告](../run/voice-acceptance-20261104-followup/next-window/live-01/latency-review.md)保留。
 
 最新实现：[架构概览](architecture/overview.md)、[Embodiment](architecture/embodiment.md)、[工具构建](concepts/skills-and-tools.md)、[MCP](operations/mcp-tools.md)、[WASM 插件](operations/wasm-plugins.md)。验证结果统一引用[软件发布记录](operations/software-release.md)，不将不同源码、平台或重复测试相加为项目完成率。
 
@@ -44,7 +44,7 @@ S01—S03 是 10 月 20 日的交付与部署出口，该轮没有新增生产�
 
 | ID | 任务与当前状态 | 恢复条件与完成标准 |
 | --- | --- | --- |
-| M01 | **Jev 软件与10条真实分类比较通过；生产与真人验收未切换** | 新流程只替换意图分类，实际结果见 [Jev 接入](operations/decision-routing.md)。默认不打断已有用户反馈；“无尽冬日”的声源／内容来源仍不明，用户未确认该窗说了指定句。未完成音频超过30秒导致整场关闭的原错误保留，不延长上限。本轮不启动采播；后续仍需最大音量听感、正常换气长句、取消／恢复／下一轮和完整Start／Stop。 |
+| M01 | **对话模型已统一，设备验收仍待安排** | 默认不打断已有用户反馈；“无尽冬日”的声源／内容来源仍不明，用户未确认该窗说了指定句。未完成音频超过30秒导致整场关闭的原错误保留，不延长上限。本轮不启动采播；后续仍需最大音量听感、正常换气长句、取消／恢复／下一轮和完整Start／Stop。 |
 | E01 | **ROS 与具体具身适配器暂缓**：Embodiment 地基已完成，默认没有实际物理适配器 | 用户指定首个设备、通信协议／ROS 版本和目标能力后，实现 `PhysicalAdapter`；核对设备身份、反馈、停止证据、迟到请求终结、断线／重启和共享执行器仲裁。先仿真再实机，沿用 Execution；不扩大 expression 的设备权限。见[接入契约](architecture/embodiment.md)。 |
 | R02-F | **R1 固件改造由用户明确暂缓**：新旧资料、镜像及两份不同虚拟机已核查，未找到匹配板端 SDK；未开发、构建或烧录新固件 | 用户明确恢复后，再取得匹配的最小板端应用 SDK／ABI，或满足契约的受支持常开模式，并补齐当前 1.9.6 恢复路径。核查与候选方案见[硬件记录](operations/hardware-deployment-readiness.md#r1-通用固件工作2026-10-21)，[商家资料清单](operations/r1-firmware-vendor-inputs.md)仅保留为参考，不继续调查或索取。 |
 | R02 | **当前软件接入与分阶段验证已收口；整体验收按条件恢复** | 真实模型整链统一归 M01；AEC 归 R02-AEC。其他方向／安装标定及长稳在实际部署时随 R05 明确范围，不默认重做已通过的 R1 基线。模块正常，R02-F 暂缓不阻断 Alia 主线；FYP ROS 验收不等于 Alia ROS 接入。见[硬件资料](operations/hardware-deployment-readiness.md)。 |
@@ -57,7 +57,7 @@ S01—S03 是 10 月 20 日的交付与部署出口，该轮没有新增生产�
 
 ## 下一步执行顺序
 
-1. **基于当前已部署Mac源码准备独立 Jev 候选，再按用户确定的窗口启用**：保留原5秒，逐条记录旧分类器／Jev路线、耗时和失败，不将上下文准备耗时计入分类。新profile不改生产配置；主线V03／V05限制仍有效，生产候选必须只包含已部署Mac版本上的路由增量。话题来源和未完成片段超过30秒断整场仍为独立待修项，不用清空历史或放宽期限掩盖。需要真人时仍先取得当窗Ready，由用户反馈结束，不重复断电／UART初始化。
+1. **核对对话与语音行为。** 话题来源和未完成片段超过30秒断整场仍为独立待修项，不用清空历史或放宽期限掩盖。需要真人时仍先取得当窗Ready，由用户反馈结束，不重复断电／UART初始化。
 2. **新Rust候选仍留在软件门槛**：V03具体恢复修复已提交、构建产物保留，但V05两次Resume失败未解释，最后一次通过不算根因修复，不部署为已通过候选。下一次有具体假设或新失败时使用已准备的失败专用状态／PG锁诊断，不扩大期限、并发或忽略项，也不重新整套求绿。
 3. 短句连续对话与主动打断已有本次结果；继续完成正常换气长句、无主动打断的连续结束、恢复、输出取消、成功Stop／新Start和下一轮；随后在维护窗口完成应用级成套升级恢复、登录／进程异常／休眠唤醒／resolver重启恢复，以及至少24小时混合故障和资源上界。分阶段结果不合并为整链完成。
 4. AEC等待商家确认后单独验；首版实际MCP／第三方插件按目标验。V01／V02／V03／V04／V05／V06／V07保持各自证据，Companion仍为shadow，固件／ROS／执行器／全面前端及其他平台范围不扩展。

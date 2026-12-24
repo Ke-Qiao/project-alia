@@ -174,7 +174,7 @@ pub fn planner_regression_cases() -> Vec<PlannerRegressionCase> {
 fn expression_input(text: &str, dialogue_act: &str, content_tone: &str) -> ExpressionInput {
     ExpressionInput {
         response_text: text.to_string(),
-        route: Some("minor_llm".to_string()),
+        route: Some("conversation".to_string()),
         channel_id: "eval".to_string(),
         user_id: "eval_user".to_string(),
         dialogue_act: dialogue_act.to_string(),

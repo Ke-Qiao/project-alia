@@ -14,7 +14,14 @@ async fn user(state: &AppState, role: &str, status: &str) -> (Uuid, String) {
     // An admin claim must not override the current database role or status.
     let token = state
         .jwt_keys
-        .encode(id, "test@test.invalid", "Test", "admin", 1)
+        .encode_session(
+            id,
+            "test@test.invalid",
+            "Test",
+            "admin",
+            1,
+            fixture_session(state, id).await,
+        )
         .unwrap();
     (id, token)
 }

@@ -1,6 +1,6 @@
-//! The two supported native sources share one output frame clock. Conversation
-//! stays at unity gain; a short local cue is an attenuated overlay, never a new
-//! conversation owner. This is mixing only, not echo cancellation.
+//! Both native sources share one output frame clock. The voice lane applies
+//! optional overlap reduction before mixing. A short local cue is an
+//! attenuated overlay, never a new conversation owner.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MixerSource {
