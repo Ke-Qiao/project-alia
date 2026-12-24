@@ -60,12 +60,12 @@ export default function SettingsSectionScreen() {
     return <Redirect href={'/settings' as Href} />;
   }
 
-  if (section.kind === 'config') {
-    return <ConfigSettingsSection section={section} />;
+  if (section.kind === 'ai-runtime' || section.kind === 'models-providers') {
+    return <AiRuntimeSettings section={section} />;
   }
 
-  if (section.kind === 'ai-runtime') {
-    return <AiRuntimeSettings section={section} />;
+  if (section.kind === 'config') {
+    return <ConfigSettingsSection section={section} />;
   }
 
   return <LocalSettingsSection section={section} />;

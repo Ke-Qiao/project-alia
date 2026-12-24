@@ -3,10 +3,14 @@ syntax = "proto3";
 package alia.audio;
 
 service AudioStream {
-  // Upstream: Pi recording → Server (for STT)
+  // Playback PCM upload after PlayAudio. Requires authorization and
+  // x-alia-playback-request-id metadata equal to PlayAudioRequest.request_id.
+  // Each playback session accepts one upload; cancellation is an RPC error.
+  // Captured speech uses ServerAudioIngress.UploadCapturedAudio instead.
   rpc UploadAudio(stream AudioChunk) returns (AudioUploadResponse);
 
-  // Downstream: Server TTS → Pi playback
+  // Prime a playback session, returning an empty AudioChunk acknowledgement.
+  // A busy device rejects non-interrupting requests instead of queueing them.
   rpc PlayAudio(PlayAudioRequest) returns (stream AudioChunk);
 
   // Control: stop whatever is currently being played on the Pi.
@@ -66,6 +70,7 @@ enum AudioEncoding {
 }
 
 message PlayAudioRequest {
+  // Unique per playback attempt; reused in UploadAudio request metadata.
   string request_id = 1;
   string source = 2; // "tts" | "notification" | "music"
   AudioEncoding encoding = 3;

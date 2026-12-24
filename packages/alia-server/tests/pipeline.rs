@@ -72,8 +72,12 @@ fn detects_minor_llm_escalation_marker() {
 
 #[test]
 fn pipeline_cache_entry_uses_default_lookup_scope() {
+    let turn_id = uuid::Uuid::new_v4();
+    let occurred_at = chrono::Utc::now();
     let pending = PendingTextPersistence {
         session_id: uuid::Uuid::new_v4(),
+        turn_id,
+        occurred_at,
         user_id: uuid::Uuid::new_v4(),
         user_id_text: "test-user".to_string(),
         query_text: "hello".to_string(),
@@ -88,6 +92,8 @@ fn pipeline_cache_entry_uses_default_lookup_scope() {
     };
 
     let entry = cache_entry_for_pending(&pending).unwrap();
+    assert_eq!(pending.turn_id, turn_id);
+    assert_eq!(pending.occurred_at, occurred_at);
     assert_eq!(
         entry.scope,
         alia_server::providers::adapter::DEFAULT_CACHE_SCOPE

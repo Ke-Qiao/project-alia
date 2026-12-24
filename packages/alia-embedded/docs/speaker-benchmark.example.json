@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "enrollments": [
+    {
+      "profile_id": "owner",
+      "wav_paths": [
+        "speaker-dataset/enroll/owner/01.wav",
+        "speaker-dataset/enroll/owner/02.wav",
+        "speaker-dataset/enroll/owner/03.wav"
+      ]
+    },
+    {
+      "profile_id": "friend",
+      "wav_paths": [
+        "speaker-dataset/enroll/friend/01.wav",
+        "speaker-dataset/enroll/friend/02.wav",
+        "speaker-dataset/enroll/friend/03.wav"
+      ]
+    }
+  ],
+  "trials": [
+    {
+      "trial_id": "owner-clean-01",
+      "wav_path": "speaker-dataset/trials/owner/clean-01.wav",
+      "expected_profile_id": "owner"
+    },
+    {
+      "trial_id": "friend-far-01",
+      "wav_path": "speaker-dataset/trials/friend/far-01.wav",
+      "expected_profile_id": "friend"
+    },
+    {
+      "trial_id": "stranger-01",
+      "wav_path": "speaker-dataset/trials/unknown/stranger-01.wav",
+      "expected_profile_id": null
+    }
+  ]
+}

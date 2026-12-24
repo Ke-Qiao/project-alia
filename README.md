@@ -64,12 +64,24 @@ cd packages/alia-frontend && pnpm install && pnpm dev
 Or use the convenience scripts:
 
 ```bash
+# Run each component in a separate terminal. The server script starts
+# PostgreSQL and waits for it to become ready before starting alia-server.
+./start-server.sh
+./start-web.sh
+./start-embedded.sh
+
 # Run everything at once (DB + server + embedded + frontend)
 pnpm dev
 
 # Backend only (DB + server + embedded)
 pnpm dev:backend
+
+# Stop the PostgreSQL container when it is no longer needed
+pnpm run db:stop
 ```
+
+The component scripts can be invoked from any working directory and forward
+additional command-line arguments to their underlying `pnpm` commands.
 
 ## Mise Tasks
 

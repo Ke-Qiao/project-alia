@@ -627,6 +627,11 @@ pub enum AlsaCaptureS32Alignment {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryConfig {
+    #[serde(
+        default = "default_grpc_port",
+        deserialize_with = "deserialize_grpc_port"
+    )]
+    pub grpc_port: u16,
     #[serde(default = "default_true")]
     pub mdns_enabled: bool,
     #[serde(default = "default_mdns_service")]
@@ -655,6 +660,7 @@ pub struct DiscoveryConfig {
 impl Default for DiscoveryConfig {
     fn default() -> Self {
         Self {
+            grpc_port: default_grpc_port(),
             mdns_enabled: default_true(),
             mdns_service_name: default_mdns_service(),
             mdns_instance_name: None,
@@ -667,6 +673,23 @@ impl Default for DiscoveryConfig {
             reconnect_max_backoff_sec: default_reconnect_max_backoff(),
         }
     }
+}
+
+fn default_grpc_port() -> u16 {
+    50051
+}
+
+fn deserialize_grpc_port<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let port = u16::deserialize(deserializer)?;
+    if port == 0 {
+        return Err(serde::de::Error::custom(
+            "discovery.grpc_port must be between 1 and 65535",
+        ));
+    }
+    Ok(port)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

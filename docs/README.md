@@ -10,6 +10,37 @@ below when trying to understand the active architecture.
   star: an emotionally present companion entity with agent capabilities.
 - [Proactive companion MVP](proactive-mvp.md) specifies the first proactive
   emotional interaction slice and its safety boundaries.
+- [Proactive trigger logic review](proactive-trigger-logic-review.md) is the
+  historical compatibility and reliability audit for the existing proactive
+  implementation; its permission-first product assumptions are superseded.
+- [Affective personality loop plan](affective-personality-loop-plan.md) is the
+  approved product and phased implementation baseline for inference-driven
+  care, persistent affect, drives, thoughts, autonomous initiative, delivery,
+  and correction feedback.
+- [Phase 0 + Phase 1 affective initiative review](affective-personality-loop-phase1-review.md)
+  records the implemented trigger order, thresholds, scoring formula, hard
+  stops, deterministic replay, and the exact boundary before production
+  delivery is enabled.
+- [Phase 2 affective shadow review](affective-personality-loop-phase2-shadow-review.md)
+  records the durable live-user cognition stream, restart-safe reducer,
+  explainable shadow decisions, read-only inspector, and enforced no-delivery
+  boundary submitted for product-owner review.
+- [Phase 3A affective initiative MVP technical book](affective-personality-loop-phase3a-mvp-technical-book.md)
+  freezes the operator-simulated observation ingress, event-driven Web Inbox
+  delivery and receipt contract, and the product-owner manual acceptance steps.
+- [Phase 3B natural initiative design](affective-personality-loop-phase3b-natural-initiative-design.md)
+  separates contextual evidence, Held Thoughts, independent social
+  opportunities, deterministic permission to speak, and provider-neutral
+  opening generation.
+- [Phase 3B MVP technical book](affective-personality-loop-phase3b-mvp-technical-book.md)
+  records the implemented Web timeline, persistence and delivery identity,
+  automated evidence, known compatibility boundary, and product-owner manual
+  acceptance steps.
+- [Semantic affect inference review](affective-semantic-inference-review.md)
+  is the current text-understanding and trigger contract: provider-backed
+  semantics, strict claim authority, fail-closed persistence/replay, exact Lab
+  preview reuse, and the 14-case product acceptance suite. It supersedes the
+  lexical classifier for all new user events.
 - [Architecture overview](architecture/overview.md) explains the system shape,
   packages, shared crates, and the main runtime boundaries.
 - [Voice pipeline](architecture/voice-pipeline.md) follows a wake word turn from
@@ -47,6 +78,16 @@ below when trying to understand the active architecture.
 
 ## Tracking
 
+- [Product delivery plan](milestones/roadmap-2026-09-07.md) records the approved
+  M1 scope and proposed later milestones, separates owner participation from agent work, and
+  records speaker recognition as an external project awaiting integration.
+- [M1 Mac acceptance pack](milestones/m1-mac-acceptance.md) provides the six
+  approved voice scenarios, measurement rules, and unexecuted sample templates.
+- [M1 preparation record](milestones/m1-preparation-2026-09-07.md) records the
+  actual Mac preflight, software changes, validation, and remaining conditions.
+- [M0 reliability milestone](milestones/m0-reliability.md) defines the approved
+  reliability scope, responsiveness and expression constraints, and shared
+  verification commands.
 - [Chat and sandbox TODO](chat-sandbox-todo.md) tracks the supporting text chat,
   workspace, sandbox, and approval infrastructure.
 - [Server TODO](todo.md) tracks known server-side implementation gaps and

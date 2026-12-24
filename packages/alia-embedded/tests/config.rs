@@ -5,6 +5,40 @@ use alia_embedded::config::{
 };
 
 #[test]
+fn legacy_configs_keep_the_default_grpc_port() {
+    for source in ["", "[discovery]\nmdns_enabled = false\n"] {
+        let settings: EmbeddedRuntimeSettings = toml::from_str(source).unwrap();
+        assert_eq!(settings.discovery.grpc_port, 50051);
+    }
+    let settings: EmbeddedRuntimeSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(settings.discovery.grpc_port, 50051);
+}
+
+#[test]
+fn configured_grpc_port_survives_toml_and_json_roundtrips() {
+    let settings: EmbeddedRuntimeSettings =
+        toml::from_str("[discovery]\ngrpc_port = 50052\n").unwrap();
+    let toml_roundtrip: EmbeddedRuntimeSettings =
+        toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+    let json_roundtrip: EmbeddedRuntimeSettings =
+        serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+
+    assert_eq!(toml_roundtrip.discovery.grpc_port, 50052);
+    assert_eq!(json_roundtrip.discovery.grpc_port, 50052);
+}
+
+#[test]
+fn invalid_grpc_ports_are_rejected_in_local_config() {
+    for value in ["0", "-1", "65536", "50052.5", "\"50052\""] {
+        let source = format!("[discovery]\ngrpc_port = {value}\n");
+        assert!(
+            toml::from_str::<EmbeddedRuntimeSettings>(&source).is_err(),
+            "accepted invalid port {value}"
+        );
+    }
+}
+
+#[test]
 fn strips_duplicate_config_prefix_when_cwd_is_config_dir() {
     let normalized =
         normalize_config_path_for_cwd(PathBuf::from("config/embedded.toml"), Path::new("config"));

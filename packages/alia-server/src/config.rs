@@ -1,5 +1,5 @@
 use anyhow::Context;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -183,6 +183,14 @@ pub struct LlmRolesSection {
     pub memory_capture: Option<String>,
     #[serde(default)]
     pub sentence_expression: Option<String>,
+    /// Optional dedicated profile for semantic user-affect interpretation.
+    /// When omitted, the minor LLM profile is reused.
+    #[serde(default)]
+    pub affect_inference: Option<String>,
+    /// Optional dedicated profile for strictly validated initiative openings.
+    /// When omitted, the minor LLM profile is reused.
+    #[serde(default)]
+    pub initiative_opening: Option<String>,
     #[serde(default = "default_major_llm_profile")]
     pub default: String,
     #[serde(default = "default_embedding_profile")]
@@ -197,6 +205,8 @@ impl Default for LlmRolesSection {
             transcript_correction: None,
             memory_capture: None,
             sentence_expression: None,
+            affect_inference: None,
+            initiative_opening: None,
             default: default_major_llm_profile(),
             embedding: default_embedding_profile(),
         }
@@ -314,8 +324,10 @@ fn default_llm_provider_profiles() -> BTreeMap<String, LlmProviderProfileSection
             "local_embedding".to_string(),
             LlmProviderProfileSection::OpenAi(OpenAiProviderSection {
                 api_key: String::new(),
+                api_key_from_env: false,
                 base_url: "http://127.0.0.1:1234/v1".to_string(),
                 api_family: OpenAiApiFamily::ChatCompletions,
+                reasoning_mode_api: OpenAiReasoningModeApi::None,
                 health_probe_enabled: false,
             }),
         ),
@@ -382,10 +394,19 @@ fn default_home_assistant_timeout() -> u64 {
 pub struct OpenAiProviderSection {
     #[serde(default)]
     pub api_key: String,
+    /// Runtime provenance only. Environment-injected secrets must remain
+    /// effective without becoming settings-registry persistence values.
+    #[serde(skip)]
+    pub api_key_from_env: bool,
     #[serde(default = "default_openai_base_url")]
     pub base_url: String,
     #[serde(default)]
     pub api_family: OpenAiApiFamily,
+    /// Explicit opt-in for non-standard reasoning controls exposed by an
+    /// OpenAI-compatible endpoint. The default never adds private fields to
+    /// requests sent to OpenAI or an unknown compatible provider.
+    #[serde(default)]
+    pub reasoning_mode_api: OpenAiReasoningModeApi,
     #[serde(default)]
     pub health_probe_enabled: bool,
 }
@@ -394,8 +415,10 @@ impl Default for OpenAiProviderSection {
     fn default() -> Self {
         Self {
             api_key: String::new(),
+            api_key_from_env: false,
             base_url: default_openai_base_url(),
             api_family: OpenAiApiFamily::default(),
+            reasoning_mode_api: OpenAiReasoningModeApi::default(),
             health_probe_enabled: false,
         }
     }
@@ -411,6 +434,21 @@ pub enum OpenAiApiFamily {
 impl Default for OpenAiApiFamily {
     fn default() -> Self {
         Self::ChatCompletions
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiReasoningModeApi {
+    /// Do not send any non-standard reasoning control.
+    None,
+    /// DeepSeek's Chat Completions `thinking: { type: ... }` extension.
+    DeepseekThinking,
+}
+
+impl Default for OpenAiReasoningModeApi {
+    fn default() -> Self {
+        Self::None
     }
 }
 
@@ -481,6 +519,13 @@ fn default_llm_temperature() -> f32 {
     0.7
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningMode {
+    Enabled,
+    Disabled,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct LlmRequestOptionsSection {
     #[serde(default = "default_llm_max_tokens")]
@@ -499,6 +544,10 @@ pub struct LlmRequestOptionsSection {
     pub tool_choice: Option<String>,
     #[serde(default)]
     pub json_mode: bool,
+    /// Provider-neutral intent. Adapters only serialize a native control when
+    /// the configured endpoint/model explicitly supports one.
+    #[serde(default)]
+    pub reasoning_mode: Option<ReasoningMode>,
     #[serde(default)]
     pub json_schema_name: Option<String>,
     #[serde(default)]
@@ -516,6 +565,7 @@ impl Default for LlmRequestOptionsSection {
             stop_sequences: Vec::new(),
             tool_choice: None,
             json_mode: false,
+            reasoning_mode: None,
             json_schema_name: None,
             json_schema: None,
         }
@@ -2190,6 +2240,7 @@ impl ServerConfig {
                 provider.api_key = key;
             }
         }
+        apply_deepseek_api_key_env_override(&mut config.providers, |name| std::env::var(name).ok());
         if config.auth.server_keypair_path.is_relative() {
             config.auth.server_keypair_path =
                 config.config_dir.join(&config.auth.server_keypair_path);
@@ -2239,6 +2290,24 @@ impl ServerConfig {
         // Fall back to the first candidate even if it doesn't exist,
         // so the error message is clear.
         candidates[0].clone()
+    }
+}
+
+fn apply_deepseek_api_key_env_override(
+    providers: &mut ProvidersSection,
+    get_env: impl FnOnce(&str) -> Option<String>,
+) {
+    let Some(key) = get_env("DEEPSEEK_API_KEY") else {
+        return;
+    };
+    let Some(LlmProviderProfileSection::OpenAi(provider)) = providers.llm.get_mut("deepseek")
+    else {
+        return;
+    };
+
+    if provider.api_key.trim().is_empty() {
+        provider.api_key = key;
+        provider.api_key_from_env = true;
     }
 }
 
@@ -2300,4 +2369,68 @@ fn collect_toml_fragments(dir: &Path, fragments: &mut Vec<PathBuf>) -> anyhow::R
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_mode_is_opt_in_and_parses_provider_neutral_values() {
+        assert_eq!(LlmRequestOptionsSection::default().reasoning_mode, None);
+
+        let options: LlmRequestOptionsSection =
+            toml::from_str("reasoning_mode = \"disabled\"").unwrap();
+
+        assert_eq!(options.reasoning_mode, Some(ReasoningMode::Disabled));
+    }
+
+    fn providers_with_deepseek(api_key: &str) -> ProvidersSection {
+        let mut providers = ProvidersSection::default();
+        providers.llm.insert(
+            "deepseek".to_string(),
+            LlmProviderProfileSection::OpenAi(OpenAiProviderSection {
+                api_key: api_key.to_string(),
+                api_key_from_env: false,
+                base_url: "https://api.deepseek.com".to_string(),
+                api_family: OpenAiApiFamily::ChatCompletions,
+                reasoning_mode_api: OpenAiReasoningModeApi::DeepseekThinking,
+                health_probe_enabled: false,
+            }),
+        );
+        providers
+    }
+
+    #[test]
+    fn deepseek_env_key_fills_an_empty_provider_key() {
+        let mut providers = providers_with_deepseek("  ");
+
+        apply_deepseek_api_key_env_override(&mut providers, |name| {
+            assert_eq!(name, "DEEPSEEK_API_KEY");
+            Some("key-from-environment".to_string())
+        });
+
+        let LlmProviderProfileSection::OpenAi(provider) = providers.llm.get("deepseek").unwrap()
+        else {
+            panic!("deepseek should use the OpenAI-compatible provider");
+        };
+        assert_eq!(provider.api_key, "key-from-environment");
+        assert!(provider.api_key_from_env);
+    }
+
+    #[test]
+    fn deepseek_env_key_does_not_override_an_explicit_provider_key() {
+        let mut providers = providers_with_deepseek("key-from-config");
+
+        apply_deepseek_api_key_env_override(&mut providers, |_| {
+            Some("key-from-environment".to_string())
+        });
+
+        let LlmProviderProfileSection::OpenAi(provider) = providers.llm.get("deepseek").unwrap()
+        else {
+            panic!("deepseek should use the OpenAI-compatible provider");
+        };
+        assert_eq!(provider.api_key, "key-from-config");
+        assert!(!provider.api_key_from_env);
+    }
 }

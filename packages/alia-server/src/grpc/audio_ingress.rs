@@ -1,10 +1,13 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use alia_proto::audio::server_audio_ingress_server::ServerAudioIngress;
 use alia_proto::audio::{
     AudioEncoding as ProtoAudioEncoding, AudioUploadResponse, CapturedAudioChunk,
     InterruptActiveTurnRequest, SensorDataRequest, SensorDataResponse, TurnInterruptResponse,
 };
+use futures::{Stream, StreamExt};
+use tokio::time::{Instant, timeout_at};
 use tonic::{Request, Response, Status};
 
 use crate::channels::adapter::{AudioFormat, AudioPayload, ChannelEvent};
@@ -12,6 +15,147 @@ use crate::channels::registry::ChannelRegistry;
 use crate::event::{EventBus, ServerEvent};
 
 const CHANNEL_ID_METADATA: &str = "x-alia-channel-id";
+
+// Normal embedded uploads use 3.2 KiB PCM frames. These bounds also allow a
+// five-minute 48 kHz stereo recording, without unbounded buffering or waiting.
+const CAPTURE_LIMITS: CaptureLimits = CaptureLimits {
+    frame_bytes: 256 * 1024,
+    total_bytes: 64 * 1024 * 1024,
+    frame_count: 100_000,
+    upload_duration: Duration::from_secs(10 * 60),
+    idle_timeout: Duration::from_secs(15),
+    pcm_duration: Duration::from_secs(5 * 60),
+    reauthenticate_interval: Duration::from_secs(30),
+};
+const MAX_ID_BYTES: usize = 256;
+
+#[derive(Clone, Copy)]
+struct CaptureLimits {
+    frame_bytes: usize,
+    total_bytes: usize,
+    frame_count: u64,
+    upload_duration: Duration,
+    idle_timeout: Duration,
+    pcm_duration: Duration,
+    reauthenticate_interval: Duration,
+}
+
+struct CapturedAudio {
+    data: Vec<u8>,
+    user_id: String,
+    sample_rate: u32,
+    channels: u16,
+    encoding: ProtoAudioEncoding,
+    frames: u64,
+}
+
+impl CapturedAudio {
+    fn push(&mut self, frame: CapturedAudioChunk, limits: CaptureLimits) -> Result<(), Status> {
+        if self.frames >= limits.frame_count {
+            return Err(Status::resource_exhausted(
+                "captured audio frame limit exceeded",
+            ));
+        }
+        let chunk = frame
+            .chunk
+            .ok_or_else(|| Status::invalid_argument("captured audio chunk is required"))?;
+        if chunk.opus_data.len() > limits.frame_bytes {
+            return Err(Status::resource_exhausted(
+                "captured audio frame byte limit exceeded",
+            ));
+        }
+        if chunk.opus_data.is_empty() {
+            return Err(Status::invalid_argument("captured audio chunk is empty"));
+        }
+        if chunk.sequence != self.frames {
+            return Err(Status::invalid_argument(
+                "captured audio sequence must start at zero and increase by one",
+            ));
+        }
+        let encoding = ProtoAudioEncoding::try_from(chunk.encoding)
+            .map_err(|_| Status::invalid_argument("unsupported captured audio encoding"))?;
+        let sample_rate = if frame.sample_rate == 0 {
+            self.sample_rate
+        } else {
+            frame.sample_rate
+        };
+        let channels = if frame.channels == 0 {
+            u32::from(self.channels)
+        } else {
+            frame.channels
+        };
+        if !(8_000..=48_000).contains(&sample_rate) || !(1..=2).contains(&channels) {
+            return Err(Status::invalid_argument(
+                "captured audio requires 8–48 kHz and one or two channels",
+            ));
+        }
+        let user_id = if frame.user_id.is_empty() {
+            &self.user_id
+        } else {
+            &frame.user_id
+        };
+        if user_id.len() > MAX_ID_BYTES {
+            return Err(Status::invalid_argument(
+                "captured audio user_id is too long",
+            ));
+        }
+        if self.frames != 0
+            && (sample_rate != self.sample_rate
+                || channels != u32::from(self.channels)
+                || encoding != self.encoding
+                || user_id != &self.user_id)
+        {
+            return Err(Status::invalid_argument(
+                "captured audio metadata changed during the stream",
+            ));
+        }
+        let total_bytes = self
+            .data
+            .len()
+            .checked_add(chunk.opus_data.len())
+            .filter(|total| *total <= limits.total_bytes)
+            .ok_or_else(|| {
+                Status::resource_exhausted("captured audio total byte limit exceeded")
+            })?;
+        if encoding == ProtoAudioEncoding::PcmS16le {
+            let sample_bytes = channels as usize * 2;
+            if chunk.opus_data.len() % sample_bytes != 0 {
+                return Err(Status::invalid_argument(
+                    "captured PCM chunk contains an incomplete sample frame",
+                ));
+            }
+            let max_pcm_bytes =
+                u64::from(sample_rate) * u64::from(channels) * 2 * limits.pcm_duration.as_secs();
+            if total_bytes as u64 > max_pcm_bytes {
+                return Err(Status::resource_exhausted(
+                    "captured PCM duration limit exceeded",
+                ));
+            }
+        }
+        if self.frames == 0 {
+            self.sample_rate = sample_rate;
+            self.channels = channels as u16;
+            self.encoding = encoding;
+            if !frame.user_id.is_empty() {
+                self.user_id = frame.user_id;
+            }
+        }
+        if total_bytes > self.data.capacity() {
+            let capacity = self
+                .data
+                .capacity()
+                .saturating_mul(2)
+                .max(total_bytes)
+                .min(limits.total_bytes);
+            self.data
+                .try_reserve_exact(capacity - self.data.len())
+                .map_err(|_| Status::resource_exhausted("captured audio allocation failed"))?;
+        }
+        self.data.extend_from_slice(&chunk.opus_data);
+        self.frames += 1;
+        Ok(())
+    }
+}
 
 pub struct ServerAudioIngressService {
     event_bus: EventBus,
@@ -96,6 +240,127 @@ impl ServerAudioIngressService {
 
         Ok(channel_id)
     }
+
+    async fn receive_captured_audio<S>(
+        &self,
+        request: Request<S>,
+        limits: CaptureLimits,
+    ) -> Result<Response<AudioUploadResponse>, Status>
+    where
+        S: Stream<Item = Result<CapturedAudioChunk, Status>> + Unpin,
+    {
+        let deadline = Instant::now() + limits.upload_duration;
+        let metadata_channel_id = request
+            .metadata()
+            .get(CHANNEL_ID_METADATA)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let token = bearer_token(&request)?;
+        let authenticated_channel_id = timeout_at(
+            deadline,
+            self.authenticate_ingress_token(token.clone(), None, metadata_channel_id),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("captured audio upload duration exceeded"))??;
+        let mut next_authentication = Instant::now() + limits.reauthenticate_interval;
+        let mut stream = request.into_inner();
+        let mut frame_channel_id: Option<String> = None;
+        let mut audio = CapturedAudio {
+            data: Vec::new(),
+            user_id: self.default_user_id.clone(),
+            sample_rate: 16_000,
+            channels: 1,
+            encoding: ProtoAudioEncoding::PcmS16le,
+            frames: 0,
+        };
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Status::deadline_exceeded(
+                    "captured audio upload duration exceeded",
+                ));
+            }
+            let read_deadline = deadline.min(now + limits.idle_timeout);
+            let frame = timeout_at(read_deadline, stream.next())
+                .await
+                .map_err(|_| {
+                    Status::deadline_exceeded(if read_deadline == deadline {
+                        "captured audio upload duration exceeded"
+                    } else {
+                        "captured audio stream idle timeout"
+                    })
+                })?;
+            let Some(frame) = frame else { break };
+            let frame = frame?;
+            if frame.channel_id.len() > MAX_ID_BYTES {
+                return Err(Status::invalid_argument(
+                    "captured audio channel_id is too long",
+                ));
+            }
+            if !frame.channel_id.is_empty() {
+                if let Some(previous) = &frame_channel_id {
+                    if previous != &frame.channel_id {
+                        return Err(Status::permission_denied(
+                            "captured audio channel_id changed during the stream",
+                        ));
+                    }
+                } else {
+                    let resolved = self
+                        .resolve_channel_id(Some(frame.channel_id.clone()))
+                        .await?;
+                    if resolved != authenticated_channel_id {
+                        return Err(Status::permission_denied(
+                            "captured audio channel_id does not match authenticated channel",
+                        ));
+                    }
+                    frame_channel_id = Some(frame.channel_id.clone());
+                }
+            }
+            audio.push(frame, limits)?;
+            if Instant::now() >= next_authentication {
+                timeout_at(
+                    deadline,
+                    self.authenticate_ingress_token(
+                        token.clone(),
+                        Some(authenticated_channel_id.clone()),
+                        None,
+                    ),
+                )
+                .await
+                .map_err(|_| {
+                    Status::deadline_exceeded("captured audio upload duration exceeded")
+                })??;
+                next_authentication = Instant::now() + limits.reauthenticate_interval;
+            }
+        }
+        if audio.data.is_empty() {
+            return Err(Status::invalid_argument("captured audio stream was empty"));
+        }
+        // Channel verification is a local signature check, never a device RPC.
+        // Recheck before publishing so a revoked binding cannot submit buffered audio.
+        timeout_at(
+            deadline,
+            self.authenticate_ingress_token(token, Some(authenticated_channel_id.clone()), None),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("captured audio upload duration exceeded"))??;
+        let format = match audio.encoding {
+            ProtoAudioEncoding::PcmS16le => AudioFormat::Pcm16,
+            ProtoAudioEncoding::Opus => AudioFormat::Opus,
+        };
+        self.event_bus
+            .publish(ServerEvent::ChannelInput(ChannelEvent::AudioInput {
+                channel_id: authenticated_channel_id,
+                user_id: audio.user_id,
+                audio: AudioPayload {
+                    data: audio.data,
+                    sample_rate: audio.sample_rate,
+                    channels: audio.channels,
+                    format,
+                },
+            }));
+        Ok(Response::new(AudioUploadResponse { accepted: true }))
+    }
 }
 
 #[tonic::async_trait]
@@ -104,69 +369,7 @@ impl ServerAudioIngress for ServerAudioIngressService {
         &self,
         request: Request<tonic::Streaming<CapturedAudioChunk>>,
     ) -> Result<Response<AudioUploadResponse>, Status> {
-        let metadata_channel_id = request
-            .metadata()
-            .get(CHANNEL_ID_METADATA)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        let token = bearer_token(&request)?;
-        let authenticated_channel_id = self
-            .authenticate_ingress_token(token, None, metadata_channel_id)
-            .await?;
-        let mut stream = request.into_inner();
-        let mut audio = Vec::new();
-        let mut user_id = None;
-        let mut sample_rate = 16_000;
-        let mut channels = 1;
-        let mut encoding = ProtoAudioEncoding::PcmS16le;
-
-        while let Some(frame) = stream.message().await? {
-            if !frame.channel_id.is_empty() {
-                let frame_channel_id = self.resolve_channel_id(Some(frame.channel_id)).await?;
-                if frame_channel_id != authenticated_channel_id {
-                    return Err(Status::permission_denied(
-                        "captured audio channel_id does not match authenticated channel",
-                    ));
-                }
-            }
-            if !frame.user_id.is_empty() {
-                user_id = Some(frame.user_id);
-            }
-            if frame.sample_rate > 0 {
-                sample_rate = frame.sample_rate;
-            }
-            if frame.channels > 0 {
-                channels = frame.channels;
-            }
-            if let Some(chunk) = frame.chunk {
-                encoding = ProtoAudioEncoding::try_from(chunk.encoding)
-                    .unwrap_or(ProtoAudioEncoding::PcmS16le);
-                audio.extend_from_slice(&chunk.opus_data);
-            }
-        }
-
-        if audio.is_empty() {
-            return Err(Status::invalid_argument("captured audio stream was empty"));
-        }
-
-        let format = match encoding {
-            ProtoAudioEncoding::PcmS16le => AudioFormat::Pcm16,
-            ProtoAudioEncoding::Opus => AudioFormat::Opus,
-        };
-
-        self.event_bus
-            .publish(ServerEvent::ChannelInput(ChannelEvent::AudioInput {
-                channel_id: authenticated_channel_id,
-                user_id: user_id.unwrap_or_else(|| self.default_user_id.clone()),
-                audio: AudioPayload {
-                    data: audio,
-                    sample_rate,
-                    channels: channels as u16,
-                    format,
-                },
-            }));
-
-        Ok(Response::new(AudioUploadResponse { accepted: true }))
+        self.receive_captured_audio(request, CAPTURE_LIMITS).await
     }
 
     async fn interrupt_active_turn(
@@ -248,3 +451,6 @@ fn bearer_token<T>(request: &Request<T>) -> Result<String, Status> {
         .map(str::to_string)
         .ok_or_else(|| Status::unauthenticated("expected Bearer token"))
 }
+
+#[cfg(test)]
+mod tests;

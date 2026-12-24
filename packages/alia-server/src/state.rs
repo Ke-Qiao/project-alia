@@ -3,6 +3,8 @@ use std::sync::Arc;
 use sea_orm::DatabaseConnection;
 use tokio_util::sync::CancellationToken;
 
+use crate::affective_shadow::AffectiveShadowService;
+use crate::api::affective_lab::AffectiveLabPreviewStore;
 use crate::auth::JwtKeys;
 use crate::channels::{ChannelRegistry, SharedPipelinePolicies};
 use crate::config::ServerConfig;
@@ -21,6 +23,8 @@ pub struct AppState {
     pub db: DatabaseConnection,
     pub channels: Arc<ChannelRegistry>,
     pub event_bus: EventBus,
+    pub affective_shadow: Arc<AffectiveShadowService>,
+    pub affective_lab_previews: AffectiveLabPreviewStore,
     pub artifacts: Arc<ArtifactRegistry>,
     pub plugin_storage: Arc<PluginStorageService>,
     pub proactive: Arc<ProactiveService>,

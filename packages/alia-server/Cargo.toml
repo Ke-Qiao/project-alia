@@ -115,5 +115,8 @@ dirs = "6"
 network-interface.workspace = true
 mdns-sd.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

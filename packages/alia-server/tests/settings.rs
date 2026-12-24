@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 use alia_server::config::ServerConfig;
 use alia_server::settings::registry::{REDACTED_SECRET_VALUE, SettingSchema, SettingsRegistry};
 use serde_json::json;
@@ -64,6 +67,12 @@ async fn memory_policy_settings_are_registered_without_backend_slot() {
     );
     assert!(
         settings
+            .get_entry("core.llm.roles.initiative_opening")
+            .await
+            .is_some()
+    );
+    assert!(
+        settings
             .get_entry("core.policies.insights.memory_consolidation_prompt")
             .await
             .is_some()
@@ -73,6 +82,75 @@ async fn memory_policy_settings_are_registered_without_backend_slot() {
             .get_entry("core.policies.insights.memory_extraction_prompt")
             .await
             .is_some()
+    );
+}
+
+#[tokio::test]
+async fn llm_role_and_provider_settings_expose_bounded_choices() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let config = ServerConfig::load(&workspace.join("config/server.example.toml")).unwrap();
+    let settings = SettingsRegistry::new();
+    settings.seed_from_config(&config).await;
+
+    let major = settings
+        .get_entry("core.llm.roles.major")
+        .await
+        .and_then(|entry| entry.schema)
+        .expect("major role should have a schema");
+    assert_eq!(major.value_type, "select");
+    assert!(!major.requires_restart);
+    let major_options = major.options.expect("major role should list profiles");
+    assert!(major_options.contains(&"major".to_string()));
+    assert!(major_options.contains(&"initiative_opening".to_string()));
+    assert!(!major_options.contains(&"embedding".to_string()));
+
+    let affect = settings
+        .get_entry("core.llm.roles.affect_inference")
+        .await
+        .and_then(|entry| entry.schema)
+        .expect("optional affect role should have a schema");
+    assert!(
+        affect
+            .options
+            .expect("optional role should list profiles")
+            .contains(&String::new()),
+        "optional roles must allow clearing the dedicated profile"
+    );
+
+    let embedding = settings
+        .get_entry("core.llm.roles.embedding")
+        .await
+        .and_then(|entry| entry.schema)
+        .expect("embedding role should have a schema");
+    let embedding_options = embedding
+        .options
+        .expect("embedding role should list embedding profiles");
+    assert!(embedding_options.contains(&"embedding".to_string()));
+    assert!(embedding_options.contains(&"local_embedding".to_string()));
+    assert!(!embedding_options.contains(&"major".to_string()));
+
+    let profile_provider = settings
+        .get_entry("core.profiles.llm.major.provider")
+        .await
+        .and_then(|entry| entry.schema)
+        .expect("profile provider should have a schema");
+    assert_eq!(profile_provider.value_type, "select");
+    assert!(!profile_provider.requires_restart);
+    assert!(
+        profile_provider
+            .options
+            .expect("profile provider should list configured providers")
+            .contains(&"deepseek".to_string())
+    );
+
+    let embedding_provider = settings
+        .get_entry("core.profiles.llm.embedding.provider")
+        .await
+        .and_then(|entry| entry.schema)
+        .expect("embedding provider should have a schema");
+    assert!(
+        embedding_provider.requires_restart,
+        "embedding provider switches must preserve the vector compatibility boundary"
     );
 }
 
@@ -246,6 +324,74 @@ async fn settings_save_skips_null_values_that_toml_cannot_represent() {
         Some(json!("deepseek-v4-flash"))
     );
     assert_eq!(loaded.get("core.example.optional_provider").await, None);
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settings_save_restricts_existing_file_to_owner_only() {
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "alia-settings-permissions-{pid}-{suffix}.toml",
+        pid = std::process::id()
+    ));
+    std::fs::write(&path, "existing = true\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let settings = SettingsRegistry::new();
+    settings.set_persist_path(path.clone()).await;
+    settings
+        .set(
+            "core.providers.llm.example.api_key",
+            json!("private-test-key"),
+        )
+        .await;
+    settings.save().await.unwrap();
+
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn environment_injected_provider_key_is_not_seeded_or_persisted() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut config = ServerConfig::load(&workspace.join("config/server.example.toml")).unwrap();
+    let alia_server::config::LlmProviderProfileSection::OpenAi(provider) =
+        config.providers.llm.get_mut("deepseek").unwrap()
+    else {
+        panic!("deepseek should use the OpenAI-compatible provider");
+    };
+    provider.api_key = "dummy-environment-key".to_string();
+    provider.api_key_from_env = true;
+
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "alia-settings-env-secret-{pid}-{suffix}.toml",
+        pid = std::process::id()
+    ));
+    let settings = SettingsRegistry::new();
+    settings.seed_from_config(&config).await;
+    settings.set_persist_path(path.clone()).await;
+
+    assert_eq!(
+        settings.get("core.providers.llm.deepseek.api_key").await,
+        Some(json!(""))
+    );
+
+    settings.save().await.unwrap();
+    let persisted = std::fs::read_to_string(&path).unwrap();
+    assert!(!persisted.contains("dummy-environment-key"));
 
     let _ = std::fs::remove_file(path);
 }

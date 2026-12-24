@@ -63,15 +63,14 @@ references.
 
 ## Adding a Sensor Module
 
-1. Implement `SensorProvider` in a module that owns the concrete sensor logic.
-2. Create a stable local sensor id.
-3. Register the provider with `ctx.sensors`.
-4. Return read errors as `Result` values instead of panicking.
-5. Add capabilities and metadata that help server tools and the frontend explain
-   the sensor.
+Follow [Adding Embedded Sensors](adding-sensors.md) before implementation. It
+defines the required sensor contract, naming and data rules, hardware lifecycle,
+step-by-step file changes, automated and hardware tests, acceptance checklist,
+and the operating procedure for coding agents.
 
-The server side does not need new code for ordinary sensors. It only needs new
-code if the sensor requires special channel actions or a new tool.
+The default path does not need new server or protobuf code. Any push/event
+semantics, batching, special channel action, dedicated tool, database change, or
+sensor-specific frontend flow must be approved as a separate scope expansion.
 
 ## Built-In HMMD mmWave Sensor
 

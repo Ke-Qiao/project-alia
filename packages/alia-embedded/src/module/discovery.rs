@@ -21,7 +21,6 @@ use super::lifecycle::ModuleLifecycle;
 use super::traits::{DeviceInfo, DiscoveryBackend, DiscoveryEndpoint, DiscoveryMetadata};
 use crate::config::{DiscoveryConfig, IdentityConfig};
 
-const DEFAULT_GRPC_PORT: u16 = 50051;
 const BLE_SERVICE_UUID: &str = "3d4d5f9a-d0b9-4a7f-9f47-9d6cc7b5b4f1";
 const BLE_NETWORK_STATUS_UUID: &str = "3d4d5f9a-d0b9-4a7f-9f47-9d6cc7b5b4f2";
 const BLE_NETWORK_CONFIG_UUID: &str = "3d4d5f9a-d0b9-4a7f-9f47-9d6cc7b5b4f3";
@@ -38,7 +37,7 @@ pub struct MdnsDiscovery {
 
 impl MdnsDiscovery {
     pub fn new(config: DiscoveryConfig, identity: IdentityConfig) -> Self {
-        let device_info = default_device_info(&identity);
+        let device_info = default_device_info(&identity, config.grpc_port);
         let ble = config
             .ble_provision_enabled
             .then(|| BleAdvertiser::new(config.clone(), identity.clone()));
@@ -133,7 +132,11 @@ impl ModuleLifecycle for MdnsDiscovery {
     }
 
     async fn init(&mut self, ctx: &ModuleContext) -> Result<()> {
-        *self.device_info.write().await = default_device_info(&ctx.config.identity);
+        *self.device_info.write().await =
+            default_device_info(&ctx.config.identity, ctx.config.discovery.grpc_port);
+        if let Some(ble) = &mut self.ble {
+            ble.init(ctx).await?;
+        }
         Ok(())
     }
 
@@ -254,10 +257,11 @@ struct BleState;
 
 impl BleAdvertiser {
     fn new(config: DiscoveryConfig, identity: IdentityConfig) -> Self {
+        let device_info = default_device_info(&identity, config.grpc_port);
         Self {
             config,
             identity: identity.clone(),
-            device_info: RwLock::new(default_device_info(&identity)),
+            device_info: RwLock::new(device_info),
             metadata: RwLock::new(default_metadata()),
             network_status: Arc::new(Mutex::new(NetworkProvisionStatus::idle())),
             state: RwLock::new(None),
@@ -650,7 +654,8 @@ impl ModuleLifecycle for BleAdvertiser {
     }
 
     async fn init(&mut self, ctx: &ModuleContext) -> Result<()> {
-        *self.device_info.write().await = default_device_info(&ctx.config.identity);
+        *self.device_info.write().await =
+            default_device_info(&ctx.config.identity, ctx.config.discovery.grpc_port);
         Ok(())
     }
 
@@ -685,16 +690,16 @@ impl DiscoveryBackend for BleAdvertiser {
     }
 }
 
-fn default_device_info(identity: &IdentityConfig) -> DeviceInfo {
+fn default_device_info(identity: &IdentityConfig, grpc_port: u16) -> DeviceInfo {
     DeviceInfo {
         device_id: identity.device_id.clone(),
         device_name: identity.device_name.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        port: DEFAULT_GRPC_PORT,
+        port: grpc_port,
         endpoints: vec![DiscoveryEndpoint {
             name: "grpc".to_string(),
             scheme: "grpc".to_string(),
-            port: DEFAULT_GRPC_PORT,
+            port: grpc_port,
             path: None,
             metadata: HashMap::from([("services".to_string(), "plugin,binding".to_string())]),
         }],
@@ -824,6 +829,117 @@ fn stable_fingerprint(value: &str) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::binding::BindingManager;
+    use crate::config::EmbeddedConfig;
+    use crate::grpc::EmbeddedSettingsService;
+    use crate::module::context::{AudioBus, EventBus};
+    use crate::module::motion::MotionRuntime;
+    use crate::module::sensor::SensorRegistry;
+    use crate::module::volume::{AudioVolumeConfig, AudioVolumeState};
+    use crate::plugin::PluginRegistry;
+    use crate::settings::EmbeddedSettingsManager;
+    use crate::storage::EmbeddedStore;
+    use alia_proto::settings::UpdateSettingsRequest;
+    use alia_proto::settings::embedded_settings_server::EmbeddedSettings;
+    use tokio_util::sync::CancellationToken;
+    use tonic::Request;
+
+    async fn context(config: EmbeddedConfig, dir: &std::path::Path) -> ModuleContext {
+        ModuleContext {
+            config: Arc::new(config),
+            state_store: EmbeddedStore::open(dir.join("embedded-state.sqlite3"))
+                .await
+                .unwrap(),
+            event_bus: EventBus::new(8),
+            cancel_token: CancellationToken::new(),
+            audio_bus: AudioBus::new(8),
+            sensors: Arc::new(SensorRegistry::new()),
+        }
+    }
+
+    fn assert_advertised_grpc_port(info: &DeviceInfo, expected: u16) {
+        assert_eq!(info.port, expected);
+        assert_eq!(info.endpoints[0].port, expected);
+        let properties = mdns_properties(info, &default_metadata());
+        assert_eq!(properties.get("port"), Some(&expected.to_string()));
+        assert_eq!(
+            properties.get("endpoint.grpc"),
+            Some(&format!("grpc:{expected}"))
+        );
+        let payload = encode_ble_payload(info, &default_metadata());
+        assert_eq!(u16::from_be_bytes([payload[2], payload[3]]), expected);
+    }
+
+    #[tokio::test]
+    async fn configured_grpc_port_reaches_mdns_and_both_ble_init_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = EmbeddedConfig::default();
+        config.discovery.grpc_port = 50052;
+        let ctx = context(config, dir.path()).await;
+        // Different constructor defaults catch init accidentally resetting the port.
+        let mut mdns = MdnsDiscovery::new(DiscoveryConfig::default(), IdentityConfig::default());
+        let mut ble = BleDiscovery::new(DiscoveryConfig::default(), IdentityConfig::default());
+
+        mdns.init(&ctx).await.unwrap();
+        ble.init(&ctx).await.unwrap();
+
+        assert_advertised_grpc_port(&*mdns.device_info.read().await, 50052);
+        assert_advertised_grpc_port(&*mdns.ble.as_ref().unwrap().device_info.read().await, 50052);
+        assert_advertised_grpc_port(&*ble.advertiser.device_info.read().await, 50052);
+    }
+
+    #[tokio::test]
+    async fn grpc_port_settings_change_waits_for_restart_before_readvertising() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = EmbeddedConfig::default();
+        config.config_path = dir.path().join("embedded.toml");
+        config.discovery.mdns_enabled = false;
+        config.discovery.ble_provision_enabled = false;
+        let ctx = context(config, dir.path()).await;
+        let mut discovery =
+            MdnsDiscovery::new(ctx.config.discovery.clone(), ctx.config.identity.clone());
+        discovery.init(&ctx).await.unwrap();
+        let discovery = Arc::new(discovery);
+        let settings = Arc::new(EmbeddedSettingsManager::new(&ctx.config));
+        let binding = Arc::new(BindingManager::new(ctx.state_store.clone(), 3, 60));
+        binding
+            .seed_dev_binding("test-server", "test-server", "http://127.0.0.1:3000")
+            .await
+            .unwrap();
+        let service = EmbeddedSettingsService::new(
+            binding,
+            settings.clone(),
+            ctx.state_store.clone(),
+            AudioVolumeState::new(AudioVolumeConfig::default()),
+            discovery.clone(),
+            Arc::new(PluginRegistry::new(dir.path().join("plugins"))),
+            Arc::new(MotionRuntime::disabled(ctx.config.motion.clone())),
+        );
+        let mut request = Request::new(UpdateSettingsRequest {
+            settings_json: serde_json::json!({ "discovery": { "grpc_port": 50052 } }).to_string(),
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer local-test".parse().unwrap());
+        let response = service.update_settings(request).await.unwrap().into_inner();
+
+        assert!(response.requires_restart);
+        assert_eq!(
+            settings.snapshot(false).await.settings.discovery.grpc_port,
+            50052
+        );
+        assert_eq!(ctx.config.discovery.grpc_port, 50051);
+        assert_advertised_grpc_port(&*discovery.device_info.read().await, 50051);
+
+        let restarted_config = crate::config::load_config(&ctx.config.config_path).unwrap();
+        let restarted_ctx = context(restarted_config, dir.path()).await;
+        let mut restarted = MdnsDiscovery::new(
+            restarted_ctx.config.discovery.clone(),
+            restarted_ctx.config.identity.clone(),
+        );
+        restarted.init(&restarted_ctx).await.unwrap();
+        assert_advertised_grpc_port(&*restarted.device_info.read().await, 50052);
+    }
 
     #[test]
     fn parses_network_provisioning_payload() {

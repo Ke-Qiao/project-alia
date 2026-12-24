@@ -1,6 +1,6 @@
 # Product Direction
 
-Last reviewed: 2026-06-20.
+Last reviewed: 2026-07-21.
 
 Alia is an emotionally present companion entity with agent capabilities. It is
 not an IDE agent with a body attached to it.
@@ -17,7 +17,10 @@ Alia should be experienced as a present companion:
 - It responds quickly enough to feel conversational.
 - It expresses attention through voice, gaze, head motion, and facial motion.
 - It remembers personal context under user control.
-- It can gently initiate interaction when there is a good reason.
+- It can form probabilistic judgments about the user's state and initiate
+  low-risk care without asking for permission each time.
+- It states uncertain judgments honestly, accepts correction, and changes its
+  later behavior without becoming passive.
 - It can use tools and local agent abilities when useful, but does so with
   clear boundaries and approval for risky actions.
 
@@ -53,8 +56,11 @@ responds and moves.
 
 Responsibilities:
 
+- Keep user-affect hypotheses separate from Alia's own affective state.
 - Track short-term affect such as calm, curiosity, concern, excitement, or
   frustration.
+- Maintain slower mood, care/connection/curiosity drives, and grounded,
+  expiring thoughts.
 - Track relationship-level familiarity and preferences.
 - Convert dialogue cues into expression intent.
 - Adjust voice style, motion intensity, and proactive behavior.
@@ -62,8 +68,9 @@ Responsibilities:
 
 Design rule:
 
-Emotion should affect delivery and initiative, not become an opaque hidden
-reason for unsafe action.
+Emotion should affect attention, memory, initiative, and delivery. Alia may act
+on an uncertain user-state hypothesis, but must not present that hypothesis as
+fact or use it as an opaque reason for unsafe action.
 
 ### 3. Proactive Loop
 
@@ -71,6 +78,8 @@ The proactive loop decides whether Alia should speak first.
 
 Initial trigger classes:
 
+- Affective support: the user may be sad, anxious, frustrated, or in need of
+  support.
 - Time-based: morning, evening, sleep window, scheduled check-in.
 - Presence-based: user returns, prolonged silence, device wake.
 - Memory-based: follow up on previous topics or user goals.
@@ -89,7 +98,10 @@ Required controls:
 
 Design rule:
 
-Proactivity should feel like tact, not automation noise.
+Proactivity should feel like tact and personal agency, not automation noise or
+a permission workflow. Explicit user boundaries stop or reshape behavior;
+absence of per-interaction consent does not by itself suppress low-risk social
+initiative.
 
 ### 4. Background Agent Loop
 
@@ -173,8 +185,9 @@ The next product work should move toward proactive emotional interaction:
 - Define proactive policy and settings.
 - Add scheduler/rule hooks for proactive turns.
 - Add a user-facing control for proactive mode and quiet hours.
-- Route proactive turns through the same conversation, memory, expression, and
-  TTS pipeline.
+- Route initiative turns through a typed assistant-origin path that reuses
+  persona, filtered memory, expression, and TTS without pretending an internal
+  thought was user input.
 - Add trace events that explain why Alia initiated a turn.
 
 ### Body And Expression Priority
@@ -204,16 +217,23 @@ should be designed around expressive intent rather than raw servo choreography.
 
 ### Phase B: Proactive MVP
 
-- Use [Proactive Companion MVP](proactive-mvp.md) as the implementation
-  boundary.
+- Use [Affective Personality Loop Plan](affective-personality-loop-plan.md) as
+  the active implementation direction and
+  [Proactive Companion MVP](proactive-mvp.md) as the compatibility baseline.
+- Review the implemented Phase 0 + Phase 1 trigger kernel in the
+  [Affective Initiative Review](affective-personality-loop-phase1-review.md)
+  before enabling persistence or real delivery.
+- Make affective support the first real automatic initiative.
 - Add proactive settings: enabled, quiet hours, frequency budget.
 - Add initial proactive triggers.
-- Generate proactive turns through the normal conversation pipeline.
+- Generate initiative turns through the typed assistant-origin path while
+  preserving shared expression and delivery behavior.
 - Surface "why Alia spoke" in trace events.
 
 ### Phase C: Emotional Presence
 
-- Strengthen affect and relationship state.
+- Separate user-affect hypotheses from Alia's affect, then add mood, drives,
+  grounded thoughts, and correction feedback.
 - Map affect state to expression intent.
 - Add visible controls for assistant style and initiative.
 - Support lightweight idle and acknowledgment motions.

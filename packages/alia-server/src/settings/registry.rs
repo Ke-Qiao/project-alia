@@ -1,6 +1,7 @@
 //! Core settings registry implementation.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -342,7 +343,7 @@ impl SettingsRegistry {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, toml_str)?;
+        write_private_settings_file(path, toml_str.as_bytes())?;
 
         Ok(())
     }
@@ -383,6 +384,56 @@ impl SettingsRegistry {
         use serde_json::json;
 
         let mut inner = self.inner.write().await;
+
+        let mut chat_profile_options = config
+            .profiles
+            .llm
+            .iter()
+            .filter(|(_, profile)| profile.kind == crate::config::LlmProfileKind::Chat)
+            .map(|(profile_id, _)| profile_id.clone())
+            .collect::<Vec<_>>();
+        chat_profile_options.extend([
+            config.llm.roles.minor.clone(),
+            config.llm.roles.major.clone(),
+            config.llm.roles.default.clone(),
+            "noop".to_string(),
+        ]);
+        chat_profile_options.extend(
+            [
+                config.llm.roles.transcript_correction.as_ref(),
+                config.llm.roles.memory_capture.as_ref(),
+                config.llm.roles.sentence_expression.as_ref(),
+                config.llm.roles.affect_inference.as_ref(),
+                config.llm.roles.initiative_opening.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .cloned(),
+        );
+        chat_profile_options.sort();
+        chat_profile_options.dedup();
+        let chat_profile_option_refs = chat_profile_options
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let optional_chat_profile_options = std::iter::once("")
+            .chain(chat_profile_option_refs.iter().copied())
+            .collect::<Vec<_>>();
+
+        let mut embedding_profile_options = config
+            .profiles
+            .llm
+            .iter()
+            .filter(|(_, profile)| profile.kind == crate::config::LlmProfileKind::Embedding)
+            .map(|(profile_id, _)| profile_id.clone())
+            .collect::<Vec<_>>();
+        embedding_profile_options.extend([config.llm.roles.embedding.clone(), "noop".to_string()]);
+        embedding_profile_options.sort();
+        embedding_profile_options.dedup();
+        let embedding_profile_option_refs = embedding_profile_options
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
 
         let entries = vec![
             // Server
@@ -1116,37 +1167,67 @@ impl SettingsRegistry {
             (
                 "core.llm.roles.minor",
                 json!(config.llm.roles.minor),
-                schema("Minor LLM Profile", "string", true),
+                schema_select("Minor LLM Profile", &chat_profile_option_refs, false),
             ),
             (
                 "core.llm.roles.major",
                 json!(config.llm.roles.major),
-                schema("Major LLM Profile", "string", true),
+                schema_select("Major LLM Profile", &chat_profile_option_refs, false),
             ),
             (
                 "core.llm.roles.transcript_correction",
                 json!(config.llm.roles.transcript_correction),
-                schema("Transcript Correction LLM Profile", "string", true),
+                schema_select(
+                    "Transcript Correction LLM Profile",
+                    &optional_chat_profile_options,
+                    false,
+                ),
             ),
             (
                 "core.llm.roles.memory_capture",
                 json!(config.llm.roles.memory_capture),
-                schema("Memory Capture LLM Profile", "string", true),
+                schema_select(
+                    "Memory Capture LLM Profile",
+                    &optional_chat_profile_options,
+                    false,
+                ),
             ),
             (
                 "core.llm.roles.sentence_expression",
                 json!(config.llm.roles.sentence_expression),
-                schema("Sentence Expression LLM Profile", "string", true),
+                schema_select(
+                    "Sentence Expression LLM Profile",
+                    &optional_chat_profile_options,
+                    false,
+                ),
+            ),
+            (
+                "core.llm.roles.affect_inference",
+                json!(config.llm.roles.affect_inference),
+                schema_select(
+                    "Affect Inference LLM Profile",
+                    &optional_chat_profile_options,
+                    false,
+                ),
+            ),
+            (
+                "core.llm.roles.initiative_opening",
+                json!(config.llm.roles.initiative_opening),
+                schema_select(
+                    "Initiative Opening LLM Profile",
+                    &optional_chat_profile_options,
+                    false,
+                ),
             ),
             (
                 "core.llm.roles.default",
                 json!(config.llm.roles.default),
-                schema("Default LLM Profile", "string", true),
+                schema_select("Default LLM Profile", &chat_profile_option_refs, false),
             ),
             (
                 "core.llm.roles.embedding",
                 json!(config.llm.roles.embedding),
-                schema("Embedding Profile", "string", true),
+                schema_select("Embedding Profile", &embedding_profile_option_refs, true),
             ),
             (
                 "core.modules.stt",
@@ -1180,7 +1261,11 @@ impl SettingsRegistry {
             profile_entries.push((
                 format!("{prefix}.provider"),
                 json!(profile.provider),
-                schema_select("LLM Provider", &provider_option_refs, true),
+                schema_select(
+                    "LLM Provider",
+                    &provider_option_refs,
+                    profile.kind == crate::config::LlmProfileKind::Embedding,
+                ),
             ));
             profile_entries.push((
                 format!("{prefix}.kind"),
@@ -1230,7 +1315,11 @@ impl SettingsRegistry {
                     ));
                     profile_entries.push((
                         format!("{prefix}.api_key"),
-                        json!(provider.api_key),
+                        json!(if provider.api_key_from_env {
+                            ""
+                        } else {
+                            provider.api_key.as_str()
+                        }),
                         schema_secret("OpenAI-Compatible API Key", false),
                     ));
                     profile_entries.push((
@@ -1319,6 +1408,32 @@ impl SettingsRegistry {
             );
         }
     }
+}
+
+#[cfg(unix)]
+fn write_private_settings_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(contents)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_private_settings_file(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(contents)?;
+    Ok(())
 }
 
 // ── Schema helpers ─────────────────────────────────────────────────────

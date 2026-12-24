@@ -68,6 +68,23 @@ Direct response assets stay on disk. Metadata is imported into SQLite from
 `config.json` bundles under the direct response directory. After successful
 import, the bundle config is removed so repeated boots do not re-import it.
 
+New gRPC uploads and bundle imports are confined to the configured managed
+direct-response root. Absolute paths, parent traversal, symlink escapes,
+non-regular files, and client-selected overwrite targets are rejected. Uploaded
+files receive device-generated UUID names.
+
+Direct-response safety limits are intentionally sized for short cues:
+
+- PCM16 RIFF/WAVE only, one or two channels, 8–48 kHz, at most 30 seconds
+- at most 4 MiB per WAV and eight variants per rule
+- at most 32 keywords, with bounded slug/action/keyword lengths
+- bundle `config.json` files at most 64 KiB
+
+Legacy records remain readable for compatibility, but playback checks that the
+target is a regular, non-symlink file within the size limit before reading it.
+There is not yet a managed-directory total quota or reference-counted cleanup;
+those remain separate storage-lifecycle work.
+
 The server can request a direct response by generic action name through
 `alia.audio.AudioStream.PlayDirectResponse`. This keeps server logic independent
 from embedded direct-response storage and lets non-embedded channels ignore or

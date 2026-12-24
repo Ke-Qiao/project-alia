@@ -3,7 +3,6 @@ use tonic::{Request, Status, metadata::MetadataMap};
 use alia_transport::EMBEDDED_CONTROL_SCOPE;
 
 use crate::binding::BindingManager;
-use crate::binding::BindingState;
 
 pub async fn require_auth<T>(binding: &BindingManager, request: &Request<T>) -> Result<(), Status> {
     let token = extract_bearer_token(request.metadata())?;
@@ -28,17 +27,4 @@ pub fn extract_bearer_token(metadata: &MetadataMap) -> Result<String, Status> {
         .strip_prefix("Bearer ")
         .ok_or_else(|| Status::unauthenticated("expected Bearer token"))?;
     Ok(token.to_string())
-}
-
-pub async fn require_auth_if_bound<T>(
-    binding: &BindingManager,
-    request: &Request<T>,
-) -> Result<(), Status> {
-    let status = binding.status().await;
-    if status.state == BindingState::Unbound {
-        return Ok(());
-    }
-
-    let token = extract_bearer_token(request.metadata())?;
-    require_auth_token(binding, &token).await
 }

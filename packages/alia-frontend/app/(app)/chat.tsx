@@ -6,9 +6,10 @@ import { Button } from '@/components/ui/button';
 import { Icon } from '@/components/ui/icon';
 import { Text } from '@/components/ui/text';
 import { Textarea } from '@/components/ui/textarea';
-import { apiRequest, connectConversationStream, normalizeApiPath } from '@/lib/api/client';
+import { authedRequest, connectConversationStream, normalizeApiPath } from '@/lib/api/client';
 import {
   useApproveToolConfirmation,
+  useConversationEvents,
   useConversationMessages,
   useConversations,
   useCreateConversation,
@@ -21,6 +22,10 @@ import type {
   SendConversationMessageResponse,
   ToolConfirmation,
 } from '@/lib/api/types';
+import {
+  indexTrustedInitiativeMessageSources,
+  type InitiativeMessageSource,
+} from '@/lib/chat/initiative-message';
 import { useSession } from '@/lib/session/provider';
 import { useTranslation } from '@/lib/session/use-translation';
 import { cn } from '@/lib/utils';
@@ -64,6 +69,7 @@ type DisplayMessage = {
   content: string;
   pending?: boolean;
   status?: PendingTurnStatus;
+  initiativeSource?: InitiativeMessageSource;
 };
 
 export default function ChatScreen() {
@@ -74,7 +80,7 @@ export default function ChatScreen() {
   const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const desktop = width >= 900;
-  const conversations = useConversations();
+  const conversations = useConversations(100, 5000);
   const createConversation = useCreateConversation();
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [draftMode, setDraftMode] = React.useState(false);
@@ -86,7 +92,8 @@ export default function ChatScreen() {
     () => new Set()
   );
   const [workspaceRefreshToken, setWorkspaceRefreshToken] = React.useState(0);
-  const messages = useConversationMessages(selectedId);
+  const messages = useConversationMessages(selectedId, 1000, pending ? 0 : 5000);
+  const conversationEvents = useConversationEvents(selectedId, 500, undefined, 5000);
   const confirmations = useToolConfirmations(selectedId, undefined, 'all');
   const approveConfirmation = useApproveToolConfirmation();
   const rejectConfirmation = useRejectToolConfirmation();
@@ -132,9 +139,13 @@ export default function ChatScreen() {
     }
   }, [conversations.data, isBusy, requestedConversationId, selectedId]);
 
+  const initiativeSources = React.useMemo(
+    () => indexTrustedInitiativeMessageSources(conversationEvents.data ?? []),
+    [conversationEvents.data]
+  );
   const displayMessages = React.useMemo(
-    () => buildDisplayMessages(messages.data ?? [], pending, selectedId, tr),
-    [messages.data, pending, selectedId, tr]
+    () => buildDisplayMessages(messages.data ?? [], pending, selectedId, tr, initiativeSources),
+    [initiativeSources, messages.data, pending, selectedId, tr]
   );
 
   React.useEffect(() => {
@@ -255,12 +266,11 @@ export default function ChatScreen() {
     abortRef.current = controller;
 
     try {
-      const response = await apiRequest<SendConversationMessageResponse>(
-        session.effectiveBaseUrl,
+      const response = await authedRequest<SendConversationMessageResponse>(
+        session,
         `/api/v1/conversations/${conversationId}/messages`,
         {
           method: 'POST',
-          token: session.accessToken,
           signal: controller.signal,
           body: { content, stream: true, turn_id: turnId },
         }
@@ -415,7 +425,7 @@ export default function ChatScreen() {
                 </Text>
               </Button>
             ) : null}
-            <Button variant="outline" size="sm" onPress={() => conversations.mutate()}>
+            <Button variant="outline" size="sm" onPress={() => refreshAgentState()}>
               <Icon as={RefreshCw} className="size-4" />
               <Text>{tr('chat.refresh')}</Text>
             </Button>
@@ -638,7 +648,14 @@ function MessageBubble({ message }: { message: DisplayMessage }) {
 
   return (
     <View className={cn('gap-1', own ? 'items-end' : 'items-start')}>
-      <Text className="text-muted-foreground px-1 text-xs">{label}</Text>
+      <View className="flex-row flex-wrap items-center gap-2 px-1">
+        <Text className="text-muted-foreground text-xs">{label}</Text>
+        {message.initiativeSource ? (
+          <Badge variant="outline">
+            <Text>{`${tr('chat.initiativeSource')} · Observation #${message.initiativeSource.eventSequence}`}</Text>
+          </Badge>
+        ) : null}
+      </View>
       <View
         className={cn(
           'rounded-lg px-3 py-2',
@@ -675,12 +692,15 @@ function buildDisplayMessages(
   messages: ConversationMessage[],
   pending: PendingTurn | null,
   selectedId: string | null,
-  tr: (key: string) => string
+  tr: (key: string) => string,
+  initiativeSources: ReadonlyMap<string, InitiativeMessageSource>
 ): DisplayMessage[] {
   const display: DisplayMessage[] = messages.map((message) => ({
     id: message.id,
     role: message.role,
     content: message.content,
+    initiativeSource:
+      message.role === 'assistant' ? initiativeSources.get(message.id) : undefined,
   }));
 
   if (pending && pending.conversationId === selectedId) {

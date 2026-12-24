@@ -8,7 +8,7 @@ use alia_proto::sensor::{
     SensorList, SensorReading as ProtoSensorReading, SensorRef,
 };
 
-use super::auth::require_auth_if_bound;
+use super::auth::require_auth;
 use crate::binding::BindingManager;
 use crate::module::sensor::{
     SensorDefinition as EmbeddedSensorDefinition, SensorReading as EmbeddedSensorReading,
@@ -29,7 +29,7 @@ impl SensorService {
 #[tonic::async_trait]
 impl EmbeddedSensorTrait for SensorService {
     async fn list_sensors(&self, request: Request<()>) -> Result<Response<SensorList>, Status> {
-        require_auth_if_bound(&self.binding, &request).await?;
+        require_auth(&self.binding, &request).await?;
         let sensors = self
             .sensors
             .list()
@@ -44,7 +44,7 @@ impl EmbeddedSensorTrait for SensorService {
         &self,
         request: Request<SensorRef>,
     ) -> Result<Response<ProtoSensorReading>, Status> {
-        require_auth_if_bound(&self.binding, &request).await?;
+        require_auth(&self.binding, &request).await?;
         let sensor_id = request.into_inner().sensor_id;
         match self.sensors.read(&sensor_id).await {
             Ok(reading) => Ok(Response::new(reading_to_proto(
@@ -78,7 +78,7 @@ impl EmbeddedSensorTrait for SensorService {
         &self,
         request: Request<SensorCommandRequest>,
     ) -> Result<Response<SensorCommandResponse>, Status> {
-        require_auth_if_bound(&self.binding, &request).await?;
+        require_auth(&self.binding, &request).await?;
         let request = request.into_inner();
         let args = if request.args_json.trim().is_empty() {
             serde_json::json!({})

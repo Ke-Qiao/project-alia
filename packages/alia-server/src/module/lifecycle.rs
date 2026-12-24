@@ -30,6 +30,7 @@ pub enum ModuleHealth {
 }
 
 /// Shared context provided to modules during initialization (dependency injection)
+#[derive(Clone)]
 pub struct ModuleContext {
     pub db: DatabaseConnection,
     pub config: Arc<ServerConfig>,
@@ -64,6 +65,7 @@ pub struct ModuleContext {
     pub transcript_correction_llm: Option<Arc<dyn LlmAdapter>>,
     pub memory_capture_llm: Option<Arc<dyn LlmAdapter>>,
     pub sentence_expression_llm: Option<Arc<dyn LlmAdapter>>,
+    pub affect_inference_llm: Option<Arc<dyn LlmAdapter>>,
     /// Embedding adapter for built-in runtimes that need semantic indexing.
     pub embedding: Option<Arc<dyn EmbeddingAdapter>>,
     /// Cache backend for modules that review or maintain cache entries.

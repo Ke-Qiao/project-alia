@@ -78,3 +78,9 @@ embedding = "embedding"
 # Optional dedicated LLM for sentence-level TTS expression judgement. Omit to
 # use deterministic expression rules only.
 # sentence_expression = "sentence_expression"
+# Optional dedicated semantic affect interpreter. Omit to reuse the configured
+# minor profile. Its output is validated and cannot directly trigger delivery.
+# affect_inference = "affect_inference"
+# Optional dedicated profile for strictly validated initiative opening JSON.
+# Omit to reuse the configured minor profile.
+# initiative_opening = "initiative_opening"

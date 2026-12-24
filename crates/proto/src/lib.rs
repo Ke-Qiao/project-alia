@@ -1,5 +1,8 @@
 pub mod audio {
     tonic::include_proto!("alia.audio");
+
+    /// UploadAudio metadata binding a PCM stream to its preceding PlayAudio request.
+    pub const PLAYBACK_REQUEST_ID_HEADER: &str = "x-alia-playback-request-id";
 }
 
 pub mod binding {

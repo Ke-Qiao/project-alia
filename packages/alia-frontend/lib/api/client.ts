@@ -11,6 +11,8 @@ type RequestOptions = Omit<RequestInit, 'body'> & {
   token?: string | null;
 };
 
+type AuthedRequestOptions = Omit<RequestOptions, 'token'>;
+
 export function normalizeApiPath(
   path: string,
   query?: Record<string, string | number | boolean | null | undefined>
@@ -166,7 +168,50 @@ export async function healthRequest(baseUrl: string | null) {
 }
 
 export function authedFetcher<T>(session: SessionContextShape, path: string) {
-  return apiRequest<T>(session.effectiveBaseUrl, path, { token: session.accessToken });
+  return authedRequest<T>(session, path);
+}
+
+export async function authedRequest<T>(
+  session: SessionContextShape,
+  path: string,
+  options: AuthedRequestOptions = {}
+): Promise<T> {
+  const failedAccessToken = session.accessToken;
+  const requestBaseUrl = session.effectiveBaseUrl;
+  const requestAuthGeneration = session.authGeneration;
+
+  try {
+    return await apiRequest<T>(requestBaseUrl, path, {
+      ...options,
+      token: failedAccessToken,
+    });
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 401 || !failedAccessToken) {
+      throw error;
+    }
+  }
+
+  const refreshedAccessToken = await session.refreshAccessToken(
+    failedAccessToken,
+    requestBaseUrl,
+    requestAuthGeneration
+  );
+
+  try {
+    return await apiRequest<T>(requestBaseUrl, path, {
+      ...options,
+      token: refreshedAccessToken,
+    });
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) {
+      await session.expireAuth({
+        baseUrl: requestBaseUrl,
+        authGeneration: requestAuthGeneration,
+        accessToken: refreshedAccessToken,
+      });
+    }
+    throw error;
+  }
 }
 
 export type ConversationStreamHandlers = {

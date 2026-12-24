@@ -8,14 +8,19 @@ use tokio::sync::RwLock;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
+use crate::affective_shadow::AffectiveShadowService;
 use crate::auth::JwtKeys;
 use crate::channels::{ChannelAdapter, ChannelRegistry, PipelinePolicies, spawn_pipeline};
-use crate::config::{LlmProviderProfileSection, OpenAiApiFamily};
+use crate::config::{LlmProfileKind, LlmProviderProfileSection, OpenAiApiFamily};
 use crate::config::{MemorySection, ServerConfig};
 use crate::event::EventBus;
 use crate::expression::ExpressionRuntime;
+use crate::initiative::{
+    InitiativeOpeningGenerator, LlmInitiativeOpeningGenerator, ServerInitiativeVoiceDispatcher,
+};
 use crate::module::factory;
 use crate::module::lifecycle::{ModuleContext, ModuleHealth, ModuleLifecycle};
+use crate::module::llm_runtime::{InitialLlmRoutes, LlmRuntimeRole, LlmRuntimeRouter};
 use crate::module::registry::ModuleRegistry;
 use crate::plugins::PluginStorageService;
 #[cfg(feature = "plugin-home-assistant")]
@@ -23,7 +28,7 @@ use crate::plugins::home_assistant::HomeAssistantPlugin;
 use crate::proactive::{ProactiveCheckActionExecutor, ProactiveService};
 use crate::providers::adapter::{
     CacheBackend, ConversationBackend, EmbeddingAdapter, LlmAdapter, MemoryBackend,
-    SchedulerBackend, SttAdapter, ToolRegistry, TtsAdapter,
+    PersonaProvider, SchedulerBackend, SttAdapter, ToolRegistry, TtsAdapter,
 };
 use crate::providers::memory::NoopMemory;
 use crate::providers::sensor::{SensorRegistry, SensorRegistryConfig};
@@ -42,8 +47,12 @@ use crate::settings::values::{
     bool_setting, f32_setting, optional_string_setting, string_setting, u64_setting, usize_setting,
 };
 use crate::state::AppState;
+use crate::text_affect_inference::{LlmTextAffectInference, TextAffectInference};
 
-fn apply_startup_settings_to_config(config: &mut ServerConfig, settings: &BTreeMap<String, Value>) {
+pub(crate) fn apply_startup_settings_to_config(
+    config: &mut ServerConfig,
+    settings: &BTreeMap<String, Value>,
+) {
     if let Some(value) = string_setting(settings, "core.modules.stt") {
         config.modules.stt = value;
     }
@@ -72,6 +81,12 @@ fn apply_startup_settings_to_config(config: &mut ServerConfig, settings: &BTreeM
     if let Some(value) = optional_string_setting(settings, "core.llm.roles.sentence_expression") {
         config.llm.roles.sentence_expression = value;
     }
+    if let Some(value) = optional_string_setting(settings, "core.llm.roles.affect_inference") {
+        config.llm.roles.affect_inference = value;
+    }
+    if let Some(value) = optional_string_setting(settings, "core.llm.roles.initiative_opening") {
+        config.llm.roles.initiative_opening = value;
+    }
 
     if let Some(value) = u64_setting(settings, "core.policies.routing.timeout_sec") {
         config.policies.routing.timeout_sec = value;
@@ -96,26 +111,74 @@ fn apply_startup_settings_to_config(config: &mut ServerConfig, settings: &BTreeM
     }
 
     for (provider_id, provider) in &mut config.providers.llm {
-        let LlmProviderProfileSection::OpenAi(openai) = provider else {
-            continue;
-        };
         let prefix = format!("core.providers.llm.{provider_id}");
-        if let Some(value) = string_setting(settings, &format!("{prefix}.api_key")) {
-            openai.api_key = value;
-        }
-        if let Some(value) = string_setting(settings, &format!("{prefix}.base_url")) {
-            openai.base_url = value;
-        }
-        if let Some(value) = string_setting(settings, &format!("{prefix}.api_family")) {
-            openai.api_family = match value.as_str() {
-                "responses" => OpenAiApiFamily::Responses,
-                _ => OpenAiApiFamily::ChatCompletions,
-            };
+        match provider {
+            LlmProviderProfileSection::OpenAi(openai) => {
+                if !openai.api_key_from_env
+                    && let Some(value) = string_setting(settings, &format!("{prefix}.api_key"))
+                {
+                    openai.api_key = value;
+                }
+                if let Some(value) = string_setting(settings, &format!("{prefix}.base_url")) {
+                    openai.base_url = value;
+                }
+                if let Some(value) = string_setting(settings, &format!("{prefix}.api_family")) {
+                    openai.api_family = match value.as_str() {
+                        "responses" => OpenAiApiFamily::Responses,
+                        _ => OpenAiApiFamily::ChatCompletions,
+                    };
+                }
+                if let Some(value) =
+                    bool_setting(settings, &format!("{prefix}.health_probe_enabled"))
+                {
+                    openai.health_probe_enabled = value;
+                }
+            }
+            LlmProviderProfileSection::Anthropic(anthropic) => {
+                if let Some(value) = string_setting(settings, &format!("{prefix}.api_key")) {
+                    anthropic.api_key = value;
+                }
+                if let Some(value) = string_setting(settings, &format!("{prefix}.base_url")) {
+                    anthropic.base_url = value;
+                }
+                if let Some(value) = string_setting(settings, &format!("{prefix}.version")) {
+                    anthropic.version = value;
+                }
+                if let Some(value) =
+                    bool_setting(settings, &format!("{prefix}.health_probe_enabled"))
+                {
+                    anthropic.health_probe_enabled = value;
+                }
+            }
+            LlmProviderProfileSection::Gemini(gemini) => {
+                if let Some(value) = string_setting(settings, &format!("{prefix}.api_key")) {
+                    gemini.api_key = value;
+                }
+                if let Some(value) = string_setting(settings, &format!("{prefix}.base_url")) {
+                    gemini.base_url = value;
+                }
+                if let Some(value) =
+                    bool_setting(settings, &format!("{prefix}.health_probe_enabled"))
+                {
+                    gemini.health_probe_enabled = value;
+                }
+            }
+            LlmProviderProfileSection::Noop => {}
         }
     }
 
     for (profile_id, profile) in &mut config.profiles.llm {
         let prefix = format!("core.profiles.llm.{profile_id}");
+        if let Some(value) = string_setting(settings, &format!("{prefix}.provider")) {
+            profile.provider = value;
+        }
+        if let Some(value) = string_setting(settings, &format!("{prefix}.kind")) {
+            profile.kind = match value.as_str() {
+                "chat" => LlmProfileKind::Chat,
+                "embedding" => LlmProfileKind::Embedding,
+                _ => profile.kind,
+            };
+        }
         if let Some(value) = string_setting(settings, &format!("{prefix}.model")) {
             profile.model = value;
         }
@@ -156,6 +219,8 @@ pub struct ServerBuilder {
     transcript_correction_llm: Option<Box<dyn LlmAdapter>>,
     memory_capture_llm: Option<Box<dyn LlmAdapter>>,
     sentence_expression_llm: Option<Box<dyn LlmAdapter>>,
+    affect_inference_llm: Option<Box<dyn LlmAdapter>>,
+    initiative_opening_llm: Option<Box<dyn LlmAdapter>>,
     stt: Option<Box<dyn SttAdapter>>,
     tts: Option<Box<dyn TtsAdapter>>,
     embedding: Option<Box<dyn EmbeddingAdapter>>,
@@ -181,6 +246,8 @@ impl ServerBuilder {
             transcript_correction_llm: None,
             memory_capture_llm: None,
             sentence_expression_llm: None,
+            affect_inference_llm: None,
+            initiative_opening_llm: None,
             stt: None,
             tts: None,
             embedding: None,
@@ -215,6 +282,16 @@ impl ServerBuilder {
 
     pub fn with_sentence_expression_llm(mut self, llm: impl LlmAdapter + 'static) -> Self {
         self.sentence_expression_llm = Some(Box::new(llm));
+        self
+    }
+
+    pub fn with_affect_inference_llm(mut self, llm: impl LlmAdapter + 'static) -> Self {
+        self.affect_inference_llm = Some(Box::new(llm));
+        self
+    }
+
+    pub fn with_initiative_opening_llm(mut self, llm: impl LlmAdapter + 'static) -> Self {
+        self.initiative_opening_llm = Some(Box::new(llm));
         self
     }
 
@@ -290,6 +367,7 @@ impl ServerBuilder {
             transcript_correction_llm: None,
             memory_capture_llm: None,
             sentence_expression_llm: None,
+            affect_inference_llm: None,
             embedding: None,
             cache: None,
             tools: None,
@@ -297,6 +375,7 @@ impl ServerBuilder {
         };
 
         // Create provider adapters from config; core services are fixed below.
+        let has_minor_llm_override = self.minor_llm.is_some();
         let mut minor_llm = match self.minor_llm {
             Some(llm) => llm,
             None if config.policies.routing.minor_llm_enabled => {
@@ -340,6 +419,36 @@ impl ServerBuilder {
                 .as_deref()
                 .map(|profile| factory::create_llm(&config, profile))
                 .transpose()?,
+        };
+        let affect_inference_profile = config
+            .llm
+            .roles
+            .affect_inference
+            .clone()
+            .unwrap_or_else(|| config.llm.roles.minor.clone());
+        let mut affect_inference_llm = match self.affect_inference_llm {
+            Some(llm) => Some(llm),
+            None if affect_inference_profile == config.llm.roles.minor
+                && (config.policies.routing.minor_llm_enabled || has_minor_llm_override) =>
+            {
+                None
+            }
+            None => Some(factory::create_llm(&config, &affect_inference_profile)?),
+        };
+        let initiative_opening_profile = config
+            .llm
+            .roles
+            .initiative_opening
+            .clone()
+            .unwrap_or_else(|| config.llm.roles.minor.clone());
+        let mut initiative_opening_llm = match self.initiative_opening_llm {
+            Some(llm) => Some(llm),
+            None if initiative_opening_profile == config.llm.roles.minor
+                && (config.policies.routing.minor_llm_enabled || has_minor_llm_override) =>
+            {
+                None
+            }
+            None => Some(factory::create_llm(&config, &initiative_opening_profile)?),
         };
         let mut stt = self
             .stt
@@ -428,6 +537,7 @@ impl ServerBuilder {
             transcript_correction_llm: None,
             memory_capture_llm: None,
             sentence_expression_llm: None,
+            affect_inference_llm: None,
             embedding: None,
             cache: None,
             tools: None,
@@ -458,18 +568,105 @@ impl ServerBuilder {
         if let Some(llm) = sentence_expression_llm.as_mut() {
             init_module(llm.as_mut(), &ctx).await;
         }
-        let minor_llm: Arc<dyn LlmAdapter> = Arc::from(minor_llm);
-        let major_llm: Arc<dyn LlmAdapter> = Arc::from(major_llm);
-        let transcript_correction_llm: Option<Arc<dyn LlmAdapter>> =
-            transcript_correction_llm.map(Arc::from);
-        let memory_capture_llm: Option<Arc<dyn LlmAdapter>> = memory_capture_llm.map(Arc::from);
-        let sentence_expression_llm: Option<Arc<dyn LlmAdapter>> =
-            sentence_expression_llm.map(Arc::from);
-        let default_llm = if config.llm.roles.default == config.llm.roles.minor {
-            minor_llm.clone()
+        if let Some(llm) = affect_inference_llm.as_mut() {
+            init_module(llm.as_mut(), &ctx).await;
+        }
+        if let Some(llm) = initiative_opening_llm.as_mut() {
+            init_module(llm.as_mut(), &ctx).await;
+        }
+        let mut independent_default_llm = if config.llm.roles.default != config.llm.roles.minor
+            && config.llm.roles.default != config.llm.roles.major
+        {
+            Some(factory::create_llm(&config, &config.llm.roles.default)?)
         } else {
-            major_llm.clone()
+            None
         };
+        if let Some(llm) = independent_default_llm.as_mut() {
+            init_module(llm.as_mut(), &ctx).await;
+        }
+
+        let initial_minor_llm: Arc<dyn LlmAdapter> = Arc::from(minor_llm);
+        let initial_major_llm: Arc<dyn LlmAdapter> = Arc::from(major_llm);
+        let initial_transcript_correction_llm: Option<Arc<dyn LlmAdapter>> =
+            transcript_correction_llm.map(Arc::from);
+        let initial_memory_capture_llm: Option<Arc<dyn LlmAdapter>> =
+            memory_capture_llm.map(Arc::from);
+        let initial_sentence_expression_llm: Option<Arc<dyn LlmAdapter>> =
+            sentence_expression_llm.map(Arc::from);
+        let initial_affect_inference_llm: Option<Arc<dyn LlmAdapter>> =
+            affect_inference_llm.map(Arc::from);
+        let initial_initiative_opening_llm: Option<Arc<dyn LlmAdapter>> =
+            initiative_opening_llm.map(Arc::from);
+        let initial_affect_inference_adapter = initial_affect_inference_llm
+            .clone()
+            .unwrap_or_else(|| initial_minor_llm.clone());
+        let initial_initiative_opening_adapter = initial_initiative_opening_llm
+            .clone()
+            .unwrap_or_else(|| initial_minor_llm.clone());
+        let initial_default_llm = if let Some(llm) = independent_default_llm {
+            Arc::from(llm)
+        } else if config.llm.roles.default == config.llm.roles.minor {
+            initial_minor_llm.clone()
+        } else {
+            initial_major_llm.clone()
+        };
+        let llm_runtime = Arc::new(LlmRuntimeRouter::new(
+            (*config).clone(),
+            ctx.clone(),
+            InitialLlmRoutes {
+                default: (config.llm.roles.default.clone(), initial_default_llm),
+                minor: (config.llm.roles.minor.clone(), initial_minor_llm),
+                major: (config.llm.roles.major.clone(), initial_major_llm),
+                transcript_correction: config
+                    .llm
+                    .roles
+                    .transcript_correction
+                    .clone()
+                    .zip(initial_transcript_correction_llm),
+                memory_capture: config
+                    .llm
+                    .roles
+                    .memory_capture
+                    .clone()
+                    .zip(initial_memory_capture_llm),
+                sentence_expression: config
+                    .llm
+                    .roles
+                    .sentence_expression
+                    .clone()
+                    .zip(initial_sentence_expression_llm),
+                affect_inference: (
+                    affect_inference_profile.clone(),
+                    initial_affect_inference_adapter,
+                ),
+                initiative_opening: (
+                    initiative_opening_profile.clone(),
+                    initial_initiative_opening_adapter,
+                ),
+            },
+        ));
+        let default_llm = llm_runtime.adapter(LlmRuntimeRole::Default);
+        let minor_llm = llm_runtime.adapter(LlmRuntimeRole::Minor);
+        let major_llm = llm_runtime.adapter(LlmRuntimeRole::Major);
+        let transcript_correction_llm =
+            Some(llm_runtime.adapter(LlmRuntimeRole::TranscriptCorrection));
+        let memory_capture_llm = Some(llm_runtime.adapter(LlmRuntimeRole::MemoryCapture));
+        let sentence_expression_llm = Some(llm_runtime.adapter(LlmRuntimeRole::SentenceExpression));
+        let affect_inference_llm = Some(llm_runtime.adapter(LlmRuntimeRole::AffectInference));
+        let initiative_opening_llm = Some(llm_runtime.adapter(LlmRuntimeRole::InitiativeOpening));
+
+        let text_affect_inference: Arc<dyn TextAffectInference> =
+            Arc::new(LlmTextAffectInference::new(
+                affect_inference_llm
+                    .as_ref()
+                    .expect("runtime affect route should exist")
+                    .clone(),
+                affect_inference_profile,
+            ));
+        let initiative_opening_adapter = initiative_opening_llm
+            .as_ref()
+            .expect("runtime initiative route should exist")
+            .clone();
         let ctx = ModuleContext {
             llm: Some(default_llm.clone()),
             minor_llm: Some(minor_llm.clone()),
@@ -477,6 +674,7 @@ impl ServerBuilder {
             transcript_correction_llm: transcript_correction_llm.clone(),
             memory_capture_llm: memory_capture_llm.clone(),
             sentence_expression_llm: sentence_expression_llm.clone(),
+            affect_inference_llm: affect_inference_llm.clone(),
             ..ctx
         };
         init_module(stt.as_mut(), &ctx).await;
@@ -551,6 +749,13 @@ impl ServerBuilder {
 
         init_module(skills.as_mut(), &ctx).await;
         init_module(persona.as_mut(), &ctx).await;
+        let persona: Arc<dyn PersonaProvider> = Arc::from(persona);
+        let initiative_opening_generator: Arc<dyn InitiativeOpeningGenerator> =
+            Arc::new(LlmInitiativeOpeningGenerator::new(
+                initiative_opening_adapter,
+                persona.clone(),
+                initiative_opening_profile,
+            ));
         init_module(router.as_mut(), &ctx).await;
         init_module(insights.as_mut(), &ctx).await;
         init_module(rule_engine.as_mut(), &ctx).await;
@@ -596,6 +801,11 @@ impl ServerBuilder {
             transcript_correction_llm,
             memory_capture_llm,
             sentence_expression_llm,
+            affect_inference_llm,
+            initiative_opening_llm,
+            text_affect_inference,
+            initiative_opening_generator,
+            llm_runtime,
             stt: Arc::from(stt),
             tts: Arc::from(tts),
             embedding: embedding_arc,
@@ -603,7 +813,7 @@ impl ServerBuilder {
             memory: memory_arc,
             cache: cache_arc,
             skills: Arc::from(skills),
-            persona: Arc::from(persona),
+            persona,
             insights: Arc::from(insights),
             router: Arc::from(router),
             rule_engine: Arc::from(rule_engine),
@@ -616,16 +826,8 @@ impl ServerBuilder {
         // Start modules (scheduler first since it was init'd first)
         tracing::info!("starting modules...");
         start_module(registry.scheduler.as_ref()).await;
-        start_module(registry.minor_llm.as_ref()).await;
-        start_module(registry.major_llm.as_ref()).await;
-        if let Some(llm) = &registry.transcript_correction_llm {
-            start_module(llm.as_ref()).await;
-        }
-        if let Some(llm) = &registry.memory_capture_llm {
-            start_module(llm.as_ref()).await;
-        }
-        if let Some(llm) = &registry.sentence_expression_llm {
-            start_module(llm.as_ref()).await;
+        if let Err(error) = registry.llm_runtime.start_current().await {
+            tracing::warn!(error = ?error, "runtime LLM routes failed to start");
         }
         start_module(registry.stt.as_ref()).await;
         start_module(registry.tts.as_ref()).await;
@@ -642,6 +844,19 @@ impl ServerBuilder {
         for ext in &registry.extensions {
             start_module(ext.as_ref()).await;
         }
+
+        let initiative_voice_dispatcher = Arc::new(ServerInitiativeVoiceDispatcher::new(
+            channel_registry.clone(),
+            registry.tts.clone(),
+        ));
+        let affective_shadow = Arc::new(
+            AffectiveShadowService::with_generators_and_voice_dispatcher(
+                self.db.clone(),
+                registry.text_affect_inference.clone(),
+                registry.initiative_opening_generator.clone(),
+                initiative_voice_dispatcher,
+            ),
+        );
 
         // Start channels
         for channel in channel_registry.list().await {
@@ -670,6 +885,8 @@ impl ServerBuilder {
                 "channel started"
             );
         }
+        let _affective_shadow_worker =
+            affective_shadow.spawn(self.event_bus.clone(), self.cancel_token.clone());
 
         // Build JWT keys
         let jwt_keys = JwtKeys::new(&config.auth.jwt_secret);
@@ -704,6 +921,8 @@ impl ServerBuilder {
             db: self.db,
             channels: channel_registry,
             event_bus: self.event_bus,
+            affective_shadow,
+            affective_lab_previews: crate::api::affective_lab::AffectiveLabPreviewStore::new(),
             artifacts: artifact_registry,
             plugin_storage,
             proactive,
@@ -890,7 +1109,12 @@ mod tests {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut config = ServerConfig::load(&workspace.join("config/server.example.toml")).unwrap();
         config.llm.roles.sentence_expression = Some("sentence_expression".to_string());
-        let major_provider = config.profiles.llm["major"].provider.clone();
+        config
+            .profiles
+            .llm
+            .get_mut("initiative_opening")
+            .unwrap()
+            .kind = LlmProfileKind::Embedding;
         let settings = BTreeMap::from([
             (
                 "core.policies.routing.minor_llm_enabled".to_string(),
@@ -910,25 +1134,29 @@ mod tests {
             ("core.modules.tts".to_string(), json!("noop")),
             ("core.llm.roles.default".to_string(), json!("major")),
             ("core.llm.roles.embedding".to_string(), json!("embedding")),
+            (
+                "core.llm.roles.affect_inference".to_string(),
+                json!("minor"),
+            ),
+            (
+                "core.llm.roles.initiative_opening".to_string(),
+                json!("initiative_opening"),
+            ),
             ("core.llm.roles.sentence_expression".to_string(), json!("")),
             (
-                format!("core.providers.llm.{major_provider}.api_key"),
-                json!("deepseek-test-key"),
+                "core.profiles.llm.initiative_opening.provider".to_string(),
+                json!("anthropic"),
             ),
             (
-                format!("core.providers.llm.{major_provider}.base_url"),
-                json!("https://api.deepseek.com"),
+                "core.profiles.llm.initiative_opening.kind".to_string(),
+                json!("chat"),
             ),
             (
-                format!("core.providers.llm.{major_provider}.api_family"),
-                json!("chat_completions"),
+                "core.profiles.llm.initiative_opening.model".to_string(),
+                json!("dummy-opening-model"),
             ),
             (
-                "core.profiles.llm.major.model".to_string(),
-                json!("deepseek-v4-flash"),
-            ),
-            (
-                "core.profiles.llm.major.max_output_tokens".to_string(),
+                "core.profiles.llm.initiative_opening.max_output_tokens".to_string(),
                 json!(1024),
             ),
             (
@@ -942,9 +1170,17 @@ mod tests {
         assert_eq!(config.modules.stt, "noop");
         assert_eq!(config.modules.tts, "noop");
         assert_eq!(config.llm.roles.sentence_expression, None);
+        assert_eq!(config.llm.roles.affect_inference.as_deref(), Some("minor"));
+        assert_eq!(
+            config.llm.roles.initiative_opening.as_deref(),
+            Some("initiative_opening")
+        );
         assert!(!config.policies.routing.minor_llm_enabled);
-        assert_eq!(config.profiles.llm["major"].model, "deepseek-v4-flash");
-        assert_eq!(config.profiles.llm["major"].request.max_output_tokens, 1024);
+        let initiative_opening = &config.profiles.llm["initiative_opening"];
+        assert_eq!(initiative_opening.provider, "anthropic");
+        assert_eq!(initiative_opening.kind, LlmProfileKind::Chat);
+        assert_eq!(initiative_opening.model, "dummy-opening-model");
+        assert_eq!(initiative_opening.request.max_output_tokens, 1024);
         assert_eq!(config.profiles.llm["embedding"].dimensions, Some(1536));
         assert!(config.policies.memory.enabled);
         assert_eq!(
@@ -953,14 +1189,94 @@ mod tests {
         );
         assert_eq!(config.policies.memory.graph_depth, 3);
         assert!(!config.policies.memory.consolidation_enabled);
+    }
 
-        match config.providers.llm.get(&major_provider).unwrap() {
+    #[test]
+    fn startup_settings_override_registered_llm_provider_families() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut config = ServerConfig::load(&workspace.join("config/server.example.toml")).unwrap();
+        let settings = BTreeMap::from([
+            (
+                "core.providers.llm.local_openai.api_key".to_string(),
+                json!("dummy-openai-compatible-key"),
+            ),
+            (
+                "core.providers.llm.local_openai.base_url".to_string(),
+                json!("http://openai-compatible.invalid/v1"),
+            ),
+            (
+                "core.providers.llm.local_openai.api_family".to_string(),
+                json!("responses"),
+            ),
+            (
+                "core.providers.llm.anthropic.api_key".to_string(),
+                json!("dummy-anthropic-key"),
+            ),
+            (
+                "core.providers.llm.anthropic.base_url".to_string(),
+                json!("http://anthropic.invalid/v1"),
+            ),
+            (
+                "core.providers.llm.gemini.api_key".to_string(),
+                json!("dummy-gemini-key"),
+            ),
+            (
+                "core.providers.llm.gemini.base_url".to_string(),
+                json!("http://gemini.invalid/v1beta"),
+            ),
+        ]);
+
+        apply_startup_settings_to_config(&mut config, &settings);
+
+        match config.providers.llm.get("local_openai").unwrap() {
             LlmProviderProfileSection::OpenAi(provider) => {
-                assert_eq!(provider.api_key, "deepseek-test-key");
-                assert_eq!(provider.base_url, "https://api.deepseek.com");
-                assert_eq!(provider.api_family, OpenAiApiFamily::ChatCompletions);
+                assert_eq!(provider.api_key, "dummy-openai-compatible-key");
+                assert_eq!(provider.base_url, "http://openai-compatible.invalid/v1");
+                assert_eq!(provider.api_family, OpenAiApiFamily::Responses);
             }
             other => panic!("expected OpenAI-compatible provider, got {other:?}"),
         }
+        match config.providers.llm.get("anthropic").unwrap() {
+            LlmProviderProfileSection::Anthropic(provider) => {
+                assert_eq!(provider.api_key, "dummy-anthropic-key");
+                assert_eq!(provider.base_url, "http://anthropic.invalid/v1");
+            }
+            other => panic!("expected Anthropic provider, got {other:?}"),
+        }
+        match config.providers.llm.get("gemini").unwrap() {
+            LlmProviderProfileSection::Gemini(provider) => {
+                assert_eq!(provider.api_key, "dummy-gemini-key");
+                assert_eq!(provider.base_url, "http://gemini.invalid/v1beta");
+            }
+            other => panic!("expected Gemini provider, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn environment_injected_provider_key_wins_over_persisted_settings() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut config = ServerConfig::load(&workspace.join("config/server.example.toml")).unwrap();
+        let LlmProviderProfileSection::OpenAi(provider) =
+            config.providers.llm.get_mut("local_openai").unwrap()
+        else {
+            panic!("local_openai should use the OpenAI-compatible provider");
+        };
+        provider.api_key = "dummy-environment-key".to_string();
+        provider.api_key_from_env = true;
+
+        let settings = BTreeMap::from([(
+            "core.providers.llm.local_openai.api_key".to_string(),
+            json!("dummy-persisted-key"),
+        )]);
+
+        apply_startup_settings_to_config(&mut config, &settings);
+
+        let LlmProviderProfileSection::OpenAi(provider) =
+            config.providers.llm.get("local_openai").unwrap()
+        else {
+            panic!("local_openai should use the OpenAI-compatible provider");
+        };
+        assert_eq!(provider.api_key, "dummy-environment-key");
+        assert!(provider.api_key_from_env);
     }
 }

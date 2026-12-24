@@ -24,6 +24,9 @@ pub enum AppError {
     #[error("rate limited")]
     RateLimited,
 
+    #[error("processing: {0}")]
+    Processing(String),
+
     // --- Internal errors (details not exposed to users) ---
     #[error("database error")]
     Database(#[source] sea_orm::DbErr),
@@ -75,6 +78,7 @@ impl IntoResponse for AppError {
                 "RATE_LIMITED",
                 "too many requests".into(),
             ),
+            Self::Processing(message) => (StatusCode::CONFLICT, "PROCESSING", message.clone()),
             Self::Database(e) => {
                 tracing::error!(error = ?e, "database error");
                 (

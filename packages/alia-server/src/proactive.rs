@@ -15,9 +15,7 @@ use crate::entity::{chat_session, proactive_attempt, proactive_user_state};
 use crate::event::EventBus;
 use crate::module::ModuleRegistry;
 use crate::module::lifecycle::{ModuleHealth, ModuleLifecycle};
-use crate::providers::adapter::{
-    ActionContext, ActionExecutor, ConversationEventEntry, MemoryListOpts,
-};
+use crate::providers::adapter::{ActionContext, ActionExecutor, ConversationEventEntry};
 use crate::settings::SettingsRegistry;
 use crate::state::AppState;
 
@@ -30,7 +28,6 @@ const TRIGGER_EVENT_NOTICE: &str = "event_notice";
 
 const STATUS_CANDIDATE: &str = "candidate";
 const STATUS_SUPPRESSED: &str = "suppressed";
-const STATUS_SPOKEN: &str = "spoken";
 const STATUS_FAILED: &str = "failed";
 const STATUS_FEEDBACK: &str = "feedback";
 
@@ -205,7 +202,7 @@ impl ProactiveService {
         trigger_source: impl Into<String>,
     ) -> anyhow::Result<ProactiveCheckResponse> {
         let policy = self.load_policy().await;
-        let trigger_type = normalize_trigger_type(request.trigger_type.as_deref());
+        let trigger_type = normalize_trigger_type(request.trigger_type.as_deref())?;
         let reason = request
             .reason
             .unwrap_or_else(|| default_reason_for_trigger(&trigger_type).to_string());
@@ -287,9 +284,7 @@ impl ProactiveService {
             });
         }
 
-        let prompt = self
-            .build_proactive_prompt(user_id, &trigger_type, &reason, manual_override)
-            .await;
+        let prompt = Self::build_proactive_prompt(&trigger_type, &reason, manual_override);
         let channel = ProactiveTextChannel::new(DEFAULT_PROACTIVE_CHANNEL_ID);
         let target = ChannelTarget {
             user_id: user_id.to_string(),
@@ -311,10 +306,11 @@ impl ProactiveService {
         {
             Ok(turn) if !turn.interrupted && !turn.text.trim().is_empty() => {
                 let preview = preview(&turn.text, 240);
+                let accounting = undelivered_generation_accounting();
                 attempt = self
                     .finish_attempt(
                         attempt,
-                        STATUS_SPOKEN,
+                        accounting.status,
                         Some(turn.turn_id),
                         None,
                         Some(preview),
@@ -327,8 +323,8 @@ impl ProactiveService {
                         state,
                         Some(attempt.id),
                         Some(turn.turn_id),
-                        Some(Utc::now()),
-                        Some(1),
+                        accounting.spoken_at,
+                        accounting.unread_increment,
                     )
                     .await?;
                 Ok(ProactiveCheckResponse {
@@ -688,48 +684,7 @@ impl ProactiveService {
         Ok(active.update(&self.db).await?)
     }
 
-    async fn build_proactive_prompt(
-        &self,
-        user_id: Uuid,
-        trigger_type: &str,
-        reason: &str,
-        manual_override: bool,
-    ) -> String {
-        let memory_lines = if trigger_type == TRIGGER_MEMORY_FOLLOW_UP {
-            self.modules
-                .memory
-                .list(
-                    user_id,
-                    MemoryListOpts {
-                        max_results: Some(3),
-                        layers: None,
-                    },
-                )
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|memory| {
-                    memory
-                        .summary
-                        .filter(|summary| !summary.trim().is_empty())
-                        .unwrap_or(memory.content)
-                })
-                .take(3)
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-
-        let memory_section = if memory_lines.is_empty() {
-            "No selected memory snippets.".to_string()
-        } else {
-            memory_lines
-                .into_iter()
-                .map(|line| format!("- {}", preview(&line, 160)))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-
+    fn build_proactive_prompt(trigger_type: &str, reason: &str, manual_override: bool) -> String {
         format!(
             "You are Alia, a personal desktop companion. Generate one short proactive assistant message.\n\
              Requirements:\n\
@@ -741,7 +696,7 @@ impl ProactiveService {
              Trigger type: {trigger_type}\n\
              Trigger reason: {reason}\n\
              Manual check: {manual_override}\n\
-             Relevant memories:\n{memory_section}"
+             For memory follow-up, use only the typed trigger reason above. No raw memory snippets are available yet."
         )
     }
 
@@ -866,11 +821,13 @@ fn contains_sensitive_topic(reason: &str, sensitive_topics: &[String]) -> bool {
         .any(|topic| reason.contains(&topic))
 }
 
-fn normalize_trigger_type(value: Option<&str>) -> String {
-    match value.unwrap_or(TRIGGER_TIME_CHECK_IN).trim() {
-        TRIGGER_MEMORY_FOLLOW_UP => TRIGGER_MEMORY_FOLLOW_UP.to_string(),
-        TRIGGER_EVENT_NOTICE => TRIGGER_EVENT_NOTICE.to_string(),
-        _ => TRIGGER_TIME_CHECK_IN.to_string(),
+fn normalize_trigger_type(value: Option<&str>) -> anyhow::Result<String> {
+    let value = value.unwrap_or(TRIGGER_TIME_CHECK_IN).trim();
+    match value {
+        TRIGGER_TIME_CHECK_IN | TRIGGER_MEMORY_FOLLOW_UP | TRIGGER_EVENT_NOTICE => {
+            Ok(value.to_string())
+        }
+        other => anyhow::bail!("unsupported proactive trigger_type: {other}"),
     }
 }
 
@@ -963,6 +920,23 @@ fn preview(value: &str, max_chars: usize) -> String {
         result.push('…');
     }
     result
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AttemptAccounting {
+    status: &'static str,
+    spoken_at: Option<DateTime<Utc>>,
+    unread_increment: Option<i32>,
+}
+
+fn undelivered_generation_accounting() -> AttemptAccounting {
+    // Phase 0 preserves the existing public status vocabulary. `generated=true`
+    // and `message_preview` expose the draft without claiming delivery.
+    AttemptAccounting {
+        status: STATUS_CANDIDATE,
+        spoken_at: None,
+        unread_increment: None,
+    }
 }
 
 pub struct ProactiveCheckActionExecutor {
@@ -1075,6 +1049,36 @@ mod tests {
             created_at: now.into(),
             updated_at: now.into(),
         }
+    }
+
+    #[test]
+    fn trigger_normalization_defaults_but_rejects_unknown_values() {
+        assert_eq!(normalize_trigger_type(None).unwrap(), TRIGGER_TIME_CHECK_IN);
+        assert_eq!(
+            normalize_trigger_type(Some(TRIGGER_MEMORY_FOLLOW_UP)).unwrap(),
+            TRIGGER_MEMORY_FOLLOW_UP
+        );
+        assert!(normalize_trigger_type(Some("unknown")).is_err());
+        assert!(normalize_trigger_type(Some("")).is_err());
+    }
+
+    #[test]
+    fn memory_follow_up_prompt_uses_typed_reason_without_raw_snippet_section() {
+        let reason = "Ask whether the user's presentation went well";
+        let prompt =
+            ProactiveService::build_proactive_prompt(TRIGGER_MEMORY_FOLLOW_UP, reason, false);
+
+        assert!(prompt.contains(reason));
+        assert!(!prompt.contains("Relevant memories:"));
+    }
+
+    #[test]
+    fn undelivered_generation_does_not_claim_delivery_or_consume_spoken_budget() {
+        let accounting = undelivered_generation_accounting();
+
+        assert_eq!(accounting.status, STATUS_CANDIDATE);
+        assert_eq!(accounting.spoken_at, None);
+        assert_eq!(accounting.unread_increment, None);
     }
 
     #[test]

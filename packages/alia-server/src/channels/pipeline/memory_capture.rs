@@ -156,6 +156,7 @@ pub async fn capture_turn_memory(
     let llm = modules
         .memory_capture_llm
         .as_deref()
+        .filter(|llm| llm.is_available())
         .unwrap_or_else(|| modules.minor_llm.as_ref());
     capture_turn_memory_with_backends(llm, modules.memory.as_ref(), pending, memory_config).await
 }
@@ -185,8 +186,8 @@ async fn llm_selected_turn_memory(
     pending: &PendingTextPersistence,
     memory_config: &MemorySection,
 ) -> MemoryCaptureTrace {
-    let model = llm.name().to_string();
-    if llm.name() == "noop_llm" {
+    let model = llm.runtime_provider();
+    if !llm.is_available() {
         tracing::debug!("memory capture skipped because minor LLM is unavailable");
         return MemoryCaptureTrace::skipped(MemoryCaptureMode::LlmSelected, "llm_unavailable");
     }

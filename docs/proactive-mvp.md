@@ -1,6 +1,16 @@
 # Proactive Companion MVP
 
-Last reviewed: 2026-06-20.
+Last reviewed: 2026-07-21.
+
+> Product-direction note (2026-07-20): this document remains a description of
+> the existing proactive MVP and compatibility surface. The active target for
+> autonomous affective initiative, including inference-driven comfort without
+> per-interaction permission, is
+> [Affective Personality Loop Plan](affective-personality-loop-plan.md).
+> Its Phase 0 + Phase 1 behavior kernel and origin isolation are implemented
+> and submitted in the
+> [Affective Initiative Review](affective-personality-loop-phase1-review.md);
+> production persistence and real delivery remain disabled.
 
 This document defines the first proactive behavior slice for Alia. The goal is
 to make Alia feel present and considerate, not to turn it into an unrestricted

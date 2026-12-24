@@ -15,11 +15,13 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 
 use crate::config::{
-    LlmProfileKind, LlmProviderProfileRef, LlmRequestOptionsSection, OpenAiApiFamily, ServerConfig,
+    LlmProfileKind, LlmProviderProfileRef, LlmRequestOptionsSection, OpenAiApiFamily,
+    OpenAiReasoningModeApi, ReasoningMode, ServerConfig,
 };
 use crate::module::lifecycle::{ModuleContext, ModuleHealth, ModuleLifecycle};
 use crate::providers::adapter::{
-    ChatMessage, LlmAdapter, LlmCapabilities, LlmResponse, LlmToolCall, ToolDefinition,
+    ChatMessage, LlmAdapter, LlmCapabilities, LlmChatCompletion, LlmCompletionMetadata,
+    LlmFinishReason, LlmResponse, LlmToolCall, ToolDefinition,
 };
 use crate::providers::llm::errors::{classify_http_error, classify_transport_error};
 use crate::providers::llm::streaming::SseDecoder;
@@ -49,6 +51,13 @@ struct ChatRequest {
     tool_choice: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<OpenAiThinkingControl>,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiThinkingControl {
+    r#type: ReasoningMode,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -156,6 +165,8 @@ struct ChatResponse {
 #[derive(Debug, Deserialize)]
 struct Choice {
     message: OpenAiMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 /// OpenAI streaming response chunk
@@ -241,9 +252,11 @@ pub struct OpenAiLlm {
 struct OpenAiConfig {
     provider_id: String,
     api_key: String,
+    api_key_from_env: bool,
     base_url: String,
     model: String,
     api_family: OpenAiApiFamily,
+    reasoning_mode_api: OpenAiReasoningModeApi,
     request: LlmRequestOptionsSection,
     health_probe_enabled: bool,
 }
@@ -260,9 +273,11 @@ impl OpenAiLlm {
             config: Arc::new(RwLock::new(OpenAiConfig {
                 provider_id: "openai".to_string(),
                 api_key: String::new(),
+                api_key_from_env: false,
                 base_url: "https://api.openai.com/v1".to_string(),
                 model: "gpt-4o".to_string(),
                 api_family: OpenAiApiFamily::ChatCompletions,
+                reasoning_mode_api: OpenAiReasoningModeApi::None,
                 request: LlmRequestOptionsSection::default(),
                 health_probe_enabled: false,
             })),
@@ -297,6 +312,7 @@ impl OpenAiLlm {
             ),
             tools,
             response_format: openai_chat_response_format(&config.request),
+            thinking: openai_chat_thinking(&config),
         };
 
         let response = self
@@ -402,9 +418,11 @@ impl ModuleLifecycle for OpenAiLlm {
         let mut config = self.config.write().await;
         config.provider_id = profile.provider.clone();
         config.api_key = provider.api_key.clone();
+        config.api_key_from_env = provider.api_key_from_env;
         config.base_url = provider.base_url.clone();
         config.model = profile.model.clone();
         config.api_family = provider.api_family;
+        config.reasoning_mode_api = provider.reasoning_mode_api;
         config.request = profile.request.clone();
         config.health_probe_enabled = provider.health_probe_enabled;
 
@@ -458,7 +476,9 @@ impl ModuleLifecycle for OpenAiLlm {
         let mut config = self.config.write().await;
 
         let provider_api_key = format!("core.providers.llm.{}.api_key", config.provider_id);
-        if let Some(value) = string_setting(updates, &provider_api_key) {
+        if !config.api_key_from_env
+            && let Some(value) = string_setting(updates, &provider_api_key)
+        {
             config.api_key = value;
             applied.push(provider_api_key);
         }
@@ -507,7 +527,7 @@ impl ModuleLifecycle for OpenAiLlm {
 impl LlmAdapter for OpenAiLlm {
     async fn llm_capabilities(&self) -> LlmCapabilities {
         let config = self.config.read().await;
-        let mut capabilities = LlmCapabilities::minimal(self.name());
+        let mut capabilities = LlmCapabilities::minimal(config.provider_id.clone());
         capabilities.supports_streaming = true;
         capabilities.supports_tool_calling = true;
         capabilities.supports_streaming_tool_calls =
@@ -516,6 +536,9 @@ impl LlmAdapter for OpenAiLlm {
         capabilities.supports_json_mode = true;
         capabilities.supports_vision = true;
         capabilities.supports_parallel_tool_calls = true;
+        capabilities.supports_reasoning_mode_control = config.reasoning_mode_api
+            == OpenAiReasoningModeApi::DeepseekThinking
+            && config.api_family == OpenAiApiFamily::ChatCompletions;
         capabilities.max_output_tokens = Some(config.request.max_output_tokens);
         capabilities.provider_specific.insert(
             "api_family".to_string(),
@@ -531,20 +554,28 @@ impl LlmAdapter for OpenAiLlm {
     }
 
     async fn chat(&self, messages: &[ChatMessage]) -> anyhow::Result<String> {
+        Ok(self.chat_completion(messages).await?.content)
+    }
+
+    async fn chat_completion(&self, messages: &[ChatMessage]) -> anyhow::Result<LlmChatCompletion> {
         if self.config.read().await.api_family == OpenAiApiFamily::Responses {
             let response = self.responses_internal(messages, false, None).await?;
             let value: Value = response.json().await?;
-            return Ok(parse_responses_output(&value).content);
+            let output = parse_responses_output(&value);
+            return Ok(LlmChatCompletion {
+                content: output.content,
+                metadata: LlmCompletionMetadata {
+                    finish_reason: openai_responses_finish_reason(
+                        &value,
+                        !output.tool_calls.is_empty(),
+                    ),
+                },
+            });
         }
 
         let response = self.chat_internal(messages, false, None).await?;
         let chat_response: ChatResponse = response.json().await?;
-
-        chat_response
-            .choices
-            .first()
-            .map(|c| c.message.content.clone().unwrap_or_default())
-            .ok_or_else(|| anyhow::anyhow!("No response from OpenAI"))
+        openai_chat_completion(chat_response)
     }
 
     async fn chat_with_tools(
@@ -827,13 +858,70 @@ fn parse_responses_output(value: &Value) -> LlmResponse {
     response
 }
 
+fn openai_chat_thinking(config: &OpenAiConfig) -> Option<OpenAiThinkingControl> {
+    if config.reasoning_mode_api != OpenAiReasoningModeApi::DeepseekThinking
+        || config.api_family != OpenAiApiFamily::ChatCompletions
+    {
+        return None;
+    }
+    config
+        .request
+        .reasoning_mode
+        .map(|mode| OpenAiThinkingControl { r#type: mode })
+}
+
+fn openai_chat_completion(response: ChatResponse) -> anyhow::Result<LlmChatCompletion> {
+    let choice = response
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("No response from OpenAI"))?;
+    Ok(LlmChatCompletion {
+        content: choice.message.content.unwrap_or_default(),
+        metadata: LlmCompletionMetadata {
+            finish_reason: normalize_openai_finish_reason(choice.finish_reason.as_deref()),
+        },
+    })
+}
+
+fn normalize_openai_finish_reason(raw: Option<&str>) -> Option<LlmFinishReason> {
+    raw.map(|reason| match reason {
+        "stop" => LlmFinishReason::Stop,
+        "length" | "max_tokens" | "max_output_tokens" => LlmFinishReason::MaxOutputTokens,
+        "tool_calls" | "function_call" => LlmFinishReason::ToolCall,
+        "content_filter" => LlmFinishReason::ContentFilter,
+        "refusal" => LlmFinishReason::Refusal,
+        _ => LlmFinishReason::Other,
+    })
+}
+
+fn openai_responses_finish_reason(value: &Value, has_tool_calls: bool) -> Option<LlmFinishReason> {
+    match value.get("status").and_then(Value::as_str) {
+        Some("completed") if has_tool_calls => Some(LlmFinishReason::ToolCall),
+        Some("completed") => Some(LlmFinishReason::Stop),
+        Some("incomplete") => {
+            let reason = value
+                .get("incomplete_details")
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str);
+            Some(match reason {
+                Some("max_output_tokens" | "max_tokens" | "length") => {
+                    LlmFinishReason::MaxOutputTokens
+                }
+                Some("content_filter") => LlmFinishReason::ContentFilter,
+                _ => LlmFinishReason::Other,
+            })
+        }
+        Some(_) => Some(LlmFinishReason::Other),
+        None => None,
+    }
+}
+
 fn openai_chat_tool_choice(
     tools: Option<&Vec<OpenAiTool>>,
     configured: Option<&str>,
 ) -> Option<&'static str> {
-    if tools.is_none() {
-        return None;
-    }
+    tools?;
     match configured {
         Some("none") => Some("none"),
         Some("required") => Some("required"),
@@ -882,6 +970,25 @@ fn openai_responses_text_format(options: &LlmRequestOptionsSection) -> Option<Va
 mod tests {
     use super::*;
 
+    fn serialized_chat_request(thinking: Option<OpenAiThinkingControl>) -> Value {
+        serde_json::to_value(ChatRequest {
+            model: "test-model".to_string(),
+            messages: Vec::new(),
+            temperature: None,
+            max_tokens: Some(1024),
+            top_p: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            stop: None,
+            stream: false,
+            tools: None,
+            tool_choice: None,
+            response_format: None,
+            thinking,
+        })
+        .unwrap()
+    }
+
     #[test]
     fn openai_stream_text_extracts_delta_content() {
         let data = r#"{"choices":[{"delta":{"content":"Hello"},"finish_reason":null}]}"#;
@@ -891,6 +998,64 @@ mod tests {
     #[test]
     fn openai_stream_text_ignores_done_marker() {
         assert!(openai_stream_text("[DONE]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn standard_openai_request_omits_private_thinking_control() {
+        let llm = OpenAiLlm::for_profile("test");
+        let mut config = llm.config.blocking_write();
+        config.request.reasoning_mode = Some(ReasoningMode::Disabled);
+
+        let request = serialized_chat_request(openai_chat_thinking(&config));
+
+        assert!(request.get("thinking").is_none());
+    }
+
+    #[test]
+    fn opted_in_compatible_provider_serializes_disabled_thinking_control() {
+        let llm = OpenAiLlm::for_profile("test");
+        let mut config = llm.config.blocking_write();
+        config.reasoning_mode_api = OpenAiReasoningModeApi::DeepseekThinking;
+        config.request.reasoning_mode = Some(ReasoningMode::Disabled);
+
+        let request = serialized_chat_request(openai_chat_thinking(&config));
+
+        assert_eq!(
+            request.get("thinking"),
+            Some(&serde_json::json!({ "type": "disabled" }))
+        );
+    }
+
+    #[test]
+    fn chat_finish_reason_is_normalized_without_retaining_raw_values() {
+        let response: ChatResponse = serde_json::from_value(serde_json::json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": "partial" },
+                "finish_reason": "length"
+            }]
+        }))
+        .unwrap();
+
+        let completion = openai_chat_completion(response).unwrap();
+
+        assert_eq!(
+            completion.metadata.finish_reason,
+            Some(LlmFinishReason::MaxOutputTokens)
+        );
+    }
+
+    #[test]
+    fn responses_incomplete_max_tokens_is_normalized() {
+        let value = serde_json::json!({
+            "status": "incomplete",
+            "incomplete_details": { "reason": "max_output_tokens" },
+            "output": []
+        });
+
+        assert_eq!(
+            openai_responses_finish_reason(&value, false),
+            Some(LlmFinishReason::MaxOutputTokens)
+        );
     }
 
     #[test]
@@ -933,5 +1098,45 @@ mod tests {
             response.tool_calls[0].arguments,
             serde_json::json!({"q": "moon"})
         );
+    }
+
+    #[tokio::test]
+    async fn capabilities_report_configured_provider_and_model() {
+        let llm = OpenAiLlm::for_profile("affect_inference");
+        {
+            let mut config = llm.config.write().await;
+            config.provider_id = "deepseek".to_string();
+            config.model = "deepseek-test-model".to_string();
+            config.reasoning_mode_api = OpenAiReasoningModeApi::DeepseekThinking;
+        }
+
+        let capabilities = llm.llm_capabilities().await;
+
+        assert_eq!(capabilities.provider, "deepseek");
+        assert!(capabilities.supports_reasoning_mode_control);
+        assert_eq!(
+            capabilities.provider_specific.get("model"),
+            Some(&serde_json::json!("deepseek-test-model"))
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_settings_do_not_replace_an_environment_injected_key() {
+        let llm = OpenAiLlm::for_profile("affect_inference");
+        {
+            let mut config = llm.config.write().await;
+            config.provider_id = "deepseek".to_string();
+            config.api_key = "dummy-environment-key".to_string();
+            config.api_key_from_env = true;
+        }
+        let updates = BTreeMap::from([(
+            "core.providers.llm.deepseek.api_key".to_string(),
+            serde_json::json!("dummy-persisted-key"),
+        )]);
+
+        let applied = llm.apply_settings(&updates).await.unwrap();
+
+        assert!(applied.is_empty());
+        assert_eq!(llm.config.read().await.api_key, "dummy-environment-key");
     }
 }

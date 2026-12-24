@@ -157,6 +157,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::TurnOrigin;
     use uuid::Uuid;
 
     #[test]
@@ -179,5 +180,21 @@ mod tests {
 
         assert_eq!(event_type_tag(&chunk), "stream");
         assert_eq!(event_type_tag(&end), "stream");
+    }
+
+    #[test]
+    fn completion_origin_survives_websocket_serialization() {
+        let event = ServerEvent::ConversationTurnCompleted {
+            channel_id: "web".to_string(),
+            user_id: "user-1".to_string(),
+            user_uuid: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            origin: TurnOrigin::OperatorSimulation,
+        };
+
+        let payload = serde_json::to_value(&event).expect("websocket event should serialize");
+
+        assert_eq!(event_type_tag(&event), "insights");
+        assert_eq!(payload["payload"]["origin"], "operator_simulation");
     }
 }

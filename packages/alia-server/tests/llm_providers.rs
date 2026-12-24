@@ -3,7 +3,8 @@ use std::path::Path;
 
 use alia_server::config::{
     LlmProfileKind, LlmProfileSection, LlmProviderProfileRef, LlmProviderProfileSection,
-    LlmRequestOptionsSection, OpenAiApiFamily, OpenAiProviderSection, ServerConfig,
+    LlmRequestOptionsSection, OpenAiApiFamily, OpenAiProviderSection, OpenAiReasoningModeApi,
+    ReasoningMode, ServerConfig,
 };
 use alia_server::module::factory::{create_embedding, create_llm};
 
@@ -70,8 +71,10 @@ fn llm_profiles_can_reference_named_provider_profiles() {
         "openrouter".to_string(),
         LlmProviderProfileSection::OpenAi(OpenAiProviderSection {
             api_key: "test-openrouter-key".to_string(),
+            api_key_from_env: false,
             base_url: "https://openrouter.ai/api/v1".to_string(),
             api_family: OpenAiApiFamily::ChatCompletions,
+            reasoning_mode_api: OpenAiReasoningModeApi::None,
             health_probe_enabled: false,
         }),
     );
@@ -92,6 +95,26 @@ fn llm_profiles_can_reference_named_provider_profiles() {
         panic!("openrouter should resolve to an OpenAI-compatible provider profile");
     };
     assert_eq!(provider.base_url, "https://openrouter.ai/api/v1");
+}
+
+#[test]
+fn initiative_opening_example_opts_into_safe_reasoning_control() {
+    let config = test_config();
+    let opening = config.profiles.llm.get("initiative_opening").unwrap();
+    assert_eq!(opening.request.max_output_tokens, 1024);
+    assert_eq!(
+        opening.request.reasoning_mode,
+        Some(ReasoningMode::Disabled)
+    );
+
+    let LlmProviderProfileRef::OpenAi(deepseek) = config.llm_provider_profile("deepseek").unwrap()
+    else {
+        panic!("deepseek should use the OpenAI-compatible provider");
+    };
+    assert_eq!(
+        deepseek.reasoning_mode_api,
+        OpenAiReasoningModeApi::DeepseekThinking
+    );
 }
 
 fn test_config() -> ServerConfig {

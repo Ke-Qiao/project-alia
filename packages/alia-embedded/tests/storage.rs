@@ -129,7 +129,7 @@ async fn imports_direct_response_bundle_and_removes_config() {
         .unwrap();
     let bundle = dir.path().join("direct_response").join("wakeword");
     std::fs::create_dir_all(&bundle).unwrap();
-    std::fs::write(bundle.join("hello.wav"), b"RIFF....WAVE").unwrap();
+    std::fs::write(bundle.join("hello.wav"), test_wav(&[1, -2], 16_000, 1)).unwrap();
     std::fs::write(
         bundle.join("config.json"),
         r#"{
@@ -217,7 +217,7 @@ async fn updates_existing_direct_response_slug_and_removes_config() {
 
     let bundle = dir.path().join("direct_response").join("wakeword");
     std::fs::create_dir_all(&bundle).unwrap();
-    std::fs::write(bundle.join("hello.wav"), b"RIFF....WAVE").unwrap();
+    std::fs::write(bundle.join("hello.wav"), test_wav(&[1, -2], 16_000, 1)).unwrap();
     std::fs::write(
         bundle.join("config.json"),
         r#"{
@@ -254,7 +254,7 @@ async fn scans_direct_response_alias_roots() {
         .unwrap();
     let bundle = dir.path().join("direct-responses").join("wakeword");
     std::fs::create_dir_all(&bundle).unwrap();
-    std::fs::write(bundle.join("hello.wav"), b"RIFF....WAVE").unwrap();
+    std::fs::write(bundle.join("hello.wav"), test_wav(&[1, -2], 16_000, 1)).unwrap();
     std::fs::write(
         bundle.join("config.json"),
         r#"{
@@ -338,4 +338,130 @@ async fn migrates_legacy_audio_path_column_into_variants() {
     assert_eq!(rules[0].audio_variants.len(), 1);
     assert_eq!(rules[0].audio_variants[0].audio_path, "legacy.wav");
     assert_eq!(rules[0].audio_variants[0].weight, 1.0);
+}
+
+#[tokio::test]
+async fn bundle_import_rejects_parent_and_absolute_audio_paths() {
+    for use_absolute_path in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EmbeddedStore::open(dir.path().join("embedded-state.sqlite3"))
+            .await
+            .unwrap();
+        let root = dir.path().join("direct_response");
+        let bundle = root.join("unsafe");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let outside = dir.path().join("outside.wav");
+        std::fs::write(&outside, test_wav(&[1], 16_000, 1)).unwrap();
+        let audio = if use_absolute_path {
+            outside.display().to_string()
+        } else {
+            "../../outside.wav".to_string()
+        };
+        std::fs::write(
+            bundle.join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "slug": "unsafe",
+                "keywords": ["unsafe"],
+                "audio": audio
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            store.import_direct_response_bundles(&root).await.unwrap(),
+            0
+        );
+        assert!(bundle.join("config.json").is_file());
+        assert!(store.list_direct_responses(true).await.unwrap().is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bundle_import_rejects_symlink_audio() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = EmbeddedStore::open(dir.path().join("embedded-state.sqlite3"))
+        .await
+        .unwrap();
+    let root = dir.path().join("direct_response");
+    let bundle = root.join("unsafe");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let outside = dir.path().join("outside.wav");
+    std::fs::write(&outside, test_wav(&[1], 16_000, 1)).unwrap();
+    symlink(&outside, bundle.join("linked.wav")).unwrap();
+    std::fs::write(
+        bundle.join("config.json"),
+        r#"{
+            "slug": "unsafe",
+            "keywords": ["unsafe"],
+            "audio": "linked.wav"
+        }"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        store.import_direct_response_bundles(&root).await.unwrap(),
+        0
+    );
+    assert!(bundle.join("config.json").is_file());
+    assert!(store.list_direct_responses(true).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bundle_import_rejects_oversized_config_and_invalid_wav() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = EmbeddedStore::open(dir.path().join("embedded-state.sqlite3"))
+        .await
+        .unwrap();
+    let root = dir.path().join("direct_response");
+
+    let oversized = root.join("oversized");
+    std::fs::create_dir_all(&oversized).unwrap();
+    std::fs::write(oversized.join("config.json"), vec![b' '; 64 * 1024 + 1]).unwrap();
+
+    let invalid = root.join("invalid-wav");
+    std::fs::create_dir_all(&invalid).unwrap();
+    std::fs::write(invalid.join("broken.wav"), b"RIFF....WAVE").unwrap();
+    std::fs::write(
+        invalid.join("config.json"),
+        r#"{
+            "slug": "invalid-wav",
+            "keywords": ["invalid"],
+            "audio": "broken.wav"
+        }"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        store.import_direct_response_bundles(&root).await.unwrap(),
+        0
+    );
+    assert!(oversized.join("config.json").is_file());
+    assert!(invalid.join("config.json").is_file());
+    assert!(store.list_direct_responses(true).await.unwrap().is_empty());
+}
+
+fn test_wav(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let data_len = samples.len() * 2;
+    let block_align = channels * 2;
+    let mut wav = Vec::with_capacity(44 + data_len);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data_len as u32).to_le_bytes());
+    for sample in samples {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
 }

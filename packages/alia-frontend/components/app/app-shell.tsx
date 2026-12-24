@@ -40,6 +40,16 @@ const mainNavItems = [
 const routeMeta = {
   '/runtime': { label: 'nav.runtime' },
   '/chat': { label: 'nav.chat' },
+  '/personality-lab': {
+    label: 'nav.personalityLab',
+    parent: '/runtime' as Href,
+    backLabel: 'nav.backToHome',
+  },
+  '/cognition': {
+    label: 'nav.cognitionInspector',
+    parent: '/runtime' as Href,
+    backLabel: 'nav.backToHome',
+  },
   '/memories': { label: 'nav.memories' },
   '/connectors': { label: 'nav.connectors' },
   '/settings': { label: 'nav.settings' },
@@ -50,7 +60,7 @@ const routeMeta = {
 } as const;
 
 type AppHref = keyof typeof routeMeta;
-type RouteMeta = { label: string; parent?: Href };
+type RouteMeta = { label: string; parent?: Href; backLabel?: string };
 
 const sidebarSections = [
   {
@@ -59,7 +69,11 @@ const sidebarSections = [
   },
   {
     label: 'navGroup.personal',
-    items: [{ href: '/memories', label: 'nav.memories', icon: Database }],
+    items: [
+      { href: '/cognition', label: 'nav.cognitionInspector', icon: Brain },
+      { href: '/personality-lab', label: 'nav.personalityLab', icon: Sparkles },
+      { href: '/memories', label: 'nav.memories', icon: Database },
+    ],
   },
   {
     label: 'navGroup.workspace',
@@ -116,7 +130,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </View>
               <Text className="text-muted-foreground text-xs" numberOfLines={1}>
                 {showBack
-                  ? tr('nav.backToSettings')
+                  ? tr(currentRoute?.backLabel ?? 'nav.backToSettings')
                   : online
                     ? tr('app.status.ready')
                     : health.isLoading

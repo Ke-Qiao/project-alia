@@ -221,6 +221,8 @@ jpeg_quality = 75
 draw_overlay = true
 
 [discovery]
+# Listener and mDNS/BLE advertised gRPC port. Range 1-65535; changes require restart.
+grpc_port = 50051
 mdns_enabled = true
 mdns_service_name = "_alia-embedded._tcp"
 mdns_instance_name = "客厅助手"
@@ -230,7 +232,13 @@ mdns_instance_name = "客厅助手"
 # `nmcli` when using BLE Wi-Fi setup.
 ble_provision_enabled = true
 ble_provision_timeout_sec = 300
+# Production binding is fail-closed until a fresh, one-time local confirmation
+# file contains the SHA-256 fingerprint shown by both the server and device.
+# Change this only in the local config; the gRPC Settings API cannot disable it.
+# See packages/alia-embedded/docs/configuration.md.
 require_physical_confirm = true
+# Compatibility fields retained for older configs. Anonymous Bind failures do
+# not trigger a device-global lockout because that would permit remote DoS.
 max_bind_attempts = 3
 lockout_duration_sec = 600
 reconnect_interval_sec = 5
@@ -238,7 +246,9 @@ reconnect_max_backoff_sec = 60
 
 [dev]
 # Local development only: seed binding state so embedded can upload captured
-# audio to alia-server without completing the normal binding handshake.
+# audio to alia-server without completing the normal binding handshake. When
+# enabled, both this endpoint and embedded gRPC are restricted to loopback;
+# this setting cannot be changed through the gRPC Settings API.
 skip_binding = false
 server_id = "alia-local-dev"
 server_name = "alia-local-dev"

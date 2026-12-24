@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -11,6 +13,16 @@ use sqlx::sqlite::{
 };
 
 use crate::config::DirectResponseConfig;
+use crate::module::direct_response_playback::read_pcm16_wav_blocking;
+
+const MAX_DIRECT_RESPONSE_BUNDLE_CONFIG_BYTES: u64 = 64 * 1024;
+const MAX_DIRECT_RESPONSE_AUDIO_VARIANTS: usize = 8;
+const MAX_DIRECT_RESPONSE_WEIGHT: f32 = 1_000.0;
+const MAX_DIRECT_RESPONSE_SLUG_BYTES: usize = 64;
+const MAX_DIRECT_RESPONSE_ACTION_BYTES: usize = 128;
+const MAX_DIRECT_RESPONSE_KEYWORDS: usize = 32;
+const MAX_DIRECT_RESPONSE_KEYWORD_BYTES: usize = 128;
+const MAX_DIRECT_RESPONSE_KEYWORDS_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DirectResponseRuleRecord {
@@ -567,12 +579,19 @@ impl EmbeddedStore {
         let config_dir = config_path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("direct response config has no parent directory"))?;
-        let content = std::fs::read_to_string(config_path)
-            .with_context(|| format!("reading {}", config_path.display()))?;
+        let content =
+            read_regular_text_file_limited(config_path, MAX_DIRECT_RESPONSE_BUNDLE_CONFIG_BYTES)?;
         let import: DirectResponseImportConfig = serde_json::from_str(&content)
             .with_context(|| format!("parsing {}", config_path.display()))?;
 
         let slug = slug_from_import(&import, config_dir)?;
+        validate_import_rule_fields(&slug, &import.keywords, import.action.as_deref())?;
+        if import.audio_variants.len() > MAX_DIRECT_RESPONSE_AUDIO_VARIANTS {
+            anyhow::bail!(
+                "direct response bundle has more than {} audio variants",
+                MAX_DIRECT_RESPONSE_AUDIO_VARIANTS
+            );
+        }
         if !seen.insert(slug.clone()) {
             tracing::warn!(
                 slug,
@@ -586,6 +605,12 @@ impl EmbeddedStore {
         let mut audio_variants = import_audio_variants(&import, config_dir)?;
         if audio_variants.is_empty() {
             audio_variants = discover_wav_variants(config_dir)?;
+        }
+        if audio_variants.len() > MAX_DIRECT_RESPONSE_AUDIO_VARIANTS {
+            anyhow::bail!(
+                "direct response bundle has more than {} audio variants",
+                MAX_DIRECT_RESPONSE_AUDIO_VARIANTS
+            );
         }
         let keywords = import
             .keywords
@@ -694,6 +719,14 @@ fn row_to_direct_response_record(row: sqlx::sqlite::SqliteRow) -> Result<DirectR
 }
 
 fn find_direct_response_configs(root: &Path) -> Result<Vec<PathBuf>> {
+    let metadata = std::fs::symlink_metadata(root)
+        .with_context(|| format!("reading import root metadata: {}", root.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        anyhow::bail!(
+            "direct response import root must be a non-symlink directory: {}",
+            root.display()
+        );
+    }
     let mut configs = Vec::new();
     collect_direct_response_configs(root, &mut configs)?;
     configs.sort();
@@ -773,16 +806,11 @@ fn import_audio_variants(
                 .as_ref()
                 .or(variant.audio.as_ref())
                 .ok_or_else(|| anyhow::anyhow!("audio variant requires audio_path or audio"))?;
-            let resolved = resolve_bundle_path(config_dir, path);
-            if !resolved.is_file() {
-                anyhow::bail!(
-                    "direct response audio file does not exist: {}",
-                    resolved.display()
-                );
-            }
+            validate_direct_response_weight(variant.weight)?;
+            let resolved = resolve_bundle_audio_path(config_dir, path)?;
             Ok(DirectResponseAudioRecord {
                 audio_path: resolved.display().to_string(),
-                weight: variant.weight.max(0.0),
+                weight: variant.weight,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -790,13 +818,7 @@ fn import_audio_variants(
     if variants.is_empty()
         && let Some(path) = import.audio_path.as_ref().or(import.audio.as_ref())
     {
-        let resolved = resolve_bundle_path(config_dir, path);
-        if !resolved.is_file() {
-            anyhow::bail!(
-                "direct response audio file does not exist: {}",
-                resolved.display()
-            );
-        }
+        let resolved = resolve_bundle_audio_path(config_dir, path)?;
         variants.push(DirectResponseAudioRecord {
             audio_path: resolved.display().to_string(),
             weight: 1.0,
@@ -814,18 +836,27 @@ fn discover_wav_variants(config_dir: &Path) -> Result<Vec<DirectResponseAudioRec
         let entry =
             entry.with_context(|| format!("reading entry under {}", config_dir.display()))?;
         let path = entry.path();
-        if !entry
-            .file_type()
-            .with_context(|| format!("reading file type for {}", path.display()))?
-            .is_file()
-        {
-            continue;
-        }
         let is_wav = path
             .extension()
             .and_then(OsStr::to_str)
             .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"));
         if is_wav {
+            if variants.len() == MAX_DIRECT_RESPONSE_AUDIO_VARIANTS {
+                anyhow::bail!(
+                    "direct response bundle has more than {} audio variants",
+                    MAX_DIRECT_RESPONSE_AUDIO_VARIANTS
+                );
+            }
+            let file_type = entry
+                .file_type()
+                .with_context(|| format!("reading file type for {}", path.display()))?;
+            if file_type.is_symlink() || !file_type.is_file() {
+                anyhow::bail!(
+                    "direct response audio must be a regular, non-symlink file: {}",
+                    path.display()
+                );
+            }
+            validate_direct_response_wav_file(&path)?;
             variants.push(DirectResponseAudioRecord {
                 audio_path: path.display().to_string(),
                 weight: 1.0,
@@ -836,12 +867,176 @@ fn discover_wav_variants(config_dir: &Path) -> Result<Vec<DirectResponseAudioRec
     Ok(variants)
 }
 
-fn resolve_bundle_path(config_dir: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        config_dir.join(path)
+fn resolve_bundle_audio_path(config_dir: &Path, path: &Path) -> Result<PathBuf> {
+    if path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        anyhow::bail!(
+            "direct response bundle audio path must stay within its bundle: {}",
+            path.display()
+        );
     }
+
+    let config_metadata = std::fs::symlink_metadata(config_dir).with_context(|| {
+        format!(
+            "reading bundle directory metadata: {}",
+            config_dir.display()
+        )
+    })?;
+    if config_metadata.file_type().is_symlink() || !config_metadata.file_type().is_dir() {
+        anyhow::bail!(
+            "direct response bundle directory must be a non-symlink directory: {}",
+            config_dir.display()
+        );
+    }
+
+    let mut resolved = config_dir.to_path_buf();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(part) => resolved.push(part),
+            _ => unreachable!("absolute and parent components were rejected"),
+        }
+        let metadata = std::fs::symlink_metadata(&resolved)
+            .with_context(|| format!("reading bundle path metadata: {}", resolved.display()))?;
+        if metadata.file_type().is_symlink() {
+            anyhow::bail!(
+                "direct response bundle path must not contain symlinks: {}",
+                resolved.display()
+            );
+        }
+    }
+
+    let extension_is_wav = resolved
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"));
+    if !extension_is_wav {
+        anyhow::bail!(
+            "direct response bundle audio must use a .wav extension: {}",
+            resolved.display()
+        );
+    }
+    validate_direct_response_wav_file(&resolved)?;
+    Ok(resolved)
+}
+
+fn validate_direct_response_wav_file(path: &Path) -> Result<()> {
+    read_pcm16_wav_blocking(path).map(|_| ())
+}
+
+fn validate_direct_response_weight(weight: f32) -> Result<()> {
+    if !weight.is_finite() || weight <= 0.0 || weight > MAX_DIRECT_RESPONSE_WEIGHT {
+        anyhow::bail!(
+            "direct response audio weight must be finite and between 0 and {}",
+            MAX_DIRECT_RESPONSE_WEIGHT
+        );
+    }
+    Ok(())
+}
+
+fn validate_import_rule_fields(
+    slug: &str,
+    keywords: &[String],
+    action: Option<&str>,
+) -> Result<()> {
+    if slug.len() > MAX_DIRECT_RESPONSE_SLUG_BYTES {
+        anyhow::bail!(
+            "direct response slug exceeds {} bytes",
+            MAX_DIRECT_RESPONSE_SLUG_BYTES
+        );
+    }
+    if action.is_some_and(|value| value.trim().len() > MAX_DIRECT_RESPONSE_ACTION_BYTES) {
+        anyhow::bail!(
+            "direct response action exceeds {} bytes",
+            MAX_DIRECT_RESPONSE_ACTION_BYTES
+        );
+    }
+    if keywords.len() > MAX_DIRECT_RESPONSE_KEYWORDS {
+        anyhow::bail!(
+            "direct response has more than {} keywords",
+            MAX_DIRECT_RESPONSE_KEYWORDS
+        );
+    }
+    let mut total_bytes = 0usize;
+    for keyword in keywords {
+        let keyword = keyword.trim();
+        if keyword.len() > MAX_DIRECT_RESPONSE_KEYWORD_BYTES {
+            anyhow::bail!(
+                "direct response keyword exceeds {} bytes",
+                MAX_DIRECT_RESPONSE_KEYWORD_BYTES
+            );
+        }
+        total_bytes = total_bytes
+            .checked_add(keyword.len())
+            .ok_or_else(|| anyhow::anyhow!("direct response keywords are too large"))?;
+    }
+    if total_bytes > MAX_DIRECT_RESPONSE_KEYWORDS_BYTES {
+        anyhow::bail!(
+            "direct response keywords exceed {} total bytes",
+            MAX_DIRECT_RESPONSE_KEYWORDS_BYTES
+        );
+    }
+    Ok(())
+}
+
+fn read_regular_text_file_limited(path: &Path, max_bytes: u64) -> Result<String> {
+    let link_metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("reading config metadata: {}", path.display()))?;
+    if link_metadata.file_type().is_symlink() || !link_metadata.file_type().is_file() {
+        anyhow::bail!(
+            "direct response config must be a regular, non-symlink file: {}",
+            path.display()
+        );
+    }
+    if link_metadata.len() > max_bytes {
+        anyhow::bail!(
+            "direct response config exceeds the {} byte limit: {}",
+            max_bytes,
+            path.display()
+        );
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("opening config: {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("reading opened config metadata: {}", path.display()))?;
+    if !metadata.file_type().is_file() || metadata.len() > max_bytes {
+        anyhow::bail!(
+            "direct response config must be a regular file no larger than {} bytes: {}",
+            max_bytes,
+            path.display()
+        );
+    }
+
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading config: {}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        anyhow::bail!(
+            "direct response config exceeds the {} byte limit: {}",
+            max_bytes,
+            path.display()
+        );
+    }
+    String::from_utf8(bytes).with_context(|| format!("decoding {} as UTF-8", path.display()))
 }
 
 fn sanitize_slug(input: &str) -> String {

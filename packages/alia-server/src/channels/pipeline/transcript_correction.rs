@@ -212,12 +212,12 @@ pub async fn correct_stt_transcript(
             stt_trace,
         );
     };
-    if llm.name() == "noop_llm" {
+    if !llm.is_available() {
         return with_stt_trace(
             fallback_result(
                 raw_text,
                 TranscriptCorrectionStatus::SkippedNoModel,
-                llm.name().to_string(),
+                llm.runtime_provider(),
             ),
             stt_trace,
         );
@@ -239,7 +239,7 @@ pub async fn correct_stt_transcript(
         alternatives: transcription.alternatives.iter().take(5).cloned().collect(),
     };
     let messages = correction_messages(&limited_transcription, stt_capabilities, context);
-    let provider = llm.name().to_string();
+    let provider = llm.runtime_provider();
     let correction = time::timeout(
         Duration::from_secs(policy.timeout_sec.max(1)),
         llm.chat(&messages),

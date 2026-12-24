@@ -13,6 +13,7 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::SigningKey;
 use futures::StreamExt;
+use sha2::{Digest, Sha256};
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 use tonic::Request;
@@ -20,8 +21,8 @@ use tonic::transport::Channel;
 
 use alia_proto::audio::audio_stream_client::AudioStreamClient;
 use alia_proto::audio::{
-    AudioChunk, AudioEncoding as ProtoAudioEncoding, PlayAudioRequest, PlayDirectResponseRequest,
-    StopPlaybackRequest,
+    AudioChunk, AudioEncoding as ProtoAudioEncoding, PLAYBACK_REQUEST_ID_HEADER, PlayAudioRequest,
+    PlayDirectResponseRequest, StopPlaybackRequest,
 };
 use alia_proto::binding::device_binding_client::DeviceBindingClient;
 use alia_proto::expression::embedded_expression_client::EmbeddedExpressionClient;
@@ -56,6 +57,18 @@ use crate::channels::adapter::{
 };
 
 const SENSOR_SYNC_INTERVAL_SEC: u64 = 30;
+
+struct AudioProducerGuard(tokio::task::AbortHandle);
+
+impl Drop for AudioProducerGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(test)]
+#[path = "playback_tests.rs"]
+mod playback_tests;
 
 /// Configuration for a single EmbeddedChannel instance.
 #[derive(Debug, Clone)]
@@ -273,6 +286,7 @@ impl EmbeddedChannel {
         let channel_id = self.config.id.clone();
         let signing_key = self.signing_key.clone();
         let server_id = self.default_server_id.clone();
+        let device_public_key = self.device_public_key.clone();
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(SENSOR_SYNC_INTERVAL_SEC));
@@ -280,6 +294,13 @@ impl EmbeddedChannel {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = ticker.tick() => {
+                        if device_public_key.read().await.is_none() {
+                            tracing::trace!(
+                                channel_id = %channel_id,
+                                "embedded sensor sync skipped until device binding is established"
+                            );
+                            continue;
+                        }
                         let Some(registry) = sensor_registry.read().await.clone() else {
                             continue;
                         };
@@ -594,6 +615,18 @@ impl EmbeddedChannel {
         auth_request_with_signing_key(signing_key, &self.default_server_id, message)
     }
 
+    fn playback_upload_request<T>(
+        &self,
+        message: T,
+        request_id: &str,
+    ) -> anyhow::Result<Request<T>> {
+        let mut request = self.auth_request(message)?;
+        request
+            .metadata_mut()
+            .insert(PLAYBACK_REQUEST_ID_HEADER, request_id.parse()?);
+        Ok(request)
+    }
+
     async fn verify_audio_ingress_auth(&self, token: &str) -> anyhow::Result<()> {
         let device_public_key = self
             .device_public_key
@@ -634,7 +667,10 @@ impl EmbeddedChannel {
             .get_binding_status(self.auth_request(())?)
             .await?
             .into_inner();
-        if status.is_bound && !status.device_public_key.is_empty() {
+        if status.is_bound
+            && status.bound_server_id == self.default_server_id
+            && !status.device_public_key.is_empty()
+        {
             self.remember_bound_device(status.device_id, status.device_public_key)
                 .await?;
         }
@@ -652,6 +688,11 @@ impl ModuleLifecycle for EmbeddedChannel {
         *self.sensor_registry.write().await = Some(_ctx.sensors.clone());
         let keypair = load_server_keypair(&_ctx.config.auth.server_keypair_path)?;
         self.server_public_key = keypair.public_key_bytes().to_vec();
+        tracing::info!(
+            channel_id = %self.config.id,
+            server_key_fingerprint = %public_key_fingerprint(&self.server_public_key),
+            "server identity ready for embedded binding confirmation"
+        );
         self.signing_key = Some(keypair.signing_key().clone());
         self.default_server_id = _ctx.config.server.id.clone();
         self.default_server_name = format!("alia-server@{}", _ctx.config.server.host);
@@ -778,8 +819,9 @@ impl ChannelAdapter for EmbeddedChannel {
 
         let audio = normalize_embedded_playback_payload(audio)?;
 
+        let request_id = uuid::Uuid::new_v4().to_string();
         let request = PlayAudioRequest {
-            request_id: uuid::Uuid::new_v4().to_string(),
+            request_id: request_id.clone(),
             source: "tts".into(),
             encoding,
             sample_rate: audio.sample_rate,
@@ -792,9 +834,11 @@ impl ChannelAdapter for EmbeddedChannel {
             .await?
             .into_inner();
 
-        if let Some(ack) = response_stream.message().await? {
-            tracing::trace!(seq = ack.sequence, "play_audio primed on Pi");
-        }
+        let ack = response_stream
+            .message()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("embedded did not acknowledge the playback session"))?;
+        tracing::trace!(seq = ack.sequence, "play_audio primed on Pi");
 
         let mut upload_client = self.audio_client().await?;
         let data = audio.data;
@@ -816,9 +860,11 @@ impl ChannelAdapter for EmbeddedChannel {
                 };
             }
         };
-        upload_client
-            .upload_audio(self.auth_request(upload_stream)?)
-            .await?;
+        let response = upload_client
+            .upload_audio(self.playback_upload_request(upload_stream, &request_id)?)
+            .await?
+            .into_inner();
+        anyhow::ensure!(response.accepted, "embedded rejected the playback upload");
 
         Ok(())
     }
@@ -837,8 +883,9 @@ impl ChannelAdapter for EmbeddedChannel {
             AudioFormat::Pcm16 | AudioFormat::Wav => ProtoAudioEncoding::PcmS16le as i32,
         };
 
+        let request_id = uuid::Uuid::new_v4().to_string();
         let request = PlayAudioRequest {
-            request_id: uuid::Uuid::new_v4().to_string(),
+            request_id: request_id.clone(),
             source: "tts".into(),
             encoding,
             sample_rate: first.sample_rate,
@@ -851,24 +898,39 @@ impl ChannelAdapter for EmbeddedChannel {
             .await?
             .into_inner();
 
-        if let Some(ack) = response_stream.message().await? {
-            tracing::trace!(seq = ack.sequence, "streaming play_audio primed on Pi");
-        }
+        let ack = response_stream
+            .message()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("embedded did not acknowledge the playback session"))?;
+        tracing::trace!(seq = ack.sequence, "streaming play_audio primed on Pi");
 
         let (tx, rx) = mpsc::channel(AUDIO_STREAM_BACKPRESSURE_CHUNKS);
         let producer = tokio::spawn(async move {
             produce_streaming_audio_chunks(first, audio, tx, encoding).await
         });
+        // Dropping this delivery on cancellation or any early return must also
+        // release a producer that may be waiting indefinitely for the next TTS chunk.
+        let _producer_guard = AudioProducerGuard(producer.abort_handle());
 
         let mut upload_client = self.audio_client().await?;
         let upload_result = upload_client
-            .upload_audio(self.auth_request(tokio_stream::wrappers::ReceiverStream::new(rx))?)
+            .upload_audio(self.playback_upload_request(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+                &request_id,
+            )?)
             .await;
+
+        if !matches!(&upload_result, Ok(response) if response.get_ref().accepted) {
+            // An interrupted upload must not wait for another TTS chunk before
+            // reporting cancellation back to the pipeline.
+            producer.abort();
+            let response = upload_result?.into_inner();
+            anyhow::ensure!(response.accepted, "embedded rejected the playback upload");
+        }
 
         let producer_result = producer
             .await
             .map_err(|error| anyhow::anyhow!("audio stream producer join failed: {error}"));
-        upload_result?;
         producer_result??;
         Ok(())
     }
@@ -1101,6 +1163,13 @@ impl ChannelAdapter for EmbeddedChannel {
                     issued_at,
                 );
                 let auth_token = sign_payload(signing_key, &payload);
+
+                tracing::info!(
+                    channel_id = %self.config.id,
+                    server_id,
+                    server_key_fingerprint = %public_key_fingerprint(&self.server_public_key),
+                    "requesting embedded binding; confirm this fingerprint on the device"
+                );
 
                 let mut client = self.binding_client().await?;
                 let resp = client
@@ -1514,6 +1583,13 @@ fn default_server_endpoint_for_embedded(
     } else {
         format!("http://{}:{}", host, port)
     }
+}
+
+fn public_key_fingerprint(public_key: &[u8]) -> String {
+    Sha256::digest(public_key)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn is_unspecified_host(host: &str) -> bool {

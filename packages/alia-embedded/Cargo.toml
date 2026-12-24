@@ -1,5 +1,6 @@
 [package]
 name = "alia-embedded"
+default-run = "alia-embedded"
 version.workspace = true
 edition.workspace = true
 
@@ -27,6 +28,7 @@ rand.workspace = true
 opencv = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sherpa-onnx = { workspace = true, optional = true }
 sqlx.workspace = true
 thiserror.workspace = true

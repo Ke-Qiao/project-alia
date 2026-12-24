@@ -93,7 +93,8 @@ were ignored by current runtime components.
 
 Hot-updatable areas include many provider parameters and pipeline policies:
 
-- LLM provider endpoints, model profile names, and timeouts
+- LLM provider credentials, endpoints, model parameters, chat role bindings,
+  and chat profile provider selection
 - STT/TTS endpoints and timeouts
 - voice profile fields
 - routing, affect, regulation, expression, cache, memory retrieval, and tool policies
@@ -103,8 +104,15 @@ Restart is expected for:
 - server host/port boot behavior
 - database connection settings
 - auth secrets and server key material
-- non-LLM adapter selection in `[modules]` and LLM role binding in `[llm.roles]`
+- non-LLM adapter selection in `[modules]`
+- embedding profile/provider changes, which must stay aligned with persisted vector dimensions
 - channel topology changes requiring adapter construction
+
+Chat provider switches are prepared before activation and replace one shared
+runtime route table atomically. Requests already in flight retain their previous
+adapter; requests started after the update use the new provider. If candidate
+adapter construction or initialization fails, the previous route table and
+settings values remain active.
 
 ## LAN Discovery
 

@@ -17,6 +17,8 @@ providers.
   `.anim` files plus the native animation expression action.
 - [Sensors](sensors.md) explains the embedded `SensorRegistry`, provider model,
   gRPC service, and server mirroring flow.
+- [Adding embedded sensors](adding-sensors.md) is the step-by-step development
+  standard and approval checklist for human contributors and coding agents.
 - [YuNet vision](vision-yunet.md) covers Raspberry Pi OpenCV setup, model
   placement, runtime checks, and face tracking tuning.
 - [gRPC services](grpc-services.md) summarizes the embedded-hosted services and

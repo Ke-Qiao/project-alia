@@ -66,6 +66,24 @@ Audio and control are intentionally separate:
 
 This avoids overloading normal audio chunks with control semantics.
 
+Playback uses the existing `PlayAudio` prime acknowledgement followed by
+`UploadAudio` PCM streaming. The upload must carry
+`x-alia-playback-request-id` metadata matching the prime's unique `request_id`.
+One session permits one upload; missing/mismatched identity is rejected before
+playback. A busy device immediately rejects non-interrupting primes instead of
+queueing utterances. Stop and replacement cancel the previous upload, including
+network-read and estimated-drain waits, and cannot produce its successful
+`accepted` response. There are no added protobuf fields or interaction round
+trips. The header name is shared through `alia_proto::audio`.
+
+Upgrade the server before the embedded device. Old devices ignore the header
+and retain the old behavior; new devices reject old servers that omit it.
+Both sides must be upgraded before claiming playback-session isolation.
+Successful upload remains a send acknowledgement rather than proof of physical
+playback; Web/Voice receipt independence and at-most-once recovery are unchanged.
+See the [playback session contract](../../packages/alia-embedded/docs/grpc-services.md#playback-sessions)
+for rejection codes and cancellation behavior.
+
 ## Protobuf Ownership
 
 `crates/proto` is the source of truth for shared gRPC contracts. Compiling either
@@ -77,8 +95,25 @@ Package-specific gRPC details live in:
 - [alia-server channel docs](../../packages/alia-server/docs/channels-and-sensors.md)
 - [alia-embedded gRPC docs](../../packages/alia-embedded/docs/grpc-services.md)
 
+Current device gRPC is still plaintext. Bearer tokens do not yet carry a device
+audience, and reconnect-time binding-status recovery does not include a fresh
+device proof-of-possession challenge. Production network hardening therefore
+still requires authenticated transport (preferably mTLS), device-scoped tokens,
+and a nonce-signed identity recovery flow.
+
 ## Local Development
 
 For same-machine testing, embedded can run in local-dev binding mode and connect
 to the server over localhost without completing the full binding handshake. This
-is only for development and should not be used for production devices.
+mode forces the embedded gRPC listener and configured server endpoint to
+loopback, remains process-local, and cannot replace an existing production
+binding. It is only for development and should not be used for production
+devices.
+
+Production Bind is device-gated: with physical confirmation enabled, a fresh
+one-time local file must contain the same server public-key fingerprint shown in
+both server and embedded logs. All non-binding Settings, Sensor, Audio, Plugin,
+and Expression RPCs require a bound-server control token even while the device
+is unbound. Long-lived Audio and Plugin streams revalidate that authority as
+messages or events flow, so an unbind, completed handoff, or expired token ends
+further activity on an existing connection.

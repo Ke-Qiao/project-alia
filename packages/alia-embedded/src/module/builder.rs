@@ -1,8 +1,9 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -31,6 +32,8 @@ use super::vision_debug::{VisionDebugHub, VisionDebugServer};
 use super::volume::{AUDIO_VOLUME_STATE_KEY, AudioVolumeConfig, AudioVolumeState};
 
 const GRPC_MESSAGE_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+const SETTINGS_GRPC_MESSAGE_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_DEV_SERVER_ENDPOINT: &str = "http://127.0.0.1:3000";
 
 /// The assembled embedded node, ready to run.
 pub struct EmbeddedNode {
@@ -60,6 +63,8 @@ impl EmbeddedNode {
             AudioStreamService, DeviceBindingService, EmbeddedExpressionService,
             EmbeddedSettingsService, PluginManagerService, SensorService,
         };
+
+        validate_dev_config(&self.config)?;
 
         let audio_svc = AudioStreamServer::new(AudioStreamService::new(
             self.registry.audio_playback.clone(),
@@ -97,7 +102,9 @@ impl EmbeddedNode {
             self.registry.discovery.clone(),
             self.registry.plugin_registry.clone(),
             self.registry.motion.clone(),
-        ));
+        ))
+        .max_decoding_message_size(SETTINGS_GRPC_MESSAGE_LIMIT_BYTES)
+        .max_encoding_message_size(SETTINGS_GRPC_MESSAGE_LIMIT_BYTES);
         let sensor_svc = EmbeddedSensorServer::new(SensorService::new(
             self.registry.sensors.clone(),
             self.binding_manager.clone(),
@@ -107,7 +114,7 @@ impl EmbeddedNode {
             self.registry.motion.clone(),
         ));
 
-        let addr: SocketAddr = "0.0.0.0:50051".parse()?;
+        let addr = grpc_bind_addr(&self.config)?;
         info!(%addr, "gRPC server listening");
 
         let cancel = self.cancel_token.clone();
@@ -154,6 +161,8 @@ pub struct EmbeddedBuilder {
 impl EmbeddedBuilder {
     /// Create a builder from the loaded configuration.
     pub async fn from_config(config: EmbeddedConfig) -> Result<Self> {
+        validate_dev_config(&config)?;
+
         Ok(Self {
             config: Arc::new(config),
             cancel_token: CancellationToken::new(),
@@ -222,6 +231,7 @@ impl EmbeddedBuilder {
     /// Build the embedded node: instantiate modules, initialize them, start services.
     pub async fn build(self) -> Result<EmbeddedNode> {
         let config = self.config.clone();
+        validate_dev_config(&config)?;
 
         // Create shared context resources
         let run_dir = PathBuf::from("run");
@@ -384,17 +394,31 @@ impl EmbeddedBuilder {
         let settings_manager = Arc::new(EmbeddedSettingsManager::new(&config));
 
         // Initialize binding manager
-        let binding_manager = Arc::new(BindingManager::new(
-            state_store,
-            config.discovery.max_bind_attempts,
-            config.discovery.lockout_duration_sec,
-        ));
-        if let Err(e) = binding_manager.load().await {
-            error!(error = %e, "failed to load binding state");
+        let binding_manager = Arc::new(
+            BindingManager::new(
+                state_store,
+                config.discovery.max_bind_attempts,
+                config.discovery.lockout_duration_sec,
+            )
+            .with_physical_confirmation_required(config.discovery.require_physical_confirm)
+            .with_confirmation_file(run_dir.join("bind-confirmation"), Duration::from_secs(300)),
+        );
+        binding_manager
+            .load()
+            .await
+            .context("loading embedded binding state")?;
+        if binding_manager
+            .recover_legacy_dev_binding()
+            .await
+            .context("recovering legacy unauthenticated binding state")?
+        {
+            warn!(
+                "recovered legacy binding without a server public key; a fresh dev seed or physical binding is required"
+            );
         }
         if config.dev.skip_binding {
             let endpoint = if config.dev.server_endpoint.trim().is_empty() {
-                "http://127.0.0.1:3000"
+                DEFAULT_DEV_SERVER_ENDPOINT
             } else {
                 config.dev.server_endpoint.trim()
             };
@@ -516,6 +540,125 @@ impl EmbeddedBuilder {
             audio_debug,
             event_bus: ctx.event_bus.clone(),
         })
+    }
+}
+
+fn validate_dev_config(config: &EmbeddedConfig) -> Result<()> {
+    if !config.dev.skip_binding {
+        return Ok(());
+    }
+
+    let endpoint = if config.dev.server_endpoint.trim().is_empty() {
+        DEFAULT_DEV_SERVER_ENDPOINT
+    } else {
+        config.dev.server_endpoint.trim()
+    };
+    let uri = endpoint
+        .parse::<tonic::transport::Uri>()
+        .with_context(|| format!("parsing dev server endpoint {endpoint:?}"))?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        bail!("dev server endpoint must use http or https");
+    }
+    let host = uri
+        .host()
+        .ok_or_else(|| anyhow::anyhow!("dev server endpoint must include a host"))?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    if !is_loopback {
+        bail!("dev.skip_binding requires a loopback server endpoint");
+    }
+
+    Ok(())
+}
+
+fn grpc_bind_addr(config: &EmbeddedConfig) -> Result<SocketAddr> {
+    if config.discovery.grpc_port == 0 {
+        bail!("discovery.grpc_port must be between 1 and 65535");
+    }
+    let address = if config.dev.skip_binding {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    Ok(SocketAddr::from((address, config.discovery.grpc_port)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_skip_binding_uses_loopback_grpc_listener() {
+        let mut config = EmbeddedConfig::default();
+        config.dev.skip_binding = true;
+
+        assert_eq!(
+            grpc_bind_addr(&config).unwrap(),
+            "127.0.0.1:50051".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn production_uses_all_interfaces_grpc_listener() {
+        assert_eq!(
+            grpc_bind_addr(&EmbeddedConfig::default()).unwrap(),
+            "0.0.0.0:50051".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn configured_grpc_port_keeps_binding_interface_policy() {
+        let mut config = EmbeddedConfig::default();
+        config.discovery.grpc_port = 50052;
+        assert_eq!(
+            grpc_bind_addr(&config).unwrap(),
+            "0.0.0.0:50052".parse::<SocketAddr>().unwrap()
+        );
+
+        config.dev.skip_binding = true;
+        assert_eq!(
+            grpc_bind_addr(&config).unwrap(),
+            "127.0.0.1:50052".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn grpc_listener_rejects_an_ephemeral_port() {
+        let mut config = EmbeddedConfig::default();
+        config.discovery.grpc_port = 0;
+        assert!(grpc_bind_addr(&config).is_err());
+    }
+
+    #[test]
+    fn dev_skip_binding_rejects_non_loopback_server() {
+        let mut config = EmbeddedConfig::default();
+        config.dev.skip_binding = true;
+        config.dev.server_endpoint = "http://192.0.2.1:3000".to_string();
+
+        let error = validate_dev_config(&config).unwrap_err();
+
+        assert!(error.to_string().contains("loopback"));
+    }
+
+    #[test]
+    fn dev_skip_binding_accepts_loopback_hosts() {
+        for endpoint in [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://[::1]:3000",
+        ] {
+            let mut config = EmbeddedConfig::default();
+            config.dev.skip_binding = true;
+            config.dev.server_endpoint = endpoint.to_string();
+
+            validate_dev_config(&config).unwrap();
+        }
     }
 }
 

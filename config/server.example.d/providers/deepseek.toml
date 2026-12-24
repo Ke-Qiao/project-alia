@@ -1,0 +1,12 @@
+[providers.llm.deepseek]
+# DeepSeek exposes an OpenAI-compatible Chat Completions API. Keep the key
+# outside tracked config and provide it through `DEEPSEEK_API_KEY` at runtime.
+type = "openai"
+api_key = ""
+base_url = "https://api.deepseek.com"
+api_family = "chat_completions"
+# Explicitly permits this endpoint to receive DeepSeek's non-standard
+# `thinking: { type: ... }` request field. Other compatible providers default
+# to `none` and never receive this field.
+reasoning_mode_api = "deepseek_thinking"
+health_probe_enabled = false

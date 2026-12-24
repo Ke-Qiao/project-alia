@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -15,7 +16,7 @@ use super::debug::{
     debug_component, debug_component_audio, debug_component_json, debug_component_stream_chunk,
     debug_component_text, log_channel_delivery_failure,
 };
-use super::turn::{VoiceTurn, cancellable_stage, turn_is_interrupted};
+use super::turn::{VoiceTurn, VoiceTurnTiming, cancellable_stage, turn_is_interrupted};
 use crate::channels::adapter::{
     AudioFormat, AudioPayload, AudioPayloadStream, ChannelAdapter, ChannelTarget,
 };
@@ -193,6 +194,7 @@ pub(super) async fn deliver_tts_audio(
             Ok(Some(tts_stream)) => {
                 let audio_started = Arc::new(AtomicBool::new(false));
                 let audio_started_marker = audio_started.clone();
+                let timing = turn.map(|turn| turn.timing.clone());
                 let audio_stream = tts_stream.map(move |chunk| {
                     chunk
                         .map(|data| AudioPayload {
@@ -201,7 +203,10 @@ pub(super) async fn deliver_tts_audio(
                             channels: 1,
                             format: AudioFormat::Wav,
                         })
-                        .inspect(|_| {
+                        .inspect(|payload| {
+                            if let Some(timing) = &timing {
+                                timing.observe_audio(payload.data.len());
+                            }
                             audio_started_marker.store(true, Ordering::Relaxed);
                         })
                 });
@@ -222,13 +227,15 @@ pub(super) async fn deliver_tts_audio(
                 )
                 .await;
                 let delivery = channel.send_audio_stream(target, Box::pin(audio_stream));
-                let delivery_result = if let Some(cancel_token) = cancel_token {
-                    tokio::select! {
-                        _ = cancel_token.cancelled() => return TtsDeliveryOutcome::Skipped,
-                        result = delivery => result,
-                    }
-                } else {
-                    delivery.await
+                let delivery_result = match measure_audio_delivery(
+                    turn.map(|turn| &turn.timing),
+                    cancel_token.as_ref(),
+                    delivery,
+                )
+                .await
+                {
+                    Ok(None) => return TtsDeliveryOutcome::Skipped,
+                    result => result.map(|_| ()),
                 };
 
                 if let Err(error) = delivery_result {
@@ -302,6 +309,9 @@ pub(super) async fn deliver_tts_audio(
         channels: 1,
         format: AudioFormat::Wav,
     };
+    if let Some(turn) = turn {
+        turn.timing.observe_audio(audio_out.data.len());
+    }
 
     execute_speech_start_expression(
         channel,
@@ -320,13 +330,16 @@ pub(super) async fn deliver_tts_audio(
         audio_out.data.len(),
         Some((channel_id, user_id)),
     );
-    let send_result = if let Some(turn) = turn.filter(|turn| turn.interrupt_config.enabled) {
-        tokio::select! {
-            _ = turn.token.cancelled() => return TtsDeliveryOutcome::Skipped,
-            result = channel.send_audio(target, audio_out) => result,
-        }
-    } else {
-        channel.send_audio(target, audio_out).await
+    let send_result = match measure_audio_delivery(
+        turn.map(|turn| &turn.timing),
+        turn.filter(|turn| turn.interrupt_config.enabled)
+            .map(|turn| &turn.token),
+        channel.send_audio(target, audio_out),
+    )
+    .await
+    {
+        Ok(None) => return TtsDeliveryOutcome::Skipped,
+        result => result.map(|_| ()),
     };
     if let Err(error) = send_result {
         log_channel_delivery_failure(channel, error).await;
@@ -340,6 +353,40 @@ pub(super) enum TtsDeliveryOutcome {
     Delivered,
     Skipped,
     Failed(PipelineErrorStage),
+}
+
+/// Measures the channel's software delivery future, not audible playback. The
+/// caller supplies the same cancellation policy used before instrumentation.
+async fn measure_audio_delivery<F>(
+    timing: Option<&VoiceTurnTiming>,
+    cancel_token: Option<&CancellationToken>,
+    delivery: F,
+) -> anyhow::Result<Option<()>>
+where
+    F: Future<Output = anyhow::Result<()>>,
+{
+    if let Some(timing) = timing {
+        timing.record("audio_delivery", "started");
+    }
+    let result = if let Some(cancel_token) = cancel_token {
+        tokio::select! {
+            _ = cancel_token.cancelled() => Ok(None),
+            result = delivery => result.map(Some),
+        }
+    } else {
+        delivery.await.map(Some)
+    };
+    if let Some(timing) = timing {
+        timing.record(
+            "audio_delivery",
+            match &result {
+                Ok(Some(())) => "completed",
+                Ok(None) => "cancelled",
+                Err(_) => "failed",
+            },
+        );
+    }
+    result
 }
 
 async fn trace_tts_provider_adjustments(
@@ -426,19 +473,19 @@ pub(super) async fn stream_llm_response_with_sentence_tts(
         channel_id.to_string(),
         user_id.to_string(),
         tts_cancel_token.clone(),
+        turn.map(|turn| turn.timing.clone()),
     ));
 
     let audio_stream: AudioPayloadStream =
         Box::pin(tokio_stream::wrappers::ReceiverStream::new(audio_rx));
     let audio_delivery = async move {
-        if let Some(cancel_token) = tts_cancel_token {
-            tokio::select! {
-                _ = cancel_token.cancelled() => Ok(()),
-                result = channel.send_audio_stream(target, audio_stream) => result,
-            }
-        } else {
-            channel.send_audio_stream(target, audio_stream).await
-        }
+        measure_audio_delivery(
+            turn.map(|turn| &turn.timing),
+            tts_cancel_token.as_ref(),
+            channel.send_audio_stream(target, audio_stream),
+        )
+        .await
+        .map(|_| ())
     };
 
     let llm_delivery = async move {
@@ -447,6 +494,9 @@ pub(super) async fn stream_llm_response_with_sentence_tts(
                 Some(token_stream) => token_stream,
                 None => return Ok::<_, anyhow::Error>(String::new()),
             };
+        if let Some(turn) = turn {
+            turn.timing.record("llm_stream", "started");
+        }
 
         debug_component(
             debug_output,
@@ -470,6 +520,7 @@ pub(super) async fn stream_llm_response_with_sentence_tts(
                 tokio::select! {
                     _ = turn.token.cancelled() => {
                         turn.mark_interrupted_stage("llm_stream");
+                        turn.timing.record("llm_stream", "cancelled");
                         break;
                     }
                     chunk_result = token_stream.next() => chunk_result,
@@ -479,10 +530,16 @@ pub(super) async fn stream_llm_response_with_sentence_tts(
             };
 
             let Some(chunk_result) = chunk_result else {
+                if let Some(turn) = turn {
+                    turn.timing.record("llm_stream", "completed");
+                }
                 break;
             };
             match chunk_result {
                 Ok(chunk) => {
+                    if let Some(turn) = turn {
+                        turn.timing.observe_llm_chunk(chunk.len());
+                    }
                     full_text.push_str(&chunk);
                     sentence_buffer.push_str(&chunk);
                     debug_component_stream_chunk(debug_output, &chunk, Some((channel_id, user_id)));
@@ -511,6 +568,9 @@ pub(super) async fn stream_llm_response_with_sentence_tts(
                     }
                 }
                 Err(e) => {
+                    if let Some(turn) = turn {
+                        turn.timing.record("llm_stream", "failed");
+                    }
                     tracing::error!(error = %e, "LLM stream error");
                     tracing::debug!(error = ?e, "LLM stream error details");
                     stream_error = Some(e);
@@ -670,6 +730,28 @@ async fn resolve_sentence_speech(
         .await;
         return baseline;
     };
+    if !llm.is_available() {
+        debug_sentence_expression_decision(
+            debug_output,
+            channel_id,
+            user_id,
+            &input,
+            &baseline,
+            None,
+            &baseline,
+            "unavailable",
+        );
+        record_sentence_expression_trace(
+            trace_context.as_ref(),
+            &input,
+            &baseline,
+            None,
+            &baseline,
+            "unavailable",
+        )
+        .await;
+        return baseline;
+    }
     if !policy.enabled || policy.timeout_ms == 0 {
         debug_sentence_expression_decision(
             debug_output,
@@ -1171,6 +1253,7 @@ async fn stream_tts_sentences(
     channel_id: String,
     user_id: String,
     cancel_token: Option<CancellationToken>,
+    timing: Option<VoiceTurnTiming>,
 ) -> anyhow::Result<()> {
     loop {
         let sentence = if let Some(cancel_token) = cancel_token.as_ref() {
@@ -1245,27 +1328,39 @@ async fn stream_tts_sentences(
                 Some((&channel_id, &user_id)),
             );
         }
+        if let Some(timing) = &timing {
+            timing.record("tts_sentence", "started");
+        }
         let synth = tts.synthesize_request(&request);
-        let audio_bytes = if let Some(cancel_token) = cancel_token.as_ref() {
+        let synthesis_result = if let Some(cancel_token) = cancel_token.as_ref() {
             tokio::select! {
-                _ = cancel_token.cancelled() => return Ok(()),
-                result = synth => match result {
-                    Ok(audio_bytes) => audio_bytes,
-                    Err(error) => {
-                        let message = format!("TTS sentence synthesis failed: {error}");
-                        let _ = audio_tx.send(Err(anyhow::anyhow!(message))).await;
-                        return Err(error);
+                _ = cancel_token.cancelled() => {
+                    if let Some(timing) = &timing {
+                        timing.record("tts_sentence", "cancelled");
                     }
+                    return Ok(());
                 },
+                result = synth => result,
             }
         } else {
-            match synth.await {
-                Ok(audio_bytes) => audio_bytes,
-                Err(error) => {
-                    let message = format!("TTS sentence synthesis failed: {error}");
-                    let _ = audio_tx.send(Err(anyhow::anyhow!(message))).await;
-                    return Err(error);
-                }
+            synth.await
+        };
+        if let Some(timing) = &timing {
+            timing.record(
+                "tts_sentence",
+                if synthesis_result.is_ok() {
+                    "completed"
+                } else {
+                    "failed"
+                },
+            );
+        }
+        let audio_bytes = match synthesis_result {
+            Ok(audio_bytes) => audio_bytes,
+            Err(error) => {
+                let message = format!("TTS sentence synthesis failed: {error}");
+                let _ = audio_tx.send(Err(anyhow::anyhow!(message))).await;
+                return Err(error);
             }
         };
 
@@ -1280,6 +1375,9 @@ async fn stream_tts_sentences(
 
         if payload.data.is_empty() {
             continue;
+        }
+        if let Some(timing) = &timing {
+            timing.observe_audio(payload.data.len());
         }
 
         let silence =
@@ -1453,6 +1551,9 @@ pub(super) async fn stream_llm_response(
             Some(token_stream) => token_stream,
             None => return Ok(String::new()),
         };
+    if let Some(turn) = turn {
+        turn.timing.record("llm_stream", "started");
+    }
 
     debug_component(
         debug_output,
@@ -1473,6 +1574,7 @@ pub(super) async fn stream_llm_response(
             tokio::select! {
                 _ = turn.token.cancelled() => {
                     turn.mark_interrupted_stage("llm_stream");
+                    turn.timing.record("llm_stream", "cancelled");
                     break;
                 }
                 chunk_result = token_stream.next() => chunk_result,
@@ -1482,10 +1584,16 @@ pub(super) async fn stream_llm_response(
         };
 
         let Some(chunk_result) = chunk_result else {
+            if let Some(turn) = turn {
+                turn.timing.record("llm_stream", "completed");
+            }
             break;
         };
         match chunk_result {
             Ok(chunk) => {
+                if let Some(turn) = turn {
+                    turn.timing.observe_llm_chunk(chunk.len());
+                }
                 full_text.push_str(&chunk);
                 debug_component_stream_chunk(debug_output, &chunk, Some((channel_id, user_id)));
 
@@ -1503,6 +1611,9 @@ pub(super) async fn stream_llm_response(
                 });
             }
             Err(e) => {
+                if let Some(turn) = turn {
+                    turn.timing.record("llm_stream", "failed");
+                }
                 tracing::error!(error = %e, "LLM stream error");
                 tracing::debug!(error = ?e, "LLM stream error details");
                 stream_error = Some(e);
@@ -1556,7 +1667,116 @@ pub(super) async fn stream_llm_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channels::adapter::ChannelInterruptConfig;
+    use crate::channels::pipeline::turn::{VoiceTurnRegistry, timing_test_support};
     use crate::expression::ProsodyControls;
+
+    #[tokio::test]
+    async fn audio_delivery_timing_distinguishes_success_and_failure_without_error_content() {
+        let (_guard, events) = timing_test_support::capture();
+        let turn = VoiceTurnRegistry::default()
+            .begin("embedded".into(), "private-user".into(), Default::default())
+            .await;
+        events.lock().unwrap().clear();
+
+        assert_eq!(
+            measure_audio_delivery(Some(&turn.timing), None, async { Ok(()) })
+                .await
+                .unwrap(),
+            Some(())
+        );
+        assert!(
+            measure_audio_delivery(Some(&turn.timing), None, async {
+                Err(anyhow::anyhow!("private provider failure"))
+            })
+            .await
+            .is_err()
+        );
+
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event["event"].as_str())
+                .collect::<Vec<_>>(),
+            ["started", "completed", "started", "failed"]
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event["stage"] == "audio_delivery")
+        );
+        assert!(!format!("{events:?}").contains("private"));
+    }
+
+    #[tokio::test]
+    async fn audio_delivery_timing_cancellation_drops_delivery_without_claiming_completion() {
+        let (_guard, events) = timing_test_support::capture();
+        let turn = VoiceTurnRegistry::default()
+            .begin(
+                "embedded".into(),
+                "user".into(),
+                ChannelInterruptConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        events.lock().unwrap().clear();
+        turn.token.cancel();
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(dropped.clone());
+        let delivery = async move {
+            let _flag = flag;
+            std::future::pending::<anyhow::Result<()>>().await
+        };
+        assert_eq!(
+            measure_audio_delivery(Some(&turn.timing), Some(&turn.token), delivery)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(dropped.load(Ordering::Relaxed));
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event["event"].as_str())
+                .collect::<Vec<_>>(),
+            ["started", "cancelled"]
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_delivery_timing_keeps_non_cancellable_policy_and_absent_turn_behavior() {
+        let (_guard, events) = timing_test_support::capture();
+        let turn = VoiceTurnRegistry::default()
+            .begin("embedded".into(), "user".into(), Default::default())
+            .await;
+        turn.token.cancel();
+        assert_eq!(
+            measure_audio_delivery(Some(&turn.timing), None, async { Ok(()) })
+                .await
+                .unwrap(),
+            Some(())
+        );
+        assert_eq!(events.lock().unwrap().last().unwrap()["event"], "completed");
+        let count = events.lock().unwrap().len();
+        assert_eq!(
+            measure_audio_delivery(None, None, async { Ok(()) })
+                .await
+                .unwrap(),
+            Some(())
+        );
+        assert_eq!(events.lock().unwrap().len(), count);
+    }
 
     fn test_input() -> ExpressionInput {
         ExpressionInput {

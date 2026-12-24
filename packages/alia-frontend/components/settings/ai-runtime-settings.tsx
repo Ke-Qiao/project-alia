@@ -93,6 +93,20 @@ const MODEL_ROLES: ModelRole[] = [
     description: 'Optional model for sentence-level speech expression.',
     badge: 'adds latency',
   },
+  {
+    role: 'affect_inference',
+    title: 'Affect inference',
+    description:
+      'Optional dedicated model for structured semantic affect evidence; falls back to the minor role when unset.',
+    badge: 'semantic evidence',
+  },
+  {
+    role: 'initiative_opening',
+    title: 'Proactive opening',
+    description:
+      'Optional dedicated model for generating grounded proactive conversation openings.',
+    badge: 'initiative',
+  },
 ];
 
 const FAST_PRESET: PatchValues = {
@@ -238,7 +252,7 @@ const MEMORY_EMBEDDING_TOGGLES: LatencyToggle[] = [
   },
 ];
 
-const PROVIDER_FIELDS = ['type', 'base_url', 'api_key', 'api_family', 'version', 'health_probe_enabled'];
+const PROVIDER_FIELDS = ['api_key', 'base_url', 'api_family', 'version', 'health_probe_enabled'];
 const LANGUAGE_CHOICES = [
   { value: 'zh', label: '中文' },
   { value: 'en', label: 'English' },
@@ -246,6 +260,8 @@ const LANGUAGE_CHOICES = [
 ];
 
 const SETTING_LABELS: Record<string, string> = {
+  'core.llm.roles.affect_inference': 'Affect inference profile',
+  'core.llm.roles.initiative_opening': 'Proactive opening profile',
   'core.llm.roles.embedding': 'Embedding profile',
   'core.profiles.llm.embedding.provider': 'Embedding provider',
   'core.profiles.llm.embedding.model': 'Embedding model',
@@ -270,6 +286,10 @@ const SETTING_LABELS: Record<string, string> = {
 };
 
 const SETTING_HINTS: Record<string, string> = {
+  'core.llm.roles.affect_inference':
+    'Optional live role for low-temperature semantic affect extraction. Leave blank to reuse the minor profile.',
+  'core.llm.roles.initiative_opening':
+    'Optional live role for proactive opening generation. Leave blank to reuse the minor profile.',
   'core.llm.roles.embedding': 'Named LLM profile used for memory vectors and semantic cache embeddings.',
   'core.profiles.llm.embedding.provider': 'Use openai for cloud or OpenAI-compatible embedding APIs.',
   'core.profiles.llm.embedding.model': 'Embedding model name exposed by the selected provider.',
@@ -302,9 +322,21 @@ export function AiRuntimeSettings({ section }: { section: SettingsSection }) {
   const patch = usePatchSettings();
   const entries = settings.data ?? {};
   const [drafts, setDrafts] = React.useState<Drafts>({});
+  const draftVersions = React.useRef<Record<string, number>>({});
   const [localError, setLocalError] = React.useState<string | null>(null);
+  const [selectedProviderId, setSelectedProviderId] = React.useState('');
+  const [selectedRoleId, setSelectedRoleId] = React.useState('major');
 
   const providerIds = React.useMemo(() => collectLlmProviderIds(entries), [entries]);
+  const assignedProviderIds = React.useMemo(
+    () => collectAssignedProviderIds(entries, drafts),
+    [drafts, entries]
+  );
+  const availableModelRoles = React.useMemo(
+    () => MODEL_ROLES.filter((role) => Boolean(entries[`core.llm.roles.${role.role}`])),
+    [entries]
+  );
+  const primaryProviderId = providerForRole(entries, drafts, 'major');
   const runtimeSummary = React.useMemo(
     () => summarizeRuntime(entries, drafts, providerIds),
     [drafts, entries, providerIds]
@@ -314,15 +346,57 @@ export function AiRuntimeSettings({ section }: { section: SettingsSection }) {
     [drafts, entries]
   );
 
+  React.useEffect(() => {
+    if (!providerIds.length) {
+      if (selectedProviderId) setSelectedProviderId('');
+      return;
+    }
+    if (!providerIds.includes(selectedProviderId)) {
+      setSelectedProviderId(
+        primaryProviderId && providerIds.includes(primaryProviderId)
+          ? primaryProviderId
+          : providerIds[0]
+      );
+    }
+  }, [primaryProviderId, providerIds, selectedProviderId]);
+
+  React.useEffect(() => {
+    if (
+      availableModelRoles.length &&
+      !availableModelRoles.some((role) => role.role === selectedRoleId)
+    ) {
+      setSelectedRoleId(availableModelRoles[0].role);
+    }
+  }, [availableModelRoles, selectedRoleId]);
+
   async function applyDrafts() {
-    await applyValues(
+    const submittedVersions = new Map(
+      changedKeys.map((key) => [key, draftVersions.current[key] ?? 0])
+    );
+    const result = await applyValues(
       Object.fromEntries(
         changedKeys.map((key) => [key, parseSettingValue(drafts[key], entries[key])])
       )
     );
+    if (!result?.success) return;
+    const changed = new Set(result.changed);
+    const accepted = new Set([
+      ...result.applied,
+      ...result.requires_restart.filter((key) => changed.has(key)),
+    ]);
     setDrafts((current) => {
-      const next = { ...current };
-      for (const key of changedKeys) delete next[key];
+      let next = current;
+      for (const key of changedKeys) {
+        if (
+          !accepted.has(key) ||
+          current[key] !== drafts[key] ||
+          (draftVersions.current[key] ?? 0) !== submittedVersions.get(key)
+        ) {
+          continue;
+        }
+        if (next === current) next = { ...current };
+        delete next[key];
+      }
       return next;
     });
   }
@@ -334,15 +408,35 @@ export function AiRuntimeSettings({ section }: { section: SettingsSection }) {
       setLocalError('No matching runtime settings were returned by the server.');
       return;
     }
+    let result: SettingsUpdateResponse;
     try {
-      await patch.trigger(body);
-      await settings.mutate();
+      result = await patch.trigger(body);
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : 'Unable to apply runtime settings.');
+      return;
     }
+
+    const rejection = result.success
+      ? null
+      : result.errors.join('\n') || 'The server did not apply these runtime settings.';
+    if (rejection) setLocalError(rejection);
+    try {
+      await settings.mutate();
+    } catch (error) {
+      const outcome =
+        rejection ??
+        (result.changed.length
+          ? 'Runtime settings were saved.'
+          : 'The server accepted the settings request.');
+      const reason = error instanceof Error ? error.message : 'Refresh failed.';
+      setLocalError(`${outcome}\nUnable to refresh current runtime settings: ${reason}`);
+    }
+    return result;
   }
 
   function updateDraft(key: string, value: string) {
+    // Even changing back to the submitted text is a newer edit that must survive settlement.
+    draftVersions.current[key] = (draftVersions.current[key] ?? 0) + 1;
     setLocalError(null);
     setDrafts((current) => ({ ...current, [key]: value }));
   }
@@ -445,18 +539,51 @@ export function AiRuntimeSettings({ section }: { section: SettingsSection }) {
           </CardDescription>
         </CardHeader>
         <CardContent className="gap-5">
+          <View className="border-border bg-muted/30 gap-2 rounded-md border p-3">
+            <View className="flex-row flex-wrap items-center gap-2">
+              <Text className="font-medium">Runtime apply boundary</Text>
+              <StatusBadge status="active adapters can apply live" />
+              <StatusBadge status="provider routing applies live" />
+            </View>
+            <Text className="text-muted-foreground text-sm leading-5">
+              API keys, endpoints, model parameters, chat role profiles, and chat profile providers
+              apply without restarting the server. Requests already in flight finish on their old
+              adapter; the next request uses the newly selected provider. Settings still marked
+              restart needed keep their existing restart boundary.
+            </Text>
+          </View>
           <SettingGroup title="Provider credentials" icon={KeyRound}>
-            <View className="gap-3">
+            <View className="gap-4">
               {providerIds.length ? (
-                providerIds.map((providerId) => (
-                  <ProviderCredentialsPanel
-                    key={providerId}
-                    providerId={providerId}
-                    entries={entries}
-                    drafts={drafts}
-                    onDraftChange={updateDraft}
-                  />
-                ))
+                <>
+                  <Text className="text-muted-foreground text-sm leading-5">
+                    Choose a provider to edit its connection details. This selector does not route
+                    requests; use Role routing below to choose the profile and provider.
+                  </Text>
+                  <View className="flex-row flex-wrap gap-2">
+                    {providerIds.map((providerId) => (
+                      <Button
+                        key={providerId}
+                        size="sm"
+                        variant={selectedProviderId === providerId ? 'default' : 'outline'}
+                        onPress={() => setSelectedProviderId(providerId)}>
+                        <Text>
+                          {providerId}
+                          {assignedProviderIds.has(providerId) ? ' · assigned' : ''}
+                        </Text>
+                      </Button>
+                    ))}
+                  </View>
+                  {selectedProviderId ? (
+                    <ProviderCredentialsPanel
+                      providerId={selectedProviderId}
+                      assigned={assignedProviderIds.has(selectedProviderId)}
+                      entries={entries}
+                      drafts={drafts}
+                      onDraftChange={updateDraft}
+                    />
+                  ) : null}
+                </>
               ) : (
                 <Text className="text-muted-foreground text-sm">
                   No LLM providers were returned by the server settings endpoint.
@@ -466,16 +593,29 @@ export function AiRuntimeSettings({ section }: { section: SettingsSection }) {
           </SettingGroup>
           <Separator />
           <SettingGroup title="Role routing" icon={Brain}>
-            <View className="gap-3">
-              {MODEL_ROLES.map((role) => (
-                <ModelRolePanel
-                  key={role.role}
-                  role={role}
-                  entries={entries}
-                  drafts={drafts}
-                  onDraftChange={updateDraft}
-                />
-              ))}
+            <View className="gap-4">
+              <View className="flex-row flex-wrap gap-2">
+                {availableModelRoles.map((role) => (
+                  <Button
+                    key={role.role}
+                    size="sm"
+                    variant={selectedRoleId === role.role ? 'default' : 'outline'}
+                    onPress={() => setSelectedRoleId(role.role)}>
+                    <Text>{role.title}</Text>
+                  </Button>
+                ))}
+              </View>
+              {availableModelRoles
+                .filter((role) => role.role === selectedRoleId)
+                .map((role) => (
+                  <ModelRolePanel
+                    key={role.role}
+                    role={role}
+                    entries={entries}
+                    drafts={drafts}
+                    onDraftChange={updateDraft}
+                  />
+                ))}
             </View>
           </SettingGroup>
         </CardContent>
@@ -670,12 +810,14 @@ function RuntimePresetCard({
 }
 
 function ProviderCredentialsPanel({
+  assigned,
   drafts,
   entries,
   onDraftChange,
   providerId,
 }: {
   providerId: string;
+  assigned: boolean;
   entries: SettingsResponse;
   drafts: Drafts;
   onDraftChange: (key: string, value: string) => void;
@@ -695,6 +837,7 @@ function ProviderCredentialsPanel({
           <View className="flex-row flex-wrap items-center gap-2">
             <Text className="font-medium">{providerId}</Text>
             <StatusBadge status={providerType} />
+            <StatusBadge status={assigned ? 'assigned to a role' : 'not assigned'} />
           </View>
           <Text className="text-muted-foreground text-sm leading-5">
             Endpoint, API key, and provider-specific compatibility settings.
@@ -1006,11 +1149,52 @@ function SettingTextField({
   const current = settingText(entry, drafts[settingKey]);
   const displayValue = secret && drafts[settingKey] === undefined && current ? '********' : current;
   const edited = drafts[settingKey] !== undefined;
+  const options = schema?.options ?? [];
+  const label = SETTING_LABELS[settingKey] ?? schema?.label ?? friendlySettingName(settingKey);
+  const description =
+    SETTING_HINTS[settingKey] ?? schema?.description ?? friendlySettingPath(settingKey);
+
+  if (options.length) {
+    return (
+      <Field label={label} description={description}>
+        <View className="gap-2">
+          <View className="flex-row flex-wrap gap-2">
+            {options.map((option) => (
+              <Button
+                key={option || '__none__'}
+                size="sm"
+                variant={current === option ? 'default' : 'outline'}
+                onPress={() => onDraftChange(settingKey, option)}>
+                <Text>{option || 'Use fallback'}</Text>
+              </Button>
+            ))}
+          </View>
+          <SettingFieldBadges edited={edited} entry={entry} />
+        </View>
+      </Field>
+    );
+  }
+
+  if (typeof entry.value === 'boolean') {
+    const checked = (drafts[settingKey] ?? String(entry.value)) === 'true';
+    return (
+      <Field label={label} description={description}>
+        <View className="gap-2">
+          <View className="border-border flex-row items-center justify-between gap-4 rounded-md border p-3">
+            <Text className="font-medium">{checked ? 'Enabled' : 'Disabled'}</Text>
+            <Switch
+              checked={checked}
+              onCheckedChange={(value) => onDraftChange(settingKey, String(value))}
+            />
+          </View>
+          <SettingFieldBadges edited={edited} entry={entry} />
+        </View>
+      </Field>
+    );
+  }
 
   return (
-    <Field
-      label={SETTING_LABELS[settingKey] ?? schema?.label ?? friendlySettingName(settingKey)}
-      description={SETTING_HINTS[settingKey] ?? schema?.description ?? friendlySettingPath(settingKey)}>
+    <Field label={label} description={description}>
       <View className="gap-2">
         <Input
           value={displayValue}
@@ -1022,13 +1206,19 @@ function SettingTextField({
           }}
           onChangeText={(value) => onDraftChange(settingKey, value)}
         />
-        <View className="flex-row flex-wrap gap-2">
-          {edited ? <StatusBadge status="edited" /> : null}
-          <StatusBadge status={schema?.requires_restart ? 'restart needed' : 'live'} />
-          {schema?.secret ? <StatusBadge status="secret" /> : null}
-        </View>
+        <SettingFieldBadges edited={edited} entry={entry} />
       </View>
     </Field>
+  );
+}
+
+function SettingFieldBadges({ edited, entry }: { edited: boolean; entry: SettingEntry }) {
+  return (
+    <View className="flex-row flex-wrap gap-2">
+      {edited ? <StatusBadge status="edited" /> : null}
+      <StatusBadge status={entry.schema?.requires_restart ? 'restart needed' : 'live eligible'} />
+      {entry.schema?.secret ? <StatusBadge status="secret" /> : null}
+    </View>
   );
 }
 
@@ -1225,6 +1415,21 @@ function summarizeRuntime(entries: SettingsResponse, drafts: Drafts, providerIds
       drafts['core.policies.conversation.streaming_enabled']
     ),
   };
+}
+
+function collectAssignedProviderIds(entries: SettingsResponse, drafts: Drafts) {
+  const roleIds = [...MODEL_ROLES.map((role) => role.role), 'default', 'embedding'];
+  return new Set(
+    roleIds.map((role) => providerForRole(entries, drafts, role)).filter((providerId) => providerId)
+  );
+}
+
+function providerForRole(entries: SettingsResponse, drafts: Drafts, role: string) {
+  const roleKey = `core.llm.roles.${role}`;
+  const profileId = settingText(entries[roleKey], drafts[roleKey]).trim();
+  if (!profileId) return '';
+  const providerKey = `core.profiles.llm.${profileId}.provider`;
+  return settingText(entries[providerKey], drafts[providerKey]).trim();
 }
 
 function presetAlignment(values: PatchValues, entries: SettingsResponse, drafts: Drafts) {

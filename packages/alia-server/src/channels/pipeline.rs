@@ -13,12 +13,14 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::affective_shadow::{ShadowUserTurnInput, enqueue_user_turn};
 use crate::channels::ChannelRegistry;
 use crate::channels::adapter::{
     AudioFormat, AudioPayload, ChannelAdapter, ChannelEvent, ChannelTarget,
@@ -27,7 +29,7 @@ use crate::config::{
     CachePolicyResourceSection, CacheSection, ConversationSection, MemoryCaptureMode,
     MemorySection, ToolsSection,
 };
-use crate::event::{EventBus, ServerEvent};
+use crate::event::{EventBus, ServerEvent, TurnOrigin};
 use crate::memory_policy::{detect_sensitive_memory, memory_prompt_line, normalize_memory_layers};
 use crate::module::ModuleRegistry;
 use crate::providers::adapter::{
@@ -113,6 +115,53 @@ pub struct ProactiveChatTurnOutput {
     pub interrupted: bool,
 }
 
+/// Declares which pipeline capabilities a turn origin may execute.
+///
+/// Initiative generation intentionally uses a narrow path: persona rendering,
+/// one direct minor-LLM call, and assistant-only trace persistence.
+/// Keeping the skipped user paths explicit makes accidental privilege creep
+/// visible in tests and code review.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
+pub struct TurnExecutionPolicy {
+    pub render_persona: bool,
+    pub call_minor_llm: bool,
+    pub persist_assistant_message: bool,
+    pub persist_trace: bool,
+    pub observe_user_affect: bool,
+    pub apply_relationship_gain: bool,
+    pub capture_user_memory: bool,
+    pub persist_user_message: bool,
+    pub use_conversation_history: bool,
+    pub use_skills: bool,
+    pub use_cache: bool,
+    pub use_router: bool,
+    pub use_tools: bool,
+    pub execute_expression: bool,
+    pub synthesize_speech: bool,
+    pub deliver_to_channel: bool,
+}
+
+impl TurnExecutionPolicy {
+    pub const INITIATIVE: Self = Self {
+        render_persona: true,
+        call_minor_llm: true,
+        persist_assistant_message: false,
+        persist_trace: true,
+        observe_user_affect: false,
+        apply_relationship_gain: false,
+        capture_user_memory: false,
+        persist_user_message: false,
+        use_conversation_history: false,
+        use_skills: false,
+        use_cache: false,
+        use_router: false,
+        use_tools: false,
+        execute_expression: false,
+        synthesize_speech: false,
+        deliver_to_channel: false,
+    };
+}
+
 #[derive(Debug, Clone)]
 pub struct ConfirmedToolResumeOutput {
     pub turn_id: Uuid,
@@ -128,6 +177,8 @@ struct PlannedExpression {
 #[derive(Debug, Clone)]
 pub struct PendingTextPersistence {
     pub session_id: Uuid,
+    pub turn_id: Uuid,
+    pub occurred_at: DateTime<Utc>,
     pub user_id: Uuid,
     pub user_id_text: String,
     pub query_text: String,
@@ -651,90 +702,109 @@ pub async fn run_proactive_chat_turn(
     user_id: &str,
     session_id: Uuid,
     modules: &ModuleRegistry,
-    channel: &dyn ChannelAdapter,
-    target: &ChannelTarget,
+    _channel: &dyn ChannelAdapter,
+    _target: &ChannelTarget,
     channel_id: &str,
     event_bus: &EventBus,
-    debug_output: bool,
-    policies: &PipelinePolicies,
+    _debug_output: bool,
+    _policies: &PipelinePolicies,
 ) -> anyhow::Result<ProactiveChatTurnOutput> {
-    let result = process_text(
-        prompt,
-        user_id,
-        modules,
-        channel,
-        target,
-        channel_id,
-        event_bus,
-        debug_output,
-        false,
-        false,
-        &policies.conversation,
-        &policies.tools,
-        &policies.cache,
-        &policies.cache_policy,
-        &policies.memory,
-        None,
-        true,
-        None,
-        Some(session_id),
-        None,
-    )
-    .await?;
+    let execution_policy = TurnExecutionPolicy::INITIATIVE;
+    let user_uuid = stable_user_uuid(user_id);
+    let mut trace = AgentTrace::new(session_id, None);
+    trace
+        .record(
+            modules,
+            "initiative_turn_started",
+            "initiative",
+            Some("Assistant initiative generation started".to_string()),
+            serde_json::json!({
+                "origin": TurnOrigin::Initiative,
+                "channel_id": channel_id,
+                "assistant_only": true,
+                "execution_policy": execution_policy,
+                "prompt_chars": prompt.chars().count(),
+            }),
+        )
+        .await;
 
-    if result.session_id != session_id {
-        anyhow::bail!(
-            "proactive turn used unexpected session_id: expected {session_id}, got {}",
-            result.session_id
-        );
-    }
+    let rendered_persona = match modules.persona.render_prompt(user_uuid).await {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            trace
+                .record(
+                    modules,
+                    "initiative_turn_failed",
+                    "persona",
+                    Some("Initiative persona rendering failed".to_string()),
+                    serde_json::json!({ "error": error.to_string() }),
+                )
+                .await;
+            return Err(error);
+        }
+    };
+    let messages = build_initiative_generation_messages(rendered_persona.system_prompt, prompt);
 
-    if !result.interrupted {
-        modules
-            .conversation
-            .append_message(
-                session_id,
-                ChatMessage {
-                    role: "assistant".into(),
-                    content: result.text.clone(),
-                    name: None,
-                    ..ChatMessage::default()
-                },
-            )
-            .await?;
-        modules
-            .conversation
-            .append_event(
-                session_id,
-                ConversationEventEntry {
-                    turn_id: result.turn_id,
-                    sequence: 9000,
-                    event_type: "proactive_turn_started".to_string(),
-                    actor: "proactive".to_string(),
-                    summary: Some("Proactive assistant turn persisted".to_string()),
-                    payload: serde_json::json!({
-                        "assistant_only": true,
-                        "prompt_chars": prompt.chars().count(),
-                        "response_chars": result.text.chars().count(),
-                    }),
-                },
-            )
-            .await?;
-    }
+    let text = match modules.minor_llm.chat(&messages).await {
+        Ok(text) => text,
+        Err(error) => {
+            trace
+                .record(
+                    modules,
+                    "initiative_turn_failed",
+                    "minor_llm",
+                    Some("Initiative generation failed".to_string()),
+                    serde_json::json!({ "error": error.to_string() }),
+                )
+                .await;
+            return Err(error);
+        }
+    };
+
+    trace
+        .record(
+            modules,
+            "initiative_turn_completed",
+            "initiative",
+            Some("Assistant initiative trace persisted".to_string()),
+            serde_json::json!({
+                "origin": TurnOrigin::Initiative,
+                "assistant_only": true,
+                "response_chars": text.chars().count(),
+            }),
+        )
+        .await;
 
     event_bus.publish(ServerEvent::ConversationTurnCompleted {
         channel_id: channel_id.to_string(),
         user_id: user_id.to_string(),
-        user_uuid: stable_user_uuid(user_id),
+        user_uuid,
         session_id,
+        origin: TurnOrigin::Initiative,
     });
 
     Ok(ProactiveChatTurnOutput {
-        session_id: result.session_id,
-        turn_id: result.turn_id,
-        text: result.text,
-        interrupted: result.interrupted,
+        session_id,
+        turn_id: trace.turn_id,
+        text,
+        interrupted: false,
     })
+}
+
+fn build_initiative_generation_messages(
+    persona_system_prompt: String,
+    prompt: &str,
+) -> Vec<ChatMessage> {
+    let mut messages = Vec::with_capacity(2);
+    if !persona_system_prompt.trim().is_empty() {
+        messages.push(system_message(persona_system_prompt));
+    }
+    messages.push(system_message(format!(
+        "This is an internal Alia initiative-generation request, not a user message. \
+         Produce only the assistant message that Alia has independently decided to say. \
+         Do not imply that the user sent this instruction.\n\n{prompt}"
+    )));
+    messages
 }
 
 pub async fn resume_confirmed_tool_confirmation(
@@ -810,6 +880,7 @@ pub async fn resume_confirmed_tool_confirmation(
         user_id: continuation.user_id_text,
         user_uuid: confirmation.user_id,
         session_id,
+        origin: TurnOrigin::ToolContinuation,
     });
 
     Ok(ConfirmedToolResumeOutput {
@@ -1446,6 +1517,8 @@ async fn process_text(
         .await?;
     let prior_message_count = history.len();
     let mut trace = AgentTrace::new(session_id, requested_turn_id);
+    let turn_id = trace.turn_id;
+    let occurred_at = Utc::now();
     trace
         .record(
             modules,
@@ -1590,6 +1663,8 @@ async fn process_text(
                     .await;
                 let pending = PendingTextPersistence {
                     session_id,
+                    turn_id,
+                    occurred_at,
                     user_id: uid,
                     user_id_text: user_id.to_string(),
                     query_text: text.to_string(),
@@ -1734,6 +1809,8 @@ async fn process_text(
                 .await;
             let pending = PendingTextPersistence {
                 session_id,
+                turn_id,
+                occurred_at,
                 user_id: uid,
                 user_id_text: user_id.to_string(),
                 query_text: text.to_string(),
@@ -2397,6 +2474,8 @@ async fn process_text(
 
     let pending_persistence = PendingTextPersistence {
         session_id,
+        turn_id,
+        occurred_at,
         user_id: uid,
         user_id_text: user_id.to_string(),
         query_text: text.to_string(),
@@ -2848,11 +2927,13 @@ fn transcript_correction_llm(
         "minor_llm" => Some(modules.minor_llm.clone()),
         "major_llm" => Some(modules.major_llm.clone()),
         "default_llm" => {
-            if let Some(llm) = &modules.transcript_correction_llm {
+            if let Some(llm) = &modules.transcript_correction_llm
+                && llm.is_available()
+            {
                 Some(llm.clone())
-            } else if modules.minor_llm.name() != "noop_llm" {
+            } else if modules.minor_llm.is_available() {
                 Some(modules.minor_llm.clone())
-            } else if modules.major_llm.name() != "noop_llm" {
+            } else if modules.major_llm.is_available() {
                 Some(modules.major_llm.clone())
             } else {
                 None
@@ -2864,11 +2945,13 @@ fn transcript_correction_llm(
                 provider = other,
                 "unknown transcript correction provider; falling back to default_llm"
             );
-            if let Some(llm) = &modules.transcript_correction_llm {
+            if let Some(llm) = &modules.transcript_correction_llm
+                && llm.is_available()
+            {
                 Some(llm.clone())
-            } else if modules.minor_llm.name() != "noop_llm" {
+            } else if modules.minor_llm.is_available() {
                 Some(modules.minor_llm.clone())
-            } else if modules.major_llm.name() != "noop_llm" {
+            } else if modules.major_llm.is_available() {
                 Some(modules.major_llm.clone())
             } else {
                 None
@@ -3935,12 +4018,53 @@ async fn persist_text_interaction(
     };
     record_memory_capture_trace(modules, &pending, capture_trace, trace).await;
 
+    if let Some(input) = shadow_user_turn_input_for_origin(&pending, TurnOrigin::UserInput) {
+        match enqueue_user_turn(&modules.db, input).await {
+            Ok(enqueued) => {
+                tracing::debug!(
+                    user_id = %enqueued.user_id,
+                    event_seq = enqueued.event_seq,
+                    reused = enqueued.reused,
+                    "affective shadow user turn durably enqueued"
+                );
+            }
+            Err(error) => {
+                tracing::error!(
+                    user_id = %completed_user_uuid,
+                    session_id = %completed_session_id,
+                    turn_id = %pending.turn_id,
+                    error = %error,
+                    "failed to durably enqueue user turn; affective shadow evaluation will not run for this turn"
+                );
+            }
+        }
+    }
+
     event_bus.publish(ServerEvent::ConversationTurnCompleted {
         channel_id: completed_channel_id,
         user_id: completed_user_id,
         user_uuid: completed_user_uuid,
         session_id: completed_session_id,
+        origin: TurnOrigin::UserInput,
     });
+}
+
+fn shadow_user_turn_input_for_origin(
+    pending: &PendingTextPersistence,
+    origin: TurnOrigin,
+) -> Option<ShadowUserTurnInput> {
+    if origin != TurnOrigin::UserInput {
+        return None;
+    }
+
+    Some(ShadowUserTurnInput {
+        user_id: pending.user_id,
+        session_id: pending.session_id,
+        turn_id: pending.turn_id,
+        channel_id: pending.channel_id.clone(),
+        text: pending.query_text.clone(),
+        occurred_at: pending.occurred_at,
+    })
 }
 
 async fn persist_interrupted_user_context(
@@ -4493,6 +4617,85 @@ mod tests {
 
     use super::*;
 
+    fn pending_shadow_turn() -> PendingTextPersistence {
+        PendingTextPersistence {
+            session_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            occurred_at: Utc::now(),
+            user_id: Uuid::new_v4(),
+            user_id_text: "admin".to_string(),
+            query_text: "今天有点累".to_string(),
+            response_text: "我在。".to_string(),
+            channel_id: "web".to_string(),
+            cache_write: None,
+        }
+    }
+
+    #[test]
+    fn shadow_user_turn_input_preserves_pending_identity() {
+        let pending = pending_shadow_turn();
+        let input = shadow_user_turn_input_for_origin(&pending, TurnOrigin::UserInput)
+            .expect("user input should enter affective shadow persistence");
+
+        assert_eq!(input.user_id, pending.user_id);
+        assert_eq!(input.session_id, pending.session_id);
+        assert_eq!(input.turn_id, pending.turn_id);
+        assert_eq!(input.channel_id, pending.channel_id);
+        assert_eq!(input.text, pending.query_text);
+        assert_eq!(input.occurred_at, pending.occurred_at);
+    }
+
+    #[test]
+    fn non_user_turn_origins_never_build_shadow_input() {
+        let pending = pending_shadow_turn();
+
+        for origin in [
+            TurnOrigin::Initiative,
+            TurnOrigin::ToolContinuation,
+            TurnOrigin::OperatorSimulation,
+        ] {
+            assert!(shadow_user_turn_input_for_origin(&pending, origin).is_none());
+        }
+    }
+
+    #[test]
+    fn initiative_execution_policy_disables_every_user_turn_path() {
+        let policy = TurnExecutionPolicy::INITIATIVE;
+
+        assert!(policy.render_persona);
+        assert!(policy.call_minor_llm);
+        assert!(!policy.persist_assistant_message);
+        assert!(policy.persist_trace);
+        assert!(!policy.observe_user_affect);
+        assert!(!policy.apply_relationship_gain);
+        assert!(!policy.capture_user_memory);
+        assert!(!policy.persist_user_message);
+        assert!(!policy.use_conversation_history);
+        assert!(!policy.use_skills);
+        assert!(!policy.use_cache);
+        assert!(!policy.use_router);
+        assert!(!policy.use_tools);
+        assert!(!policy.execute_expression);
+        assert!(!policy.synthesize_speech);
+        assert!(!policy.deliver_to_channel);
+    }
+
+    #[test]
+    fn initiative_generation_never_labels_internal_prompt_as_user_input() {
+        let messages = build_initiative_generation_messages(
+            "You are Alia.".to_string(),
+            "Offer one gentle check-in.",
+        );
+
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().all(|message| message.role == "system"));
+        assert!(
+            messages
+                .last()
+                .is_some_and(|message| message.content.contains("not a user message"))
+        );
+    }
+
     fn safe_cache_metadata(route: &str) -> serde_json::Value {
         serde_json::json!({
             "schema": CACHE_METADATA_SCHEMA,
@@ -4712,6 +4915,26 @@ mod tests {
 
         let messages = build_llm_messages(&[], &history, None, "下一问", "embedded-user");
 
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.content.contains("prior voice turn was interrupted"))
+        );
+    }
+
+    #[test]
+    fn llm_messages_preserve_proactive_assistant_opening() {
+        let history = vec![ChatMessage::new(
+            "assistant",
+            "我可能猜错了，不过你现在好像有点难受。我在。",
+        )];
+
+        let messages = build_llm_messages(&[], &history, None, "嗯，今天有点累", "admin");
+
+        assert_eq!(messages[0].role, history[0].role);
+        assert_eq!(messages[0].content, history[0].content);
+        assert_eq!(messages[1].role, "user");
+        assert_eq!(messages[1].content, "嗯，今天有点累");
         assert!(
             !messages
                 .iter()

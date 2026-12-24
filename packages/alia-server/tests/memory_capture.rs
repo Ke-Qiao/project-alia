@@ -68,6 +68,8 @@ impl LlmAdapter for StaticLlm {
 fn pending_turn(user_id: Uuid) -> PendingTextPersistence {
     PendingTextPersistence {
         session_id: Uuid::new_v4(),
+        turn_id: Uuid::new_v4(),
+        occurred_at: chrono::Utc::now(),
         user_id,
         user_id_text: "test-user".to_string(),
         query_text: "I prefer concise answers, but can you summarize this article now?".to_string(),

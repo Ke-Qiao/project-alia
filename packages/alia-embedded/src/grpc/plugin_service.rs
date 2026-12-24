@@ -10,7 +10,7 @@ use alia_proto::plugin::{
     UninstallPluginRequest, UninstallPluginResponse,
 };
 
-use super::auth::require_auth;
+use super::auth::{extract_bearer_token, require_auth, require_auth_token};
 use crate::module::motion::MotionRuntime;
 use crate::plugin::{PluginRegistry, PluginState};
 use crate::settings::EmbeddedSettingsManager;
@@ -198,15 +198,21 @@ impl PluginManagerTrait for PluginManagerService {
         &self,
         request: Request<StreamEventsRequest>,
     ) -> Result<Response<Self::StreamEventsStream>, Status> {
-        require_auth(&self.binding, &request).await?;
+        let token = extract_bearer_token(request.metadata())?;
+        require_auth_token(&self.binding, &token).await?;
         let req = request.into_inner();
         let mut rx = self.registry.subscribe_events();
         let plugin_filter = req.plugin_names;
         let event_filter = req.event_types;
         let (tx, stream_rx) = tokio::sync::mpsc::channel(128);
+        let binding = Arc::clone(&self.binding);
 
         tokio::spawn(async move {
             while let Ok(event) = rx.recv().await {
+                if let Err(status) = revalidate_plugin_stream_token(&binding, &token).await {
+                    let _ = tx.send(Err(status)).await;
+                    break;
+                }
                 if !plugin_filter.is_empty() && !plugin_filter.contains(&event.plugin_name) {
                     continue;
                 }
@@ -233,6 +239,13 @@ impl PluginManagerTrait for PluginManagerService {
     }
 }
 
+async fn revalidate_plugin_stream_token(
+    binding: &BindingManager,
+    token: &str,
+) -> Result<(), Status> {
+    require_auth_token(binding, token).await
+}
+
 fn plugin_state_to_proto(state: PluginState) -> i32 {
     match state {
         PluginState::Installed => 1,
@@ -241,5 +254,35 @@ fn plugin_state_to_proto(state: PluginState) -> i32 {
         PluginState::Stopping => 4,
         PluginState::Stopped => 5,
         PluginState::Failed => 6,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::EmbeddedStore;
+    use tonic::Code;
+
+    #[tokio::test]
+    async fn event_stream_revalidation_preserves_dev_bypass_and_detects_unbind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EmbeddedStore::open(dir.path().join("state.sqlite3"))
+            .await
+            .unwrap();
+        let binding = Arc::new(BindingManager::new(store, 3, 60));
+        binding
+            .seed_dev_binding("dev", "Dev", "http://localhost:3000")
+            .await
+            .unwrap();
+
+        revalidate_plugin_stream_token(&binding, "dev-token")
+            .await
+            .unwrap();
+        binding.unbind("dev").await.unwrap();
+
+        let error = revalidate_plugin_stream_token(&binding, "dev-token")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Unauthenticated);
     }
 }

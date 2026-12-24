@@ -4,8 +4,19 @@
 
 pub mod chat_message;
 pub mod chat_session;
+pub mod cognitive_event;
+pub mod cognitive_event_affect_inference;
+pub mod cognitive_thought;
+pub mod cognitive_user_state;
+pub mod cognitive_user_stream;
 pub mod conversation_event;
 pub mod expression_appraisal_event;
+pub mod initiative_candidate;
+pub mod initiative_decision;
+pub mod initiative_delivery;
+pub mod initiative_feedback;
+pub mod initiative_opening_generation;
+pub mod initiative_voice_delivery;
 pub mod insight_log;
 pub mod llm_cache;
 pub mod persona;

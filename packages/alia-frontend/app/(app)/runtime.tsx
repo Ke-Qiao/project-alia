@@ -22,6 +22,7 @@ import { useTranslation } from '@/lib/session/use-translation';
 import { Link, type Href } from 'expo-router';
 import {
   Bell,
+  Brain,
   Cable,
   ChevronRight,
   Clock3,
@@ -64,7 +65,17 @@ export default function RuntimeScreen() {
   const relationshipScore = Math.round((relationship.data?.familiarity ?? 0) * 100);
 
   return (
-    <Page title={tr('runtime.title')} description={tr('runtime.description')}>
+    <Page
+      title={tr('runtime.title')}
+      description={tr('runtime.description')}
+      actions={
+        <Link href={'/cognition' as Href} asChild>
+          <Button variant="outline" size="sm">
+            <Icon as={Brain} className="size-4" />
+            <Text>{tr('runtime.cognitionInspector')}</Text>
+          </Button>
+        </Link>
+      }>
       <PendingEmbeddedCard />
 
       <Card className="border-primary/20 bg-primary/5">
@@ -106,6 +117,12 @@ export default function RuntimeScreen() {
               description={tr('runtime.quick.workspace.description')}
             />
             <QuickAction
+              href="/personality-lab"
+              icon={HeartPulse}
+              title={tr('runtime.quick.personalityLab.title')}
+              description={tr('runtime.quick.personalityLab.description')}
+            />
+            <QuickAction
               href="/settings"
               icon={Settings}
               title={tr('runtime.quick.tune.title')}
@@ -132,7 +149,9 @@ export default function RuntimeScreen() {
             });
             await proactive.mutate();
           } catch (error) {
-            setProactiveActionError(errorMessage(error, tr('runtime.proactive.failed.description')));
+            setProactiveActionError(
+              errorMessage(error, tr('runtime.proactive.failed.description'))
+            );
           }
         }}
         onFeedback={async (feedback) => {
@@ -142,7 +161,9 @@ export default function RuntimeScreen() {
             await submitProactiveFeedback.trigger({ feedback });
             await proactive.mutate();
           } catch (error) {
-            setProactiveActionError(errorMessage(error, tr('runtime.proactive.failed.description')));
+            setProactiveActionError(
+              errorMessage(error, tr('runtime.proactive.failed.description'))
+            );
           }
         }}
         tr={tr}
@@ -384,7 +405,8 @@ function ProactiveCard({
         <View className="gap-3 md:flex-row md:items-start md:justify-between">
           <View className="min-w-0 flex-1 gap-2">
             <View className="flex-row flex-wrap items-center gap-2">
-              <Badge variant={unread > 0 ? 'default' : data?.policy.enabled ? 'secondary' : 'outline'}>
+              <Badge
+                variant={unread > 0 ? 'default' : data?.policy.enabled ? 'secondary' : 'outline'}>
                 <Text>
                   {loading
                     ? tr('runtime.proactive.status.loading')

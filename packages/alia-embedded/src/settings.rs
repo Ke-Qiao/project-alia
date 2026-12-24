@@ -58,6 +58,8 @@ impl EmbeddedSettingsManager {
     }
 
     pub async fn update_from_value(&self, patch: serde_json::Value) -> Result<SettingsSnapshot> {
+        validate_remote_patch(&patch)?;
+
         let mut current = serde_json::to_value(self.settings.read().await.clone())
             .context("serializing current embedded settings")?;
         merge_values(&mut current, patch)?;
@@ -83,6 +85,38 @@ impl EmbeddedSettingsManager {
         save_runtime_settings(&self.path, &persisted)?;
         Ok(true)
     }
+}
+
+fn validate_remote_patch(patch: &serde_json::Value) -> Result<()> {
+    let serde_json::Value::Object(patch) = patch else {
+        bail!("embedded settings patch must be a JSON object");
+    };
+
+    let mut protected_fields = Vec::new();
+    if patch.contains_key("dev") {
+        protected_fields.push("dev");
+    }
+    if let Some(serde_json::Value::Object(identity)) = patch.get("identity") {
+        if identity.contains_key("device_id") {
+            protected_fields.push("identity.device_id");
+        }
+        if identity.contains_key("keypair_path") {
+            protected_fields.push("identity.keypair_path");
+        }
+    }
+    if let Some(serde_json::Value::Object(discovery)) = patch.get("discovery")
+        && discovery.contains_key("require_physical_confirm")
+    {
+        protected_fields.push("discovery.require_physical_confirm");
+    }
+    if !protected_fields.is_empty() {
+        bail!(
+            "embedded settings patch cannot modify protected fields: {}",
+            protected_fields.join(", ")
+        );
+    }
+
+    Ok(())
 }
 
 fn merge_values(target: &mut serde_json::Value, patch: serde_json::Value) -> Result<()> {

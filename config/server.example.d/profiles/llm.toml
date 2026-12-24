@@ -55,6 +55,42 @@ stop_sequences = []
 tool_choice = "auto"
 json_mode = true
 
+# Optional dedicated profile selected by `llm.roles.affect_inference` in
+# server.toml. When that role is omitted, semantic affect inference reuses the
+# minor profile. Keep this deterministic and JSON-oriented; server-side schema
+# validation still fails closed on malformed or ungrounded output.
+# To use DeepSeek's low-latency model, change the next provider/model pair to
+# `provider = "deepseek"` and `model = "deepseek-v4-flash"`, then export
+# `DEEPSEEK_API_KEY`. The example keeps Gemini as the default.
+[profiles.llm.affect_inference]
+provider = "gemini"
+kind = "chat"
+model = "gemini-2.5-flash"
+# Leave enough room for the complete validated JSON object; truncated JSON is
+# rejected fail-closed even though one incomplete-response retry is allowed.
+max_output_tokens = 1024
+temperature = 0.0
+top_p = 1.0
+stop_sequences = []
+tool_choice = "none"
+json_mode = true
+
+# Optional dedicated profile selected by `llm.roles.initiative_opening` in
+# server.toml. When omitted, opening generation reuses the minor profile.
+# The server validates the complete JSON wire and fails silent on malformed,
+# ungrounded, unavailable, or timed-out output.
+[profiles.llm.initiative_opening]
+provider = "gemini"
+kind = "chat"
+model = "gemini-2.5-flash"
+max_output_tokens = 1024
+temperature = 0.2
+top_p = 1.0
+stop_sequences = []
+tool_choice = "none"
+json_mode = true
+reasoning_mode = "disabled"
+
 [profiles.llm.embedding]
 provider = "openai"
 kind = "embedding"

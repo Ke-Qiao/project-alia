@@ -16,7 +16,8 @@ use crate::config::{
 };
 use crate::module::lifecycle::{ModuleContext, ModuleHealth, ModuleLifecycle};
 use crate::providers::adapter::{
-    ChatMessage, LlmAdapter, LlmCapabilities, LlmResponse, LlmToolCall, ToolDefinition,
+    ChatMessage, LlmAdapter, LlmCapabilities, LlmChatCompletion, LlmCompletionMetadata,
+    LlmFinishReason, LlmResponse, LlmToolCall, ToolDefinition,
 };
 use crate::providers::llm::errors::{classify_http_error, classify_transport_error};
 use crate::providers::llm::streaming::SseDecoder;
@@ -87,6 +88,8 @@ impl From<&ToolDefinition> for AnthropicTool {
 #[derive(Debug, Deserialize)]
 struct AnthropicResponse {
     content: Vec<AnthropicContent>,
+    #[serde(default)]
+    stop_reason: Option<String>,
 }
 
 pub struct AnthropicLlm {
@@ -362,8 +365,17 @@ impl LlmAdapter for AnthropicLlm {
     }
 
     async fn chat(&self, messages: &[ChatMessage]) -> anyhow::Result<String> {
+        Ok(self.chat_completion(messages).await?.content)
+    }
+
+    async fn chat_completion(&self, messages: &[ChatMessage]) -> anyhow::Result<LlmChatCompletion> {
         let response = self.chat_internal(messages, None).await?;
-        Ok(anthropic_text(&response.content))
+        Ok(LlmChatCompletion {
+            content: anthropic_text(&response.content),
+            metadata: LlmCompletionMetadata {
+                finish_reason: normalize_anthropic_finish_reason(response.stop_reason.as_deref()),
+            },
+        })
     }
 
     async fn chat_with_tools(
@@ -520,6 +532,16 @@ fn anthropic_text(content: &[AnthropicContent]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn normalize_anthropic_finish_reason(raw: Option<&str>) -> Option<LlmFinishReason> {
+    raw.map(|reason| match reason {
+        "end_turn" | "stop_sequence" => LlmFinishReason::Stop,
+        "max_tokens" | "model_context_window_exceeded" => LlmFinishReason::MaxOutputTokens,
+        "tool_use" => LlmFinishReason::ToolCall,
+        "refusal" => LlmFinishReason::Refusal,
+        _ => LlmFinishReason::Other,
+    })
 }
 
 fn anthropic_stream_text(data: &str) -> anyhow::Result<Option<String>> {
@@ -697,6 +719,22 @@ mod tests {
     fn anthropic_stream_text_ignores_non_text_events() {
         let data = r#"{"type":"message_start","message":{"content":[]}}"#;
         assert!(anthropic_stream_text(data).unwrap().is_none());
+    }
+
+    #[test]
+    fn anthropic_max_tokens_finish_reason_is_normalized() {
+        assert_eq!(
+            normalize_anthropic_finish_reason(Some("max_tokens")),
+            Some(LlmFinishReason::MaxOutputTokens)
+        );
+    }
+
+    #[test]
+    fn anthropic_unknown_finish_reason_does_not_retain_provider_text() {
+        assert_eq!(
+            normalize_anthropic_finish_reason(Some("future_provider_value")),
+            Some(LlmFinishReason::Other)
+        );
     }
 
     #[test]

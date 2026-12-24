@@ -86,12 +86,15 @@ impl DeviceBindingTrait for DeviceBindingService {
                     device_public_key: self.public_key.clone(),
                 }))
             }
-            Err(_e) => Ok(Response::new(BindResponse {
-                success: false,
-                device_id: String::new(),
-                device_name: String::new(),
-                device_public_key: Vec::new(),
-            })),
+            Err(error) => {
+                tracing::warn!(error = %error, "embedded binding request rejected");
+                Ok(Response::new(BindResponse {
+                    success: false,
+                    device_id: String::new(),
+                    device_name: String::new(),
+                    device_public_key: Vec::new(),
+                }))
+            }
         }
     }
 
@@ -118,14 +121,24 @@ impl DeviceBindingTrait for DeviceBindingService {
 
     async fn get_binding_status(
         &self,
-        _request: Request<()>,
+        request: Request<()>,
     ) -> Result<Response<BindingStatus>, Status> {
+        let authenticated = require_auth(&self.binding, &request).await.is_ok();
         let data = self.binding.status().await;
+        let (bound_server_id, bound_server_name, bound_since) = if authenticated {
+            (
+                data.server_id.clone().unwrap_or_default(),
+                data.server_name.clone().unwrap_or_default(),
+                data.bound_since.clone().unwrap_or_default(),
+            )
+        } else {
+            (String::new(), String::new(), String::new())
+        };
         Ok(Response::new(BindingStatus {
             is_bound: data.state == crate::binding::BindingState::Bound,
-            bound_server_id: data.server_id.unwrap_or_default(),
-            bound_server_name: data.server_name.unwrap_or_default(),
-            bound_since: data.bound_since.unwrap_or_default(),
+            bound_server_id,
+            bound_server_name,
+            bound_since,
             state: match data.state {
                 crate::binding::BindingState::Unbound => 0,
                 crate::binding::BindingState::Bound => 1,
@@ -194,12 +207,15 @@ impl DeviceBindingTrait for DeviceBindingService {
                     device_public_key: self.public_key.clone(),
                 }))
             }
-            Err(_e) => Ok(Response::new(BindResponse {
-                success: false,
-                device_id: String::new(),
-                device_name: String::new(),
-                device_public_key: Vec::new(),
-            })),
+            Err(error) => {
+                tracing::warn!(error = %error, "embedded handoff completion rejected");
+                Ok(Response::new(BindResponse {
+                    success: false,
+                    device_id: String::new(),
+                    device_name: String::new(),
+                    device_public_key: Vec::new(),
+                }))
+            }
         }
     }
 }

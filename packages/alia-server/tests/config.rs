@@ -115,12 +115,16 @@ fn parses_split_example_config() {
     assert!(config.llm.roles.transcript_correction.is_none());
     assert!(config.llm.roles.memory_capture.is_none());
     assert!(config.llm.roles.sentence_expression.is_none());
+    assert!(config.llm.roles.initiative_opening.is_none());
     assert_eq!(config.llm.roles.embedding, "embedding");
     let minor_llm = config.profiles.llm_profile("minor").unwrap();
     assert_eq!(minor_llm.provider, "gemini");
     assert_eq!(minor_llm.model, "gemini-2.5-flash");
     assert_eq!(minor_llm.kind, LlmProfileKind::Chat);
     assert_eq!(minor_llm.request.temperature, 0.4);
+    let initiative_opening = config.profiles.llm_profile("initiative_opening").unwrap();
+    assert_eq!(initiative_opening.kind, LlmProfileKind::Chat);
+    assert!(initiative_opening.request.json_mode);
     let major_llm = config.profiles.llm_profile("major").unwrap();
     assert_eq!(major_llm.provider, "local_openai");
     assert_eq!(major_llm.model, "qwen2.5-7b-instruct");
@@ -131,6 +135,15 @@ fn parses_split_example_config() {
         panic!("local_openai should be OpenAI-compatible");
     };
     assert_eq!(local_openai.base_url, "http://127.0.0.1:1234/v1");
+    let LlmProviderProfileRef::OpenAi(deepseek) = config.llm_provider_profile("deepseek").unwrap()
+    else {
+        panic!("deepseek should be OpenAI-compatible");
+    };
+    assert_eq!(deepseek.base_url, "https://api.deepseek.com");
+    assert_eq!(
+        deepseek.api_family,
+        alia_server::config::OpenAiApiFamily::ChatCompletions
+    );
     let embedding = config.profiles.llm_profile("embedding").unwrap();
     assert_eq!(embedding.provider, "openai");
     assert_eq!(embedding.kind, LlmProfileKind::Embedding);

@@ -1,8 +1,10 @@
 #![allow(dead_code)]
 
+pub mod affective_shadow;
 pub mod api;
 pub mod auth;
 pub mod channels;
+pub mod cognition;
 pub mod config;
 pub mod discovery;
 pub mod entity;
@@ -11,6 +13,7 @@ pub mod event;
 pub mod expression;
 #[cfg(feature = "channel-embedded")]
 pub mod grpc;
+pub mod initiative;
 pub mod memory_policy;
 pub mod migrations;
 pub mod module;
@@ -24,5 +27,6 @@ pub mod rules;
 pub mod scheduler;
 pub mod settings;
 pub mod state;
+pub mod text_affect_inference;
 pub mod tools;
 pub mod ws;

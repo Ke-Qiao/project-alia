@@ -43,7 +43,7 @@ pub fn needs_setup() -> bool {
 /// Base example config (same content as config/server.example.toml).
 /// We embed it at compile time so the binary is self-contained.
 const EXAMPLE_CONFIG: &str = include_str!("../../../../config/server.example.toml");
-const EXAMPLE_CONFIG_FRAGMENTS: &[(&str, &str)] = &[
+pub(super) const EXAMPLE_CONFIG_FRAGMENTS: &[(&str, &str)] = &[
     (
         "providers/openai.toml",
         include_str!("../../../../config/server.example.d/providers/openai.toml"),
@@ -144,7 +144,7 @@ const EXAMPLE_CONFIG_FRAGMENTS: &[(&str, &str)] = &[
 
 /// Determine the best path to write the config file.
 /// Respects ALIA_CONFIG_PATH if set, then tries ./config/, then XDG.
-fn default_config_target() -> PathBuf {
+pub fn default_config_target() -> PathBuf {
     if let Ok(p) = std::env::var("ALIA_CONFIG_PATH") {
         return PathBuf::from(p);
     }
@@ -163,30 +163,9 @@ fn default_config_target() -> PathBuf {
     local
 }
 
-/// Write the example config fragments beside a config file.
-pub fn release_example_fragments(target: &Path, overwrite: bool) -> anyhow::Result<PathBuf> {
-    let fragment_dir = target.with_extension("d");
-    std::fs::create_dir_all(&fragment_dir)?;
-    for (name, content) in EXAMPLE_CONFIG_FRAGMENTS {
-        let path = fragment_dir.join(name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if overwrite || !path.exists() {
-            std::fs::write(path, content)?;
-        }
-    }
-    Ok(fragment_dir)
-}
-
 /// Write the example config to disk.
 pub fn release_example_config(target: &Path) -> anyhow::Result<PathBuf> {
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(target, EXAMPLE_CONFIG)?;
-    release_example_fragments(target, true)?;
-    Ok(target.to_path_buf())
+    super::storage::ConfigDestination::freeze(target)?.save(EXAMPLE_CONFIG)
 }
 
 /// Discover all usable local IP addresses by enumerating network interfaces.

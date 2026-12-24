@@ -12,11 +12,12 @@ use serde_json::{Map, Value, json};
 use tokio::sync::RwLock;
 
 use crate::config::{
-    LlmProfileKind, LlmProviderProfileRef, LlmRequestOptionsSection, ServerConfig,
+    LlmProfileKind, LlmProviderProfileRef, LlmRequestOptionsSection, ReasoningMode, ServerConfig,
 };
 use crate::module::lifecycle::{ModuleContext, ModuleHealth, ModuleLifecycle};
 use crate::providers::adapter::{
-    ChatMessage, LlmAdapter, LlmCapabilities, LlmResponse, LlmToolCall, ToolDefinition,
+    ChatMessage, LlmAdapter, LlmCapabilities, LlmChatCompletion, LlmCompletionMetadata,
+    LlmFinishReason, LlmResponse, LlmToolCall, ToolDefinition,
 };
 use crate::providers::llm::errors::{classify_http_error, classify_transport_error};
 use crate::providers::llm::streaming::SseDecoder;
@@ -79,6 +80,14 @@ struct GeminiGenerationConfig {
     response_mime_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_schema: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<GeminiThinkingConfig>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiThinkingConfig {
+    thinking_budget: i32,
 }
 
 #[derive(Debug, Serialize)]
@@ -112,7 +121,10 @@ struct GenerateContentResponse {
 
 #[derive(Debug, Deserialize)]
 struct GeminiCandidate {
-    content: GeminiContent,
+    #[serde(default)]
+    content: Option<GeminiContent>,
+    #[serde(default, rename = "finishReason")]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,7 +189,7 @@ impl GeminiLlm {
         let request = GenerateContentRequest {
             contents,
             system_instruction,
-            generation_config: Some(gemini_generation_config(&config.request)),
+            generation_config: Some(gemini_generation_config(&config.request, &config.model)),
             tools,
             tool_config: gemini_tool_config(config.request.tool_choice.as_deref()),
         };
@@ -220,7 +232,7 @@ impl GeminiLlm {
         let request = GenerateContentRequest {
             contents,
             system_instruction,
-            generation_config: Some(gemini_generation_config(&config.request)),
+            generation_config: Some(gemini_generation_config(&config.request, &config.model)),
             tools,
             tool_config: gemini_tool_config(config.request.tool_choice.as_deref()),
         };
@@ -379,6 +391,8 @@ impl LlmAdapter for GeminiLlm {
         capabilities.supports_streaming_tool_calls = true;
         capabilities.supports_system_messages = true;
         capabilities.supports_parallel_tool_calls = true;
+        capabilities.supports_reasoning_mode_control =
+            gemini_supports_reasoning_mode_control(&config.model);
         capabilities.max_output_tokens = Some(config.request.max_output_tokens);
         capabilities.provider_specific.insert(
             "api_family".to_string(),
@@ -391,8 +405,12 @@ impl LlmAdapter for GeminiLlm {
     }
 
     async fn chat(&self, messages: &[ChatMessage]) -> anyhow::Result<String> {
+        Ok(self.chat_completion(messages).await?.content)
+    }
+
+    async fn chat_completion(&self, messages: &[ChatMessage]) -> anyhow::Result<LlmChatCompletion> {
         let response = self.chat_internal(messages, None).await?;
-        Ok(gemini_response(response).content)
+        Ok(gemini_completion(response))
     }
 
     async fn chat_with_tools(
@@ -474,7 +492,10 @@ fn gemini_stream_url(base_url: &str, model: &str) -> String {
     format!("{base}/models/{model}:streamGenerateContent?alt=sse")
 }
 
-fn gemini_generation_config(options: &LlmRequestOptionsSection) -> GeminiGenerationConfig {
+fn gemini_generation_config(
+    options: &LlmRequestOptionsSection,
+    model: &str,
+) -> GeminiGenerationConfig {
     GeminiGenerationConfig {
         temperature: options.temperature,
         max_output_tokens: options.max_output_tokens,
@@ -483,7 +504,28 @@ fn gemini_generation_config(options: &LlmRequestOptionsSection) -> GeminiGenerat
         response_mime_type: (options.json_mode || options.json_schema.is_some())
             .then(|| "application/json".to_string()),
         response_schema: options.json_schema.clone(),
+        thinking_config: gemini_thinking_config(model, options.reasoning_mode),
     }
+}
+
+fn gemini_thinking_config(
+    model: &str,
+    reasoning_mode: Option<ReasoningMode>,
+) -> Option<GeminiThinkingConfig> {
+    if !gemini_supports_reasoning_mode_control(model) {
+        return None;
+    }
+    match reasoning_mode {
+        Some(ReasoningMode::Disabled) => Some(GeminiThinkingConfig { thinking_budget: 0 }),
+        // Enabled is the documented provider default. Omitting the native
+        // field avoids imposing a numeric budget while preserving that mode.
+        Some(ReasoningMode::Enabled) | None => None,
+    }
+}
+
+fn gemini_supports_reasoning_mode_control(model: &str) -> bool {
+    let model = model.trim_start_matches("models/").to_ascii_lowercase();
+    model == "gemini-2.5-flash" || model.starts_with("gemini-2.5-flash-")
 }
 
 fn gemini_tool_config(configured: Option<&str>) -> Option<Value> {
@@ -577,7 +619,10 @@ fn gemini_response(response: GenerateContentResponse) -> LlmResponse {
     let Some(candidate) = response.candidates.into_iter().next() else {
         return output;
     };
-    for (index, part) in candidate.content.parts.into_iter().enumerate() {
+    let Some(content) = candidate.content else {
+        return output;
+    };
+    for (index, part) in content.parts.into_iter().enumerate() {
         if let Some(text) = part.text {
             if !output.content.is_empty() && !text.is_empty() {
                 output.content.push('\n');
@@ -597,6 +642,29 @@ fn gemini_response(response: GenerateContentResponse) -> LlmResponse {
         }
     }
     output
+}
+
+fn gemini_completion(response: GenerateContentResponse) -> LlmChatCompletion {
+    let finish_reason = response
+        .candidates
+        .first()
+        .and_then(|candidate| normalize_gemini_finish_reason(candidate.finish_reason.as_deref()));
+    LlmChatCompletion {
+        content: gemini_response(response).content,
+        metadata: LlmCompletionMetadata { finish_reason },
+    }
+}
+
+fn normalize_gemini_finish_reason(raw: Option<&str>) -> Option<LlmFinishReason> {
+    raw.map(|reason| match reason {
+        "STOP" => LlmFinishReason::Stop,
+        "MAX_TOKENS" => LlmFinishReason::MaxOutputTokens,
+        "SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" => {
+            LlmFinishReason::Safety
+        }
+        "RECITATION" | "LANGUAGE" => LlmFinishReason::ContentFilter,
+        _ => LlmFinishReason::Other,
+    })
 }
 
 fn gemini_stream_text(data: &str) -> anyhow::Result<Vec<String>> {
@@ -683,6 +751,53 @@ mod tests {
     fn gemini_stream_text_extracts_candidate_parts() {
         let data = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Hel"},{"text":"lo"}]}}]}"#;
         assert_eq!(gemini_stream_text(data).unwrap(), vec!["Hel", "lo"]);
+    }
+
+    #[test]
+    fn flash_disabled_reasoning_serializes_zero_thinking_budget() {
+        let mut options = LlmRequestOptionsSection::default();
+        options.reasoning_mode = Some(ReasoningMode::Disabled);
+
+        let value =
+            serde_json::to_value(gemini_generation_config(&options, "gemini-2.5-flash")).unwrap();
+
+        assert_eq!(
+            value.get("thinkingConfig"),
+            Some(&serde_json::json!({ "thinkingBudget": 0 }))
+        );
+    }
+
+    #[test]
+    fn unsupported_gemini_model_omits_reasoning_control() {
+        let mut options = LlmRequestOptionsSection::default();
+        options.reasoning_mode = Some(ReasoningMode::Disabled);
+
+        for model in ["gemini-2.5-pro", "gemini-3-flash", "custom-model"] {
+            let value = serde_json::to_value(gemini_generation_config(&options, model)).unwrap();
+            assert!(
+                value.get("thinkingConfig").is_none(),
+                "unexpected thinking control for {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_max_tokens_finish_reason_is_normalized() {
+        let response: GenerateContentResponse = serde_json::from_value(serde_json::json!({
+            "candidates": [{
+                "content": { "role": "model", "parts": [{ "text": "partial" }] },
+                "finishReason": "MAX_TOKENS"
+            }]
+        }))
+        .unwrap();
+
+        let completion = gemini_completion(response);
+
+        assert_eq!(completion.content, "partial");
+        assert_eq!(
+            completion.metadata.finish_reason,
+            Some(LlmFinishReason::MaxOutputTokens)
+        );
     }
 
     #[test]

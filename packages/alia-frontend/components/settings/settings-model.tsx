@@ -23,6 +23,7 @@ export type SettingsSectionKind =
   | 'appearance'
   | 'privacy-memory'
   | 'ai-runtime'
+  | 'models-providers'
   | 'config'
   | 'advanced-pages';
 
@@ -130,7 +131,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     description: 'LLM roles, named profiles, provider credentials, STT, and TTS modules.',
     group: 'Server config',
     icon: Brain,
-    kind: 'config',
+    kind: 'models-providers',
     status: 'sensitive',
     source: 'providers/* and profiles/llm.toml',
     namespaces: ['core.providers', 'core.llm', 'core.profiles.llm', 'core.modules'],
@@ -274,7 +275,11 @@ export function findSettingsSection(id: string | string[] | undefined) {
 }
 
 export function settingsSectionRequiresAdmin(section: SettingsSection) {
-  return section.kind === 'ai-runtime' || section.kind === 'config';
+  return (
+    section.kind === 'ai-runtime' ||
+    section.kind === 'models-providers' ||
+    section.kind === 'config'
+  );
 }
 
 export function groupSettingsSections(includeAdminSections = true) {

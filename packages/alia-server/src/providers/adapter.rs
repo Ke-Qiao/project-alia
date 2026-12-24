@@ -35,6 +35,44 @@ impl LlmResponse {
     }
 }
 
+/// Provider-neutral, privacy-safe reason why a non-streaming completion ended.
+///
+/// Provider-specific strings are deliberately normalized rather than retained,
+/// so callers can make bounded decisions without logging raw response data.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmFinishReason {
+    Stop,
+    MaxOutputTokens,
+    ToolCall,
+    ContentFilter,
+    Safety,
+    Refusal,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct LlmCompletionMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<LlmFinishReason>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LlmChatCompletion {
+    pub content: String,
+    #[serde(default)]
+    pub metadata: LlmCompletionMetadata,
+}
+
+impl LlmChatCompletion {
+    pub fn text(content: String) -> Self {
+        Self {
+            content,
+            metadata: LlmCompletionMetadata::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmCapabilities {
     pub provider: String,
@@ -52,6 +90,8 @@ pub struct LlmCapabilities {
     pub supports_vision: bool,
     #[serde(default)]
     pub supports_parallel_tool_calls: bool,
+    #[serde(default)]
+    pub supports_reasoning_mode_control: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -69,6 +109,7 @@ impl LlmCapabilities {
             supports_json_mode: false,
             supports_vision: false,
             supports_parallel_tool_calls: false,
+            supports_reasoning_mode_control: false,
             max_output_tokens: None,
             provider_specific: BTreeMap::new(),
         }
@@ -252,12 +293,35 @@ impl SttCapabilities {
 
 #[async_trait]
 pub trait LlmAdapter: ModuleLifecycle {
+    /// Provider currently serving this adapter. Runtime routing wrappers
+    /// override this so audit metadata follows hot-swapped providers instead
+    /// of reporting the stable wrapper name.
+    fn runtime_provider(&self) -> String {
+        self.name().to_string()
+    }
+
+    /// Named profile currently selected for this adapter, when available.
+    fn runtime_profile(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether this adapter can currently issue model requests.
+    fn is_available(&self) -> bool {
+        self.name() != "noop_llm"
+    }
+
     async fn llm_capabilities(&self) -> LlmCapabilities {
         LlmCapabilities::minimal(self.name())
     }
 
     /// Single-turn chat (non-streaming)
     async fn chat(&self, messages: &[ChatMessage]) -> anyhow::Result<String>;
+
+    /// Single-turn chat with normalized completion metadata. Existing
+    /// adapters and tests remain compatible through the default wrapper.
+    async fn chat_completion(&self, messages: &[ChatMessage]) -> anyhow::Result<LlmChatCompletion> {
+        Ok(LlmChatCompletion::text(self.chat(messages).await?))
+    }
 
     /// Single-turn chat with native tool definitions when the provider supports
     /// function/tool calling. Providers that do not support tool calling fall

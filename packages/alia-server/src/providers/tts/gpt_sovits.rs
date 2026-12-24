@@ -791,16 +791,24 @@ impl ModuleLifecycle for GptSovitsTts {
     async fn health_check(&self) -> ModuleHealth {
         let config = self.config.read().await.clone();
 
-        // Try to connect to GPT-SoVITS server
+        // api_v2 normalizes both languages before validating required fields.
+        // Explicit empty text/reference reach its 400 validation response without
+        // starting synthesis; omitting the languages can instead cause a 500.
         match self
             .client
             .get(&config.endpoint)
+            .query(&[
+                ("text", ""),
+                ("text_lang", "zh"),
+                ("ref_audio_path", ""),
+                ("prompt_lang", "zh"),
+            ])
             .timeout(std::time::Duration::from_secs(5))
             .send()
             .await
         {
             Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 400 => {
-                // 400 is expected without proper parameters
+                // 400 confirms the expected validation path is reachable.
                 ModuleHealth::Healthy
             }
             Ok(resp) => {
@@ -1100,6 +1108,74 @@ impl TtsAdapter for GptSovitsTts {
 mod tests {
     use super::*;
     use crate::expression::ProsodyControls;
+    use axum::{Router, extract::Query, http::StatusCode, routing::get};
+
+    async fn health_check_with_status(status: StatusCode) -> ModuleHealth {
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let request_tx = Arc::new(std::sync::Mutex::new(Some(request_tx)));
+        let app = Router::new().route(
+            "/custom/tts",
+            get(
+                move |Query(query): Query<BTreeMap<String, String>>| async move {
+                    if let Some(tx) = request_tx.lock().unwrap().take() {
+                        let _ = tx.send(query);
+                    }
+                    status
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/custom/tts", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let adapter = GptSovitsTts::new();
+        {
+            let mut config = adapter.config.write().await;
+            config.endpoint = endpoint;
+            config.default_profile.ref_audio_path = Some("private-reference.wav".into());
+            config.default_profile.prompt_text = Some("private prompt".into());
+        }
+
+        let health = adapter.health_check().await;
+        let query = tokio::time::timeout(Duration::from_secs(1), request_rx).await;
+        server.abort();
+        assert_eq!(
+            query.unwrap().unwrap(),
+            BTreeMap::from([
+                ("text".into(), "".into()),
+                ("text_lang".into(), "zh".into()),
+                ("ref_audio_path".into(), "".into()),
+                ("prompt_lang".into(), "zh".into()),
+            ]),
+            "health probes must pass non-null languages and never synthesis text/reference"
+        );
+        health
+    }
+
+    #[tokio::test]
+    async fn health_check_accepts_validation_response_without_synthesis() {
+        for status in [StatusCode::BAD_REQUEST, StatusCode::OK] {
+            assert!(matches!(
+                health_check_with_status(status).await,
+                ModuleHealth::Healthy
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn health_check_does_not_mask_server_or_endpoint_failures() {
+        for status in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::NOT_FOUND,
+        ] {
+            match health_check_with_status(status).await {
+                ModuleHealth::Unhealthy(message) => {
+                    assert!(message.contains(&status.as_u16().to_string()));
+                }
+                health => panic!("expected unhealthy for {status}, got {health:?}"),
+            }
+        }
+    }
 
     #[test]
     fn prosody_maps_to_sovits_generation_params_with_limits() {

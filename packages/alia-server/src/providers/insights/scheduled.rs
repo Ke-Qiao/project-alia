@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::channels::adapter::ChannelEvent;
 use crate::config::InsightsSection;
 use crate::entity::{chat_message, chat_session, insight_log, llm_cache};
-use crate::event::{EventBus, ServerEvent};
+use crate::event::{EventBus, ServerEvent, TurnOrigin};
 use crate::memory_policy::detect_sensitive_memory;
 use crate::module::lifecycle::{ModuleContext, ModuleHealth, ModuleLifecycle};
 use crate::providers::adapter::{
@@ -462,23 +462,10 @@ impl ScheduledInsights {
                     Self::remember_user(state, user).await;
                 }
             }
-            ServerEvent::ConversationTurnCompleted {
-                channel_id,
-                user_id,
-                user_uuid,
-                session_id,
-            } => {
-                Self::remember_user(
-                    state,
-                    InsightUserContext {
-                        user_id: *user_uuid,
-                        user_id_text: user_id.clone(),
-                        channel_id: Some(channel_id.clone()),
-                        session_id: Some(*session_id),
-                        last_seen_at: Utc::now(),
-                    },
-                )
-                .await;
+            ServerEvent::ConversationTurnCompleted { .. } => {
+                if let Some(user) = Self::user_context_from_completed_turn(event) {
+                    Self::remember_user(state, user).await;
+                }
             }
             // Scheduler-fired cron tasks for Phase 3 (reflection) and Phase 4 (habit detection)
             ServerEvent::TaskTriggered {
@@ -749,6 +736,25 @@ impl ScheduledInsights {
         })
     }
 
+    fn user_context_from_completed_turn(event: &ServerEvent) -> Option<InsightUserContext> {
+        match event {
+            ServerEvent::ConversationTurnCompleted {
+                channel_id,
+                user_id,
+                user_uuid,
+                session_id,
+                origin: TurnOrigin::UserInput,
+            } => Some(InsightUserContext {
+                user_id: *user_uuid,
+                user_id_text: user_id.clone(),
+                channel_id: Some(channel_id.clone()),
+                session_id: Some(*session_id),
+                last_seen_at: Utc::now(),
+            }),
+            _ => None,
+        }
+    }
+
     async fn remember_user(state: &Mutex<InsightState>, user: InsightUserContext) {
         let mut state = state.lock().await;
         state.last_interaction_at = Some(user.last_seen_at);
@@ -773,16 +779,18 @@ impl ScheduledInsights {
             if let Some(user) = Self::active_user_by_id(state, user_id).await {
                 return vec![user];
             }
-            if let Some(user) = Self::load_latest_user_context(db, user_id).await {
-                return vec![user];
+            match Self::load_latest_user_context(db, user_id).await {
+                Ok(Some(user)) => return vec![user],
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        user_id = %user_id,
+                        error = ?error,
+                        "failed to load latest real-user insights context"
+                    );
+                }
             }
-            return vec![InsightUserContext {
-                user_id,
-                user_id_text: user_id.to_string(),
-                channel_id: None,
-                session_id: None,
-                last_seen_at: Utc::now(),
-            }];
+            return vec![unobserved_user_context(user_id)];
         }
 
         let mut users = {
@@ -790,7 +798,13 @@ impl ScheduledInsights {
             state.active_users.values().cloned().collect::<Vec<_>>()
         };
         if users.is_empty() {
-            users = Self::load_recent_user_contexts(db, 20).await;
+            users = match Self::load_recent_user_contexts(db, 20).await {
+                Ok(users) => users,
+                Err(error) => {
+                    tracing::warn!(error = ?error, "failed to load recent real-user contexts");
+                    Vec::new()
+                }
+            };
         }
         users.sort_by_key(|user| std::cmp::Reverse(user.last_seen_at));
         users.truncate(20);
@@ -807,56 +821,40 @@ impl ScheduledInsights {
     async fn load_latest_user_context(
         db: &DatabaseConnection,
         user_id: Uuid,
-    ) -> Option<InsightUserContext> {
+    ) -> anyhow::Result<Option<InsightUserContext>> {
         let user_id_text = user_id.to_string();
-        let session = chat_session::Entity::find()
+        let Some((message, session)) = chat_message::Entity::find()
+            .find_also_related(chat_session::Entity)
+            .filter(chat_message::Column::Role.eq("user"))
             .filter(chat_session::Column::CreatorId.eq(Some(user_id_text.clone())))
-            .order_by_desc(chat_session::Column::UpdatedAt)
-            .limit(1)
+            .order_by_desc(chat_message::Column::CreatedAt)
             .one(db)
-            .await
-            .ok()
-            .flatten()?;
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(session) = session else {
+            return Ok(None);
+        };
 
-        Some(InsightUserContext {
-            user_id,
-            user_id_text,
-            channel_id: Some(session.channel_id),
-            session_id: Some(session.id),
-            last_seen_at: session.updated_at.into(),
-        })
+        Ok(context_from_user_message(&message, &session, Some(user_id)))
     }
 
     async fn load_recent_user_contexts(
         db: &DatabaseConnection,
         limit: u64,
-    ) -> Vec<InsightUserContext> {
-        let sessions = chat_session::Entity::find()
+    ) -> anyhow::Result<Vec<InsightUserContext>> {
+        let rows = chat_message::Entity::find()
+            .find_also_related(chat_session::Entity)
+            .filter(chat_message::Column::Role.eq("user"))
             .filter(chat_session::Column::CreatorId.is_not_null())
-            .order_by_desc(chat_session::Column::UpdatedAt)
-            .limit(limit.saturating_mul(3).max(1))
+            .distinct_on([chat_session::Column::CreatorId])
+            .order_by_asc(chat_session::Column::CreatorId)
+            .order_by_desc(chat_message::Column::CreatedAt)
             .all(db)
-            .await
-            .unwrap_or_default();
+            .await?;
 
-        let mut users = HashMap::new();
-        for session in sessions {
-            let Some(user_id_text) = session.creator_id.clone() else {
-                continue;
-            };
-            let user_id = stable_user_uuid(&user_id_text);
-            users.entry(user_id).or_insert_with(|| InsightUserContext {
-                user_id,
-                user_id_text,
-                channel_id: Some(session.channel_id),
-                session_id: Some(session.id),
-                last_seen_at: session.updated_at.into(),
-            });
-            if users.len() >= limit as usize {
-                break;
-            }
-        }
-        users.into_values().collect()
+        Ok(recent_contexts_from_user_rows(rows, limit as usize))
     }
 
     async fn extract_memories_from_recent_conversation(
@@ -892,7 +890,7 @@ impl ScheduledInsights {
             });
         };
         let mut stats = MemoryInsightStats {
-            model_used: join_model_labels(&[memory.name().to_string(), llm.name().to_string()]),
+            model_used: join_model_labels(&[memory.name().to_string(), llm.runtime_provider()]),
             ..MemoryInsightStats::default()
         };
 
@@ -954,7 +952,7 @@ impl ScheduledInsights {
         if memories.is_empty() {
             return Ok(MemoryInsightStats {
                 summary: "Memory consolidation skipped: no memories found.".to_string(),
-                model_used: join_model_labels(&[memory.name().to_string(), llm.name().to_string()]),
+                model_used: join_model_labels(&[memory.name().to_string(), llm.runtime_provider()]),
                 ..MemoryInsightStats::default()
             });
         }
@@ -977,7 +975,7 @@ impl ScheduledInsights {
             summary: decision
                 .summary
                 .unwrap_or_else(|| "Memory consolidation completed.".to_string()),
-            model_used: join_model_labels(&[memory.name().to_string(), llm.name().to_string()]),
+            model_used: join_model_labels(&[memory.name().to_string(), llm.runtime_provider()]),
             pending: memories.len() as u32,
             ..MemoryInsightStats::default()
         };
@@ -1080,7 +1078,7 @@ impl ScheduledInsights {
         if memories.is_empty() && messages.is_empty() {
             return Ok(MemoryInsightStats {
                 summary: "Reflection skipped: no memory or conversation context found.".to_string(),
-                model_used: join_model_labels(&[memory.name().to_string(), llm.name().to_string()]),
+                model_used: join_model_labels(&[memory.name().to_string(), llm.runtime_provider()]),
                 ..MemoryInsightStats::default()
             });
         }
@@ -1101,7 +1099,7 @@ impl ScheduledInsights {
             .await?;
         let extracted = parse_memory_extraction_response(&response)?;
         let mut stats = MemoryInsightStats {
-            model_used: join_model_labels(&[memory.name().to_string(), llm.name().to_string()]),
+            model_used: join_model_labels(&[memory.name().to_string(), llm.runtime_provider()]),
             ..MemoryInsightStats::default()
         };
         stats.created +=
@@ -1152,7 +1150,7 @@ impl ScheduledInsights {
             return Ok(MemoryInsightStats {
                 summary: "Habit detection skipped: no memory or conversation context found."
                     .to_string(),
-                model_used: join_model_labels(&[memory.name().to_string(), llm.name().to_string()]),
+                model_used: join_model_labels(&[memory.name().to_string(), llm.runtime_provider()]),
                 ..MemoryInsightStats::default()
             });
         }
@@ -1173,7 +1171,7 @@ impl ScheduledInsights {
             .await?;
         let extracted = parse_memory_extraction_response(&response)?;
         let mut stats = MemoryInsightStats {
-            model_used: join_model_labels(&[memory.name().to_string(), llm.name().to_string()]),
+            model_used: join_model_labels(&[memory.name().to_string(), llm.runtime_provider()]),
             ..MemoryInsightStats::default()
         };
         stats.created += Self::store_memory_candidates(
@@ -1263,21 +1261,14 @@ impl ScheduledInsights {
 
         let mut messages = chat_message::Entity::find()
             .filter(chat_message::Column::SessionId.eq(session_id))
+            .filter(chat_message::Column::Role.eq("user"))
             .order_by_desc(chat_message::Column::CreatedAt)
             .limit(limit.max(1))
             .all(db)
             .await?;
         messages.reverse();
 
-        Ok(messages
-            .into_iter()
-            .map(|message| ChatMessage {
-                role: message.role,
-                content: message.content,
-                name: message.user_id,
-                ..ChatMessage::default()
-            })
-            .collect())
+        Ok(user_messages_for_insights(messages))
     }
 
     async fn find_latest_session_for_user(
@@ -1294,13 +1285,15 @@ impl ScheduledInsights {
                     .add(chat_session::Column::CreatorId.eq(Some(user.user_id_text.clone()))),
             );
         }
-        Ok(chat_session::Entity::find()
+        Ok(chat_message::Entity::find()
+            .find_also_related(chat_session::Entity)
+            .filter(chat_message::Column::Role.eq("user"))
             .filter(condition)
-            .order_by_desc(chat_session::Column::UpdatedAt)
+            .order_by_desc(chat_message::Column::CreatedAt)
             .limit(1)
             .one(db)
             .await?
-            .map(|session| session.id))
+            .and_then(|(_, session)| session.map(|session| session.id)))
     }
 
     async fn review_pending_cache_entries(
@@ -1326,7 +1319,7 @@ impl ScheduledInsights {
             return Ok(stats);
         };
 
-        stats.model_used = llm.name().to_string();
+        stats.model_used = llm.runtime_provider();
         for entry in entries {
             let decision = match Self::review_cache_entry_with_llm(llm.as_ref(), &entry).await {
                 Ok(decision) => decision,
@@ -1733,6 +1726,80 @@ fn json_object_slices(s: &str) -> Vec<&str> {
     }
 
     objects
+}
+
+fn unobserved_user_context(user_id: Uuid) -> InsightUserContext {
+    InsightUserContext {
+        user_id,
+        user_id_text: user_id.to_string(),
+        channel_id: None,
+        session_id: None,
+        last_seen_at: DateTime::<Utc>::from_timestamp(0, 0)
+            .expect("the Unix epoch is a valid UTC timestamp"),
+    }
+}
+
+fn context_from_user_message(
+    message: &chat_message::Model,
+    session: &chat_session::Model,
+    requested_user_id: Option<Uuid>,
+) -> Option<InsightUserContext> {
+    if message.role != "user" || message.session_id != session.id {
+        return None;
+    }
+    let user_id_text = session.creator_id.clone()?;
+    if user_id_text.trim().is_empty() {
+        return None;
+    }
+
+    Some(InsightUserContext {
+        user_id: requested_user_id.unwrap_or_else(|| stable_user_uuid(&user_id_text)),
+        user_id_text,
+        channel_id: Some(session.channel_id.clone()),
+        session_id: Some(session.id),
+        last_seen_at: message.created_at.clone().into(),
+    })
+}
+
+fn recent_contexts_from_user_rows(
+    rows: Vec<(chat_message::Model, Option<chat_session::Model>)>,
+    limit: usize,
+) -> Vec<InsightUserContext> {
+    let mut users = HashMap::new();
+    for (message, session) in rows {
+        let Some(session) = session else {
+            continue;
+        };
+        let Some(context) = context_from_user_message(&message, &session, None) else {
+            continue;
+        };
+        users
+            .entry(context.user_id)
+            .and_modify(|existing: &mut InsightUserContext| {
+                if context.last_seen_at > existing.last_seen_at {
+                    *existing = context.clone();
+                }
+            })
+            .or_insert(context);
+    }
+
+    let mut users = users.into_values().collect::<Vec<_>>();
+    users.sort_by_key(|user| std::cmp::Reverse(user.last_seen_at));
+    users.truncate(limit);
+    users
+}
+
+fn user_messages_for_insights(messages: Vec<chat_message::Model>) -> Vec<ChatMessage> {
+    messages
+        .into_iter()
+        .filter(|message| message.role == "user")
+        .map(|message| ChatMessage {
+            role: message.role,
+            content: message.content,
+            name: message.user_id,
+            ..ChatMessage::default()
+        })
+        .collect()
 }
 
 fn stable_user_uuid(user_id: &str) -> Uuid {
@@ -2216,13 +2283,7 @@ impl InsightStrategy for ScheduledInsights {
             .await
             .into_iter()
             .next()
-            .unwrap_or_else(|| InsightUserContext {
-                user_id,
-                user_id_text: user_id.to_string(),
-                channel_id: None,
-                session_id: None,
-                last_seen_at: Utc::now(),
-            });
+            .unwrap_or_else(|| unobserved_user_context(user_id));
 
         self.pending_tasks.fetch_add(1, Ordering::Relaxed);
         let result = Self::execute_phase(
@@ -2303,6 +2364,123 @@ impl InsightStrategy for ScheduledInsights {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_fixture(id: Uuid, creator_id: &str) -> chat_session::Model {
+        let created_at = DateTime::<Utc>::from_timestamp(10, 0).unwrap();
+        chat_session::Model {
+            id,
+            channel_id: "web".to_string(),
+            creator_id: Some(creator_id.to_string()),
+            name: None,
+            created_at: created_at.into(),
+            updated_at: created_at.into(),
+        }
+    }
+
+    fn message_fixture(
+        session_id: Uuid,
+        role: &str,
+        content: &str,
+        created_at: DateTime<Utc>,
+    ) -> chat_message::Model {
+        chat_message::Model {
+            id: Uuid::new_v4(),
+            session_id,
+            user_id: (role == "user").then(|| "admin".to_string()),
+            role: role.to_string(),
+            content: content.to_string(),
+            created_at: created_at.into(),
+        }
+    }
+
+    #[test]
+    fn unobserved_requested_user_uses_epoch_instead_of_fabricated_activity() {
+        let context = unobserved_user_context(Uuid::new_v4());
+
+        assert_eq!(context.last_seen_at.timestamp(), 0);
+        assert!(context.session_id.is_none());
+    }
+
+    #[test]
+    fn persisted_assistant_messages_are_excluded_from_insights_transcripts() {
+        let session_id = Uuid::new_v4();
+        let user_message = message_fixture(
+            session_id,
+            "user",
+            "I am tired",
+            DateTime::<Utc>::from_timestamp(20, 0).unwrap(),
+        );
+        let initiative_message = message_fixture(
+            session_id,
+            "assistant",
+            "You seem a little down.",
+            DateTime::<Utc>::from_timestamp(30, 0).unwrap(),
+        );
+
+        let messages = user_messages_for_insights(vec![user_message, initiative_message]);
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].content, "I am tired");
+    }
+
+    #[test]
+    fn recent_contexts_use_latest_real_user_message_not_assistant_activity() {
+        let user_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let session = session_fixture(session_id, &user_id.to_string());
+        let older_user = message_fixture(
+            session_id,
+            "user",
+            "Earlier user input",
+            DateTime::<Utc>::from_timestamp(20, 0).unwrap(),
+        );
+        let newer_user = message_fixture(
+            session_id,
+            "user",
+            "Latest user input",
+            DateTime::<Utc>::from_timestamp(30, 0).unwrap(),
+        );
+        let newest_assistant = message_fixture(
+            session_id,
+            "assistant",
+            "Later initiative",
+            DateTime::<Utc>::from_timestamp(40, 0).unwrap(),
+        );
+
+        let contexts = recent_contexts_from_user_rows(
+            vec![
+                (older_user, Some(session.clone())),
+                (newest_assistant, Some(session.clone())),
+                (newer_user, Some(session)),
+            ],
+            20,
+        );
+
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].user_id, user_id);
+        assert_eq!(contexts[0].last_seen_at.timestamp(), 30);
+    }
+
+    #[test]
+    fn initiative_completion_is_not_user_activity() {
+        let base = |origin| ServerEvent::ConversationTurnCompleted {
+            channel_id: "web".to_string(),
+            user_id: "user-1".to_string(),
+            user_uuid: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            origin,
+        };
+
+        assert!(
+            ScheduledInsights::user_context_from_completed_turn(&base(TurnOrigin::Initiative))
+                .is_none()
+        );
+        assert!(
+            ScheduledInsights::user_context_from_completed_turn(&base(TurnOrigin::UserInput))
+                .is_some()
+        );
+    }
 
     #[test]
     fn parses_fenced_cache_review_decision() {

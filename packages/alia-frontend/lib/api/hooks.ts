@@ -3,11 +3,14 @@ import { useEffect } from 'react';
 import {
   apiRequest,
   authedFetcher,
+  authedRequest,
   connectConversationStream,
   healthRequest,
   normalizeApiPath,
 } from '@/lib/api/client';
 import type {
+  AffectiveLabRequest,
+  AffectiveLabResponse,
   AgentEvent,
   ApproveToolConfirmationResponse,
   AuthResponse,
@@ -15,6 +18,15 @@ import type {
   Conversation,
   ConversationMessage,
   ConversationStreamEvent,
+  CognitionCursorPage,
+  CognitionContextObservationRequest,
+  CognitionEvent,
+  CognitionObservationRequest,
+  CognitionObservationResponse,
+  CognitionOpportunityRequest,
+  CognitionStateResponse,
+  CognitionTimelineResponse,
+  CognitionThought,
   CreateConversationRequest,
   DeviceInfo,
   MatchSkillResponse,
@@ -22,6 +34,8 @@ import type {
   MemoryConsolidationResult,
   MemoryInfo,
   MemoryPrivacy,
+  InitiativeDecisionDetail,
+  InitiativeDecisionSummary,
   ProactiveCheckRequest,
   ProactiveCheckResponse,
   ProactiveFeedbackRequest,
@@ -45,6 +59,7 @@ import type {
 } from '@/lib/api/types';
 import { useSession } from '@/lib/session/provider';
 import useSWR from 'swr';
+import useSWRInfinite from 'swr/infinite';
 import useSWRMutation from 'swr/mutation';
 
 type MutationArg<TBody> = {
@@ -87,8 +102,8 @@ export function useApiMutation<TBody, TResponse>(path: string, method = 'POST') 
   const session = useSession();
   return useSWRMutation(
     keyFor(session.effectiveBaseUrl, session.accessToken, path),
-    ([baseUrl, token, endpoint], { arg }: MutationArg<TBody>) =>
-      apiRequest<TResponse>(baseUrl, endpoint, { method, body: arg, token })
+    ([, , endpoint], { arg }: MutationArg<TBody>) =>
+      authedRequest<TResponse>(session, endpoint, { method, body: arg })
   );
 }
 
@@ -96,11 +111,10 @@ export function useApiAction<TResponse = unknown>() {
   const session = useSession();
   return useSWRMutation(
     keyFor(session.effectiveBaseUrl, session.accessToken, '__action__'),
-    ([baseUrl, token], { arg }: MutationArg<{ path: string; method?: string; body?: unknown }>) =>
-      apiRequest<TResponse>(baseUrl, arg.path, {
+    ([,], { arg }: MutationArg<{ path: string; method?: string; body?: unknown }>) =>
+      authedRequest<TResponse>(session, arg.path, {
         method: arg.method ?? 'POST',
         body: arg.body,
-        token,
       })
   );
 }
@@ -134,11 +148,13 @@ export function useChannels() {
   );
 }
 
-export function useConversations(limit = 100) {
+export function useConversations(limit = 100, refreshInterval = 0) {
   const session = useSession();
   const path = normalizeApiPath('/api/v1/conversations', { limit });
-  return useSWR(keyFor(session.effectiveBaseUrl, session.accessToken, path), ([, , endpoint]) =>
-    authedFetcher<Conversation[]>(session, endpoint)
+  return useSWR(
+    keyFor(session.effectiveBaseUrl, session.accessToken, path),
+    ([, , endpoint]) => authedFetcher<Conversation[]>(session, endpoint),
+    { refreshInterval }
   );
 }
 
@@ -160,17 +176,18 @@ export function useUpdateConversation(id?: string | null) {
   const path = id ? `/api/v1/conversations/${id}` : null;
   return useSWRMutation(
     path ? keyFor(session.effectiveBaseUrl, session.accessToken, path) : null,
-    ([baseUrl, token, endpoint], { arg }: MutationArg<UpdateConversationRequest>) =>
-      apiRequest<Conversation>(baseUrl, endpoint, { method: 'PATCH', body: arg, token })
+    ([, , endpoint], { arg }: MutationArg<UpdateConversationRequest>) =>
+      authedRequest<Conversation>(session, endpoint, { method: 'PATCH', body: arg })
   );
 }
 
-export function useConversationMessages(id?: string | null, limit = 1000) {
+export function useConversationMessages(id?: string | null, limit = 1000, refreshInterval = 0) {
   const session = useSession();
   const path = id ? normalizeApiPath(`/api/v1/conversations/${id}/messages`, { limit }) : null;
   return useSWR(
     path ? keyFor(session.effectiveBaseUrl, session.accessToken, path) : null,
-    ([, , endpoint]) => authedFetcher<ConversationMessage[]>(session, endpoint)
+    ([, , endpoint]) => authedFetcher<ConversationMessage[]>(session, endpoint),
+    { refreshInterval }
   );
 }
 
@@ -179,23 +196,28 @@ export function useSendConversationMessage(id?: string | null) {
   const path = id ? `/api/v1/conversations/${id}/messages` : null;
   return useSWRMutation(
     path ? keyFor(session.effectiveBaseUrl, session.accessToken, path) : null,
-    ([baseUrl, token, endpoint], { arg }: MutationArg<SendConversationMessageRequest>) =>
-      apiRequest<SendConversationMessageResponse>(baseUrl, endpoint, {
+    ([, , endpoint], { arg }: MutationArg<SendConversationMessageRequest>) =>
+      authedRequest<SendConversationMessageResponse>(session, endpoint, {
         method: 'POST',
         body: arg,
-        token,
       })
   );
 }
 
-export function useConversationEvents(id?: string | null, limit = 1000, turnId?: string | null) {
+export function useConversationEvents(
+  id?: string | null,
+  limit = 1000,
+  turnId?: string | null,
+  refreshInterval = 0
+) {
   const session = useSession();
   const path = id
     ? normalizeApiPath(`/api/v1/conversations/${id}/events`, { limit, turn_id: turnId })
     : null;
   return useSWR(
     path ? keyFor(session.effectiveBaseUrl, session.accessToken, path) : null,
-    ([, , endpoint]) => authedFetcher<AgentEvent[]>(session, endpoint)
+    ([, , endpoint]) => authedFetcher<AgentEvent[]>(session, endpoint),
+    { refreshInterval }
   );
 }
 
@@ -311,14 +333,11 @@ export function useUpdateSkill() {
   const session = useSession();
   return useSWRMutation(
     keyFor(session.effectiveBaseUrl, session.accessToken, '__skill_update__'),
-    (
-      [baseUrl, token],
-      { arg }: MutationArg<{ name: string; updates: UpdateSkillRequest }>
-    ) =>
-      apiRequest<SkillMutationResponse>(
-        baseUrl,
+    ([,], { arg }: MutationArg<{ name: string; updates: UpdateSkillRequest }>) =>
+      authedRequest<SkillMutationResponse>(
+        session,
         `/api/v1/skills/${encodeURIComponent(arg.name)}`,
-        { method: 'PUT', body: arg.updates, token }
+        { method: 'PUT', body: arg.updates }
       )
   );
 }
@@ -347,10 +366,9 @@ export function useSandboxFiles(enabled = true, path = '') {
         normalizeApiPath('/api/v1/tools/execute', { tool: 'sandbox_list_files', path })
       )
     : null;
-  return useSWR(key, ([baseUrl, token]) =>
-    apiRequest<ToolResult>(baseUrl, '/api/v1/tools/execute', {
+  return useSWR(key, () =>
+    authedRequest<ToolResult>(session, '/api/v1/tools/execute', {
       method: 'POST',
-      token,
       body: {
         tool_name: 'sandbox_list_files',
         arguments: { path, max_depth: 3 },
@@ -379,11 +397,11 @@ export function useApproveToolConfirmation() {
   const session = useSession();
   return useSWRMutation(
     keyFor(session.effectiveBaseUrl, session.accessToken, '__tool_confirmation_approve__'),
-    ([baseUrl, token], { arg }: MutationArg<string>) =>
-      apiRequest<ApproveToolConfirmationResponse>(
-        baseUrl,
+    ([,], { arg }: MutationArg<string>) =>
+      authedRequest<ApproveToolConfirmationResponse>(
+        session,
         `/api/v1/tool-confirmations/${arg}/approve`,
-        { method: 'POST', token }
+        { method: 'POST' }
       )
   );
 }
@@ -392,11 +410,11 @@ export function useRejectToolConfirmation() {
   const session = useSession();
   return useSWRMutation(
     keyFor(session.effectiveBaseUrl, session.accessToken, '__tool_confirmation_reject__'),
-    ([baseUrl, token], { arg }: MutationArg<string>) =>
-      apiRequest<RejectToolConfirmationResponse>(
-        baseUrl,
+    ([,], { arg }: MutationArg<string>) =>
+      authedRequest<RejectToolConfirmationResponse>(
+        session,
         `/api/v1/tool-confirmations/${arg}/reject`,
-        { method: 'POST', token }
+        { method: 'POST' }
       )
   );
 }
@@ -418,12 +436,99 @@ export function useSubmitProactiveFeedback(attemptId?: string | null) {
   const path = attemptId ? `/api/v1/proactive/attempts/${attemptId}/feedback` : null;
   return useSWRMutation(
     path ? keyFor(session.effectiveBaseUrl, session.accessToken, path) : null,
-    ([baseUrl, token, endpoint], { arg }: MutationArg<ProactiveFeedbackRequest>) =>
-      apiRequest<ProactiveFeedbackResponse>(baseUrl, endpoint, {
+    ([, , endpoint], { arg }: MutationArg<ProactiveFeedbackRequest>) =>
+      authedRequest<ProactiveFeedbackResponse>(session, endpoint, {
         method: 'POST',
         body: arg,
-        token,
       })
+  );
+}
+
+export function useSimulateAffectiveLab() {
+  return useApiMutation<AffectiveLabRequest, AffectiveLabResponse>(
+    '/api/v1/affective-lab/simulate'
+  );
+}
+
+export function useStartAffectiveLabChat() {
+  return useApiMutation<AffectiveLabRequest, AffectiveLabResponse>(
+    '/api/v1/affective-lab/start-chat'
+  );
+}
+
+export function useSubmitCognitionObservation() {
+  return useApiMutation<CognitionObservationRequest, CognitionObservationResponse>(
+    '/api/v1/cognition/observations'
+  );
+}
+
+export function useSubmitCognitionContextObservation() {
+  return useApiMutation<CognitionContextObservationRequest, CognitionTimelineResponse>(
+    '/api/v1/cognition/context-observations'
+  );
+}
+
+export function useSubmitCognitionOpportunity() {
+  return useApiMutation<CognitionOpportunityRequest, CognitionTimelineResponse>(
+    '/api/v1/cognition/opportunities'
+  );
+}
+
+const COGNITION_REFRESH_INTERVAL_MS = 5000;
+
+export function useCognitionState(refreshInterval = COGNITION_REFRESH_INTERVAL_MS) {
+  const session = useSession();
+  const path = '/api/v1/cognition/state';
+  return useSWR(
+    keyFor(session.effectiveBaseUrl, session.accessToken, path),
+    ([, , endpoint]) => authedFetcher<CognitionStateResponse>(session, endpoint),
+    { refreshInterval }
+  );
+}
+
+function useCognitionCursorPages<T>(
+  path: string,
+  limit = 25,
+  refreshInterval = COGNITION_REFRESH_INTERVAL_MS
+) {
+  const session = useSession();
+  return useSWRInfinite<CognitionCursorPage<T>>(
+    (_pageIndex, previousPage) => {
+      if (previousPage && (!previousPage.has_more || !previousPage.next_cursor)) return null;
+      const endpoint = normalizeApiPath(path, {
+        cursor: previousPage?.next_cursor,
+        limit,
+      });
+      return keyFor(session.effectiveBaseUrl, session.accessToken, endpoint);
+    },
+    ([, , endpoint]: readonly [string, string, string]) =>
+      authedFetcher<CognitionCursorPage<T>>(session, endpoint),
+    { refreshInterval }
+  );
+}
+
+export function useCognitionEvents(limit = 25) {
+  return useCognitionCursorPages<CognitionEvent>('/api/v1/cognition/events', limit);
+}
+
+export function useCognitionThoughts(limit = 25) {
+  return useCognitionCursorPages<CognitionThought>('/api/v1/cognition/thoughts', limit);
+}
+
+export function useInitiativeDecisions(limit = 25) {
+  return useCognitionCursorPages<InitiativeDecisionSummary>('/api/v1/initiative/decisions', limit);
+}
+
+export function useInitiativeDecision(
+  id?: string | null,
+  refreshInterval = COGNITION_REFRESH_INTERVAL_MS
+) {
+  const session = useSession();
+  const path = id ? `/api/v1/initiative/decisions/${encodeURIComponent(id)}` : null;
+  return useSWR(
+    path ? keyFor(session.effectiveBaseUrl, session.accessToken, path) : null,
+    ([, , endpoint]) => authedFetcher<InitiativeDecisionDetail>(session, endpoint),
+    { refreshInterval }
   );
 }
 
